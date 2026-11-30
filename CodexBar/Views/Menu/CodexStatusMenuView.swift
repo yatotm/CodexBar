@@ -5,6 +5,7 @@ extension EnvironmentValues {
     // 持续动画需要显式停用, 不能只依赖 transaction 的动画禁用
     @Entry var mainPanelAnimationsEnabled: Bool = false
     @Entry var mainPanelEntranceAnimationsEnabled: Bool = true
+    @Entry var isMenuHostPresented: Bool = false
 }
 
 /// 菜单面板展示状态, 可见性控制逐秒更新, 展示代次区分快速重开
@@ -46,7 +47,7 @@ struct CodexStatusMenuView: View {
     @ObservedObject var animationState: MenuSurfaceAnimationState
     let activityCenterPresentationState: CodexActivityCenterPresentationState
     let onUsageHeatmapHoverChange: (UsageHeatmapHoverContext?) -> Void
-    let onResetCreditsTap: (ResetCreditsPanelContext) -> Void
+    let onResetCreditsTap: (ScreenFrameProvider) -> Void
     let onActivityCenterTap: (CodexActivityCenterPanelContext) -> Void
     let onScopeChange: () -> Void
     let onOpenUsageDetails: () -> Void
@@ -69,6 +70,7 @@ struct CodexStatusMenuView: View {
                 .id(usageCenterViewModel.menuScope)
                 .id(menuSurfaceVisibility.presentationGeneration)
         }
+        .environment(\.isMenuHostPresented, animationState.allowsAnimations && menuSurfaceVisibility.isVisible)
         .environment(
             \.mainPanelAnimationsEnabled,
             animationState.allowsAnimations && mainPanelSettings.areEntranceAnimationsEnabled
@@ -257,7 +259,6 @@ private extension CodexStatusMenuView {
                 limits: snapshot.limits,
                 credits: snapshot.credits,
                 resetCreditsAvailableCount: snapshot.resetCreditsAvailableCount,
-                resetCreditExpirationDates: snapshot.resetCreditExpirationDates,
                 isStale: snapshot.isRateLimitsStale,
                 onResetCreditsTap: onResetCreditsTap,
                 isOrdinaryUsageRestricted: snapshot.isOrdinaryUsageRestricted

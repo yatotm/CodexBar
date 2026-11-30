@@ -8,6 +8,10 @@ final class CodexActivityCenterPresentationState: ObservableObject {
     @Published private(set) var timelineDate = Date()
     private var timelineTask: Task<Void, Never>?
 
+    func prepareForPresentation() {
+        timelineDate = Date()
+    }
+
     func setTimelineActive(_ isActive: Bool) {
         guard isActive else {
             timelineTask?.cancel()

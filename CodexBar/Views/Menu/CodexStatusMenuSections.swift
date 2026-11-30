@@ -3,6 +3,7 @@ import SwiftUI
 
 /// 菜单面板内共享的固定尺寸, 保持各分区对齐
 enum MenuMetrics {
+    static let contentEntranceDuration: TimeInterval = 0.65
     static let panelPadding: CGFloat = 10
     static let panelCornerRadius: CGFloat = 8
     static let accountIconSize: CGFloat = 14
@@ -169,9 +170,8 @@ struct QuotaLimitsSection: View {
     let limits: [CodexQuotaLimitSnapshot]
     let credits: RateLimitCreditsSnapshot?
     let resetCreditsAvailableCount: Int?
-    let resetCreditExpirationDates: [Date]?
     let isStale: Bool
-    let onResetCreditsTap: (ResetCreditsPanelContext) -> Void
+    let onResetCreditsTap: (ScreenFrameProvider) -> Void
     var isOrdinaryUsageRestricted = false
     @State private var sectionFrameProvider = ScreenFrameProvider()
 
@@ -261,13 +261,7 @@ struct QuotaLimitsSection: View {
 
     private func resetCreditsButton(count: Int) -> some View {
         Button {
-            onResetCreditsTap(
-                ResetCreditsPanelContext(
-                    expirationDates: resetCreditExpirationDates ?? [],
-                    alignmentScreenFrame: sectionFrameProvider.currentScreenFrame(),
-                    preferredSide: .right
-                )
-            )
+            onResetCreditsTap(sectionFrameProvider)
         } label: {
             metadataCapsule(String(localized: "banked-reset.count", defaultValue: "\(count, specifier: "%lld")"))
         }

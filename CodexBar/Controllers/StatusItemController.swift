@@ -29,7 +29,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let fallbackPanelAnimationState = MenuSurfaceAnimationState()
     private let activityCenterPresentationState = CodexActivityCenterPresentationState()
     private lazy var heatmapDetailPanelController = HeatmapDetailPanelController(settings: mainPanelSettings)
-    private lazy var resetCreditsPanelController = ResetCreditsPanelController(settings: mainPanelSettings)
+    private lazy var resetCreditsPanelController = ResetCreditsPanelController(viewModel: viewModel, settings: mainPanelSettings)
     private let activityPresentation: ActivityPresentationModel
     private let taskGlowSettings: TaskGlowSettings
     private lazy var activityCenterPanelController = ActivityCenterPanelController(
@@ -594,14 +594,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private func toggleMenuSurface(open: () -> Void) {
         switch menuSurfaceState {
-        case .hidden:
-            open()
         case .opening, .shown:
             closeMenuSurface()
+            return
         case .closing:
             completeMenuSurfaceClose()
-            open()
+        case .hidden:
+            break
         }
+        activityCenterPresentationState.prepareForPresentation()
+        open()
     }
 
     /// toggle 将走"打开"分支的状态谓词, 与 toggleMenuSurface 的分支口径一致
@@ -992,7 +994,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         )
     }
 
-    private func toggleResetCreditsPanel(_ context: ResetCreditsPanelContext) {
+    private func toggleResetCreditsPanel(_ anchor: ScreenFrameProvider) {
         guard isActiveMenuSurfaceVisible,
               let menuSurfaceContentView = activeMenuSurfaceContentView,
               let menuSurfaceWindow = activeMenuSurfaceWindow else {
@@ -1002,7 +1004,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         hideSideDetailPanels(except: resetCreditsPanelController)
         resetCreditsPanelController.toggle(
-            context: context,
+            anchor: anchor,
             relativeTo: menuSurfaceWindow,
             contentView: menuSurfaceContentView
         )

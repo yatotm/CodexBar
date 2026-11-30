@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// 通过 NSView 桥接读取 SwiftUI 视图在屏幕坐标系中的 frame
@@ -48,12 +49,23 @@ struct ScreenFrameReader: NSViewRepresentable {
 /// 在交互发生时同步读取最新 screen frame, 避免只依赖异步 SwiftUI 状态
 @MainActor
 final class ScreenFrameProvider {
+    fileprivate let anchorChanges = PassthroughSubject<Void, Never>()
     private weak var view: NSView?
     private weak var lastValidWindow: NSWindow?
     private var lastValidFrame: CGRect?
 
     var window: NSWindow? {
         view?.window
+    }
+
+    func layoutChanges(in window: NSWindow) -> AnyPublisher<Void, Never> {
+        let center = NotificationCenter.default
+        let windowChanges = Publishers.Merge3(
+            center.publisher(for: NSWindow.didResizeNotification, object: window),
+            center.publisher(for: NSWindow.didMoveNotification, object: window),
+            center.publisher(for: NSWindow.didChangeScreenNotification, object: window)
+        ).map { _ in () }
+        return anchorChanges.merge(with: windowChanges).eraseToAnyPublisher()
     }
 
     func bind(to view: NSView) {
@@ -171,6 +183,7 @@ final class ScreenFrameReportingView: NSView {
         }
 
         lastReportedFrame = frame
+        frameProvider?.anchorChanges.send()
         onChange?(frame)
     }
 }

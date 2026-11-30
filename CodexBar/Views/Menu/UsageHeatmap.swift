@@ -274,11 +274,6 @@ struct UsageHeatmap: View {
     let onScreenFrameChange: (CGRect?) -> Void
     @Binding var selection: UsageHeatmapSelection?
     @AppStorage(UsageHeatmapMode.preferenceKey) private var mode = UsageHeatmapMode.daily
-    @Environment(\.mainPanelEntranceAnimationsEnabled) private var animatesEntrance
-    @State private var areSquaresRevealed = false
-    @State private var entranceStartedAt: TimeInterval?
-    @State private var snapSelection: UsageHeatmapSelection?
-    @State private var hoverClearTask: Task<Void, Never>?
     @State private var isModeHovered = false
     private let peakTokens: Int
     private let peakWeeklyTokens: Int
@@ -305,18 +300,7 @@ struct UsageHeatmap: View {
             .background {
                 ScreenFrameReader(onChange: onScreenFrameChange)
             }
-            .task(id: mode) {
-                areSquaresRevealed = false
-                await revealSquares()
-            }
-            .onChange(of: mode) { _, _ in
-                cancelHoverClearTask()
-                snapSelection = nil
-                selection = nil
-            }
             .onDisappear {
-                cancelHoverClearTask()
-                snapSelection = nil
                 selection = nil
                 onScreenFrameChange(nil)
             }
@@ -353,31 +337,14 @@ struct UsageHeatmap: View {
                 }
             }
 
-            HStack(alignment: .top, spacing: Metrics.squareSpacing) {
-                ForEach(0 ..< Metrics.columnCount, id: \.self) { column in
-                    VStack(spacing: Metrics.squareSpacing) {
-                        ForEach(0 ..< Metrics.rowCount, id: \.self) { row in
-                            gridSquare(column: column, row: row)
-                                .opacity(showsSquares ? 1 : 0)
-                                .scaleEffect(showsSquares ? 1 : Metrics.entranceScale)
-                                .animation(
-                                    entranceAnimation(column: column, row: row),
-                                    value: showsSquares
-                                )
-                        }
-                    }
-                }
-            }
-            .frame(width: Metrics.totalWidth, height: Metrics.gridHeight, alignment: .topLeading)
-            .contentShape(Rectangle())
-            .onContinuousHover(coordinateSpace: .local) { phase in
-                switch phase {
-                case let .active(point):
-                    updatePointerLocation(point)
-                case .ended:
-                    scheduleDeactivate()
-                }
-            }
+            UsageHeatmapGrid(
+                days: days,
+                weeks: weeks,
+                mode: mode,
+                selection: $selection,
+                peakDailyTokens: peakTokens,
+                peakWeeklyTokens: peakWeeklyTokens
+            )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -398,167 +365,11 @@ struct UsageHeatmap: View {
             : String(localized: "usage.heatmap.weekly-data", defaultValue: "周数据")
     }
 
-    @ViewBuilder
-    private func gridSquare(column: Int, row: Int) -> some View {
-        let index = column * Metrics.rowCount + row
-        let period = mode == .daily
-            ? (days.indices.contains(index) ? days[index].map(UsageHeatmapPeriod.init(day:)) : nil)
-            : (weeks.indices.contains(column) ? weeks[column] : nil)
-        if let period {
-            let target = UsageHeatmapSelection(dateID: period.day.id, mode: mode)
-            let isFilled = row >= Metrics.rowCount - period.filledRowCount(peakTokens: peakWeeklyTokens)
-            let state = mode == .daily ? period.day.tokenState
-                : period.day.tokenCount.map { UsageHeatmapTokenState.available(isFilled ? $0 : 0) } ?? period.day.tokenState
-            let tokenLabel = period.day.tokenCount.map { "\($0) Token" } ?? String(localized: "common.empty.no-data")
-            UsageHeatmapSquare(
-                tokenState: state,
-                percent: mode == .daily ? Double(period.tokensForHeatmap) / Double(peakTokens) : isFilled ? 1 : 0,
-                isHovered: snapSelection == target
-            )
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(period.day.startDate)\(period.isWeekly ? " ~ " + period.endDate : ""), \(tokenLabel)")
-            .accessibilityAddTraits(.isButton)
-            .accessibilityHidden(mode == .weekly && row != 0)
-            .accessibilityAction { select(target) }
-            .onTapGesture { select(target) }
-        } else {
-            Color.clear.frame(width: Metrics.squareSize, height: Metrics.squareSize)
-        }
-    }
-
-    private func select(_ target: UsageHeatmapSelection) {
-        cancelHoverClearTask()
-        snapSelection = target
-        selection = target
-    }
-
-    private var showsSquares: Bool {
-        areSquaresRevealed || !animatesEntrance
-    }
-
-    private func entranceAnimation(column: Int, row: Int) -> Animation? {
-        guard areSquaresRevealed,
-              animatesEntrance else {
-            return nil
-        }
-
-        return .spring(
-            response: Metrics.entranceResponse,
-            dampingFraction: Metrics.entranceDampingFraction
-        )
-        .delay(entranceDelay(column: column, row: row))
-    }
-
-    private func revealSquares() async {
-        guard animatesEntrance else {
-            areSquaresRevealed = true
-            return
-        }
-
-        await Task.yield()
-        guard !Task.isCancelled else {
-            return
-        }
-
-        entranceStartedAt = ProcessInfo.processInfo.systemUptime
-        areSquaresRevealed = true
-    }
-
-    private func entranceDelay(column: Int, row: Int) -> TimeInterval {
-        TimeInterval(column + row) * Metrics.entranceStagger
-    }
-
-    private func isSquareInteractive(column: Int, row: Int) -> Bool {
-        guard showsSquares else {
-            return false
-        }
-
-        guard animatesEntrance, let entranceStartedAt else {
-            return true
-        }
-
-        let elapsed = ProcessInfo.processInfo.systemUptime - entranceStartedAt
-        let interactiveAt = entranceDelay(column: column, row: row) + Metrics.entranceResponse
-        return elapsed >= interactiveAt
-    }
-
     private func localDayText(_ dayKey: String) -> String {
         guard let date = CodexDateFormat.dayDate(from: dayKey) else {
             return dayKey
         }
         return CodexDateFormat.localDayDisplayString(from: date)
-    }
-
-    private func updatePointerLocation(_ point: CGPoint) {
-        guard let target = snappedSelection(at: point) else {
-            scheduleDeactivate()
-            return
-        }
-
-        cancelHoverClearTask()
-
-        if !matches(snapSelection, target) {
-            withAnimation(.snappy(duration: Metrics.snapAnimationDuration)) {
-                snapSelection = target
-            }
-        }
-
-        if !matches(selection, target) {
-            activate(target)
-        }
-    }
-
-    private func snappedSelection(at point: CGPoint) -> UsageHeatmapSelection? {
-        // 以格子中心为准吸附, 指针离中心过远时视为离开格子
-        let column = Int(((point.x - Metrics.squareSize / 2) / Metrics.squarePitch).rounded())
-        let row = Int(((point.y - Metrics.squareSize / 2) / Metrics.squarePitch).rounded())
-
-        guard (0 ..< Metrics.columnCount).contains(column),
-              (0 ..< Metrics.rowCount).contains(row),
-              isSquareInteractive(column: column, row: row) else {
-            return nil
-        }
-
-        let center = CGPoint(
-            x: CGFloat(column) * Metrics.squarePitch + Metrics.squareSize / 2,
-            y: CGFloat(row) * Metrics.squarePitch + Metrics.squareSize / 2
-        )
-        guard abs(point.x - center.x) <= Metrics.snapHalfExtent,
-              abs(point.y - center.y) <= Metrics.snapHalfExtent else {
-            return nil
-        }
-
-        return UsageHeatmapSelection.at(column: column, row: row, in: days, mode: mode)
-    }
-
-    private func activate(_ target: UsageHeatmapSelection) {
-        withAnimation(.easeInOut(duration: Metrics.hoverFadeDuration)) {
-            selection = target
-        }
-    }
-
-    private func scheduleDeactivate() {
-        cancelHoverClearTask()
-        hoverClearTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(Metrics.hoverExitGraceMilliseconds))
-            guard !Task.isCancelled else {
-                return
-            }
-
-            withAnimation(.easeInOut(duration: Metrics.hoverFadeDuration)) {
-                snapSelection = nil
-                selection = nil
-            }
-        }
-    }
-
-    private func cancelHoverClearTask() {
-        hoverClearTask?.cancel()
-        hoverClearTask = nil
-    }
-
-    private func matches(_ lhs: UsageHeatmapSelection?, _ rhs: UsageHeatmapSelection) -> Bool {
-        lhs == rhs
     }
 }
 
@@ -570,14 +381,16 @@ extension UsageHeatmap {
         static let squareSpacing: CGFloat = 3
         static let squarePitch = squareSize + squareSpacing
         static let height: CGFloat = 120
-        static let snapAnimationDuration: TimeInterval = 0.12
         static let hoverFadeDuration: TimeInterval = 0.15
         static let hoverExitGraceMilliseconds: UInt64 = 160
-        static let snapHalfExtent: CGFloat = squareSize / 2 + squareSpacing
-        static let entranceScale: CGFloat = 0.35
-        static let entranceStagger: TimeInterval = 0.015
-        static let entranceResponse: TimeInterval = 0.25
-        static let entranceDampingFraction = 0.60
+        static func gridPosition(at point: CGPoint) -> (column: Int, row: Int)? {
+            let column = ((point.x - squareSize / 2) / squarePitch).rounded()
+            let row = ((point.y - squareSize / 2) / squarePitch).rounded()
+            // 先验证浮点索引, 避免非有限值或超大坐标在转为 Int 时崩溃
+            guard column >= 0, column < CGFloat(columnCount),
+                  row >= 0, row < CGFloat(rowCount) else { return nil }
+            return (Int(column), Int(row))
+        }
 
         static var totalWidth: CGFloat {
             CGFloat(columnCount) * squareSize + CGFloat(columnCount - 1) * squareSpacing
@@ -590,66 +403,6 @@ extension UsageHeatmap {
         static func preferredDetailSide(for column: Int) -> UsageHeatmapDetailSide {
             column < columnCount / 2 ? .left : .right
         }
-    }
-}
-
-// MARK: - 单元格
-
-/// 单个热力图方块, 蓝色透明度表示当天 token 强度, 中性色表示 token 数据不可用
-private struct UsageHeatmapSquare: View {
-    let tokenState: UsageHeatmapTokenState
-    let percent: Double
-    let isHovered: Bool
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 4, style: .continuous)
-            .fill(fillColor)
-            .overlay {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .stroke(borderColor, lineWidth: isHovered ? 1.2 : 0.7)
-            }
-            .shadow(color: shadowColor, radius: isHovered ? 5 : 0, y: isHovered ? 2 : 0)
-            .scaleEffect(isHovered ? 1.08 : 1)
-            .frame(width: UsageHeatmap.Metrics.squareSize, height: UsageHeatmap.Metrics.squareSize)
-            .contentShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-            .animation(.snappy(duration: 0.14), value: isHovered)
-    }
-
-    private var clampedPercent: Double {
-        min(max(percent, 0), 1)
-    }
-
-    private var fillColor: Color {
-        guard tokenState.count != nil else {
-            return Color.secondary.opacity(isHovered ? 0.12 : 0.05)
-        }
-        guard (tokenState.count ?? 0) > 0 else {
-            return tint.opacity(isHovered ? 0.16 : 0.08)
-        }
-
-        let intensity = pow(clampedPercent, 0.62)
-        let opacity = 0.18 + intensity * 0.68
-        return tint.opacity(isHovered ? min(opacity + 0.10, 1.0) : opacity)
-    }
-
-    private var borderColor: Color {
-        guard tokenState.count != nil else {
-            return Color.secondary.opacity(isHovered ? 0.42 : 0.12)
-        }
-        if isHovered {
-            return tint.opacity(0.78)
-        }
-
-        return tint.opacity((tokenState.count ?? 0) > 0 ? 0.18 : 0.10)
-    }
-
-    private var shadowColor: Color {
-        tokenState.count == nil ? .clear : tint.opacity(0.22)
-    }
-
-    private var tint: Color {
-        colorScheme == .dark ? CodexDarkPalette.heatmap : .blue
     }
 }
 

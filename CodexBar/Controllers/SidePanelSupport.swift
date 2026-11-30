@@ -360,7 +360,7 @@ final class SidePanelContentHost<Root: View> {
         return panel
     }
 
-    func updateContent(_ rootView: Root, size: CGSize) {
+    func updateContent(_ rootView: Root, size: CGSize, resizesPanel: Bool = true) {
         if let hostingController {
             hostingController.rootView = rootView
         } else {
@@ -375,7 +375,9 @@ final class SidePanelContentHost<Root: View> {
             contentView: panel?.contentView,
             cornerRadius: cornerRadius
         )
-        panel?.setContentSize(size)
+        if resizesPanel {
+            panel?.setContentSize(size)
+        }
     }
 }
 

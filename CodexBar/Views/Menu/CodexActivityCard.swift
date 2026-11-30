@@ -9,6 +9,7 @@ struct CodexActivityCard: View {
     let showsUnavailableState: Bool
     let onTaskCenterTap: (ScreenFrameProvider) -> Void
     @Environment(\.mainPanelAnimationsEnabled) private var allowsAnimations
+    @Environment(\.isMenuHostPresented) private var isMenuHostPresented
     @State private var frameProvider = ScreenFrameProvider()
     @State private var isHovered = false
     @State private var outgoingContent: ActivityCardContent?
@@ -57,8 +58,13 @@ struct CodexActivityCard: View {
         }
         .onHover { isHovered = $0 }
         .onChange(of: content) { previous, current in
-            guard allowsAnimations, previous.taskID != nil, previous.taskID != current.taskID else { return }
+            guard isMenuHostPresented, allowsAnimations, previous.taskID != nil, previous.taskID != current.taskID else { return }
             outgoingContent = previous
+        }
+        .onChange(of: isMenuHostPresented) { _, visible in
+            if !visible {
+                outgoingContent = nil
+            }
         }
         .task(id: outgoingContent?.taskID) {
             guard outgoingContent != nil else { return }

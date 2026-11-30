@@ -1,19 +1,24 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// 重置次数详情控制器, 复用共享侧边抽屉定位和动画
 @MainActor
 final class ResetCreditsPanelController {
+    private let viewModel: CodexStatusViewModel
+    private var subscriptions = Set<AnyCancellable>()
+    private var visibleDates: [Date]?
     private let settings: MainPanelSettings
 
-    init(settings: MainPanelSettings) {
+    init(viewModel: CodexStatusViewModel, settings: MainPanelSettings) {
+        self.viewModel = viewModel
         self.settings = settings
     }
 
     private let contentHost = SidePanelContentHost<ResetCreditsPanelView>(
         initialSize: ResetCreditsPanelView.initialPanelSize,
         ignoresMouseEvents: false,
-        sizingOptions: [.preferredContentSize],
+        sizingOptions: [],
         cornerRadius: ResetCreditsPanelView.panelCornerRadius
     )
     private lazy var presenter = SidePanelDrawerPresenter(
@@ -32,66 +37,77 @@ final class ResetCreditsPanelController {
     }
 
     func toggle(
-        context: ResetCreditsPanelContext,
-        relativeTo menuSurfaceWindow: NSWindow?,
+        anchor: ScreenFrameProvider,
+        relativeTo window: NSWindow,
         contentView: NSView?
     ) {
-        if isVisible {
+        guard !isVisible, subscriptions.isEmpty else {
             hide()
             return
         }
+        guard let account = viewModel.snapshot?.account else { return }
+        let dates = Self.expirationDateUpdates(from: viewModel.$snapshot, for: account)
+        dates
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.hide(immediate: true) } receiveValue: { [weak self, weak window, weak contentView] dates in
+                guard let self, let window else { return }
+                update(dates, anchor: anchor, window: window, contentView: contentView)
+            }.store(in: &subscriptions)
+        anchor.layoutChanges(in: window)
+            .sink { [weak self, weak window, weak contentView] in
+                guard let self, let window, let visibleDates else { return }
+                update(visibleDates, anchor: anchor, window: window, contentView: contentView)
+            }.store(in: &subscriptions)
+    }
 
-        show(
-            context: context,
-            relativeTo: menuSurfaceWindow,
-            contentView: contentView
-        )
+    /// 账号切换或入口消失时结束本次展示, 额度仍有效但缺少日期时显示空态
+    static func expirationDateUpdates(
+        from snapshots: some Publisher<CodexQuotaSnapshot?, Never>,
+        for account: CodexAccount
+    ) -> some Publisher<[Date], Never> {
+        let identity = AutoResetIdentity.accountIdentity(for: account)
+        return snapshots.prefix { snapshot in
+            guard let snapshot, !snapshot.limits.isEmpty, (snapshot.resetCreditsAvailableCount ?? 0) > 0 else { return false }
+            return AutoResetIdentity.accountIdentity(for: snapshot.account) == identity
+        }
+        .map { $0?.resetCreditExpirationDates?.sorted() ?? [] }
+        .removeDuplicates()
     }
 
     func hide(immediate: Bool = false) {
+        subscriptions.removeAll()
+        visibleDates = nil
         presenter.hide(immediate: immediate || !settings.areEntranceAnimationsEnabled)
     }
 
-    private func show(
-        context: ResetCreditsPanelContext,
-        relativeTo menuSurfaceWindow: NSWindow?,
-        contentView: NSView?
-    ) {
-        guard let menuSurfaceWindow else {
+    private func update(_ dates: [Date], anchor: ScreenFrameProvider, window: NSWindow, contentView: NSView?) {
+        guard window.isVisible else {
             hide(immediate: true)
             return
         }
-
-        let panel = contentHost.ensurePanel()
-        let menuSurfaceFrame = SidePanelSupport.contentScreenFrame(for: contentView, in: menuSurfaceWindow) ?? menuSurfaceWindow.frame
-        let alignmentScreenFrame = SidePanelSupport.validatedAlignmentScreenFrame(
-            context.alignmentScreenFrame,
-            menuSurfaceFrame: menuSurfaceFrame
-        )
-        let resolvedContext = context.withPanelGeometry(
-            alignmentScreenFrame: alignmentScreenFrame,
-            maximumPanelHeight: panelMaximumHeight(
-                menuSurfaceFrame: menuSurfaceFrame,
-                alignmentScreenFrame: alignmentScreenFrame
-            )
-        )
-        let panelSize = ResetCreditsPanelView.panelSize(for: resolvedContext)
+        let menuFrame = SidePanelSupport.contentScreenFrame(for: contentView, in: window) ?? window.frame
+        let alignment = SidePanelSupport.validatedAlignmentScreenFrame(anchor.currentScreenFrame(in: window), menuSurfaceFrame: menuFrame)
+        let view = ResetCreditsPanelView(expirationDates: dates, maximumPanelHeight: panelMaximumHeight(menuSurfaceFrame: menuFrame, alignmentScreenFrame: alignment))
+        let size = view.panelSize
         let position = SidePanelSupport.anchoredPosition(
-            panelSize: panelSize,
-            menuSurfaceFrame: menuSurfaceFrame,
-            visibleFrame: (menuSurfaceWindow.screen ?? NSScreen.main)?.visibleFrame ?? menuSurfaceFrame,
-            screenFrame: nil,
-            alignmentScreenFrame: resolvedContext.alignmentScreenFrame,
-            preferredSide: resolvedContext.preferredSide
+            panelSize: size, menuSurfaceFrame: menuFrame,
+            visibleFrame: (window.screen ?? NSScreen.main)?.visibleFrame ?? menuFrame,
+            screenFrame: nil, alignmentScreenFrame: alignment, preferredSide: .right
         )
-
-        panel.level = menuSurfaceWindow.level
-        defer {
-            SidePanelSupport.restoreMenuSurfaceKeyWindow(menuSurfaceWindow)
+        let panel = contentHost.ensurePanel()
+        let opening = visibleDates == nil
+        let needsContent = visibleDates != dates || panel.frame.size != size
+        visibleDates = dates
+        if needsContent {
+            contentHost.updateContent(view, size: size, resizesPanel: false)
         }
-
-        contentHost.updateContent(ResetCreditsPanelView(context: resolvedContext), size: panelSize)
-        presenter.present(panel, at: position, relativeTo: menuSurfaceWindow, animated: settings.areEntranceAnimationsEnabled)
+        if opening {
+            panel.level = window.level
+            presenter.present(panel, at: position, relativeTo: window, animated: settings.areEntranceAnimationsEnabled)
+            SidePanelSupport.restoreMenuSurfaceKeyWindow(window)
+        } else if panel.frame != position.frame {
+            panel.setFrame(position.frame, display: true)
+        }
     }
 
     private func panelMaximumHeight(

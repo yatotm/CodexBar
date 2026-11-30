@@ -1,45 +1,13 @@
 import SwiftUI
 
-/// 重置次数侧边面板需要的数据和锚点信息
-nonisolated struct ResetCreditsPanelContext: Equatable {
-    let expirationDates: [Date]
-    let alignmentScreenFrame: CGRect?
-    let preferredSide: UsageHeatmapDetailSide
-    let maximumPanelHeight: CGFloat?
-
-    init(
-        expirationDates: [Date],
-        alignmentScreenFrame: CGRect?,
-        preferredSide: UsageHeatmapDetailSide,
-        maximumPanelHeight: CGFloat? = nil
-    ) {
-        self.expirationDates = expirationDates
-        self.alignmentScreenFrame = alignmentScreenFrame
-        self.preferredSide = preferredSide
-        self.maximumPanelHeight = maximumPanelHeight
-    }
-
-    func withPanelGeometry(
-        alignmentScreenFrame: CGRect?,
-        maximumPanelHeight: CGFloat?
-    ) -> Self {
-        Self(
-            expirationDates: expirationDates,
-            alignmentScreenFrame: alignmentScreenFrame,
-            preferredSide: preferredSide,
-            maximumPanelHeight: maximumPanelHeight
-        )
-    }
-}
-
-/// 重置次数侧边详情, 按过期时间从近到远展示
 struct ResetCreditsPanelView: View {
-    let context: ResetCreditsPanelContext
+    let expirationDates: [Date]
+    let maximumPanelHeight: CGFloat?
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let groups = expirationGroups
-        let panelSize = Self.panelSize(for: context)
+        let size = panelSize
 
         VStack(alignment: .leading, spacing: Metrics.rowSpacing) {
             if groups.isEmpty {
@@ -63,9 +31,8 @@ struct ResetCreditsPanelView: View {
         }
         .padding(.horizontal, Metrics.horizontalPadding)
         .padding(.vertical, Metrics.verticalPadding)
-        .frame(width: panelSize.width, height: panelSize.height, alignment: .topLeading)
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
         .sidePanelChrome(cornerRadius: Metrics.cornerRadius)
-        .animation(Metrics.statusAnimation, value: context)
     }
 
     static var panelCornerRadius: CGFloat {
@@ -76,10 +43,10 @@ struct ResetCreditsPanelView: View {
         panelSize(forGroupCount: 0)
     }
 
-    static func panelSize(for context: ResetCreditsPanelContext) -> CGSize {
-        panelSize(
-            forGroupCount: ResetCreditExpirationGroup.grouped(from: context.expirationDates).count,
-            maximumHeight: context.maximumPanelHeight
+    var panelSize: CGSize {
+        Self.panelSize(
+            forGroupCount: ResetCreditExpirationGroup.grouped(from: expirationDates).count,
+            maximumHeight: maximumPanelHeight
         )
     }
 
@@ -104,7 +71,7 @@ struct ResetCreditsPanelView: View {
     }
 
     private var expirationGroups: [ResetCreditExpirationGroup] {
-        ResetCreditExpirationGroup.grouped(from: context.expirationDates)
+        ResetCreditExpirationGroup.grouped(from: expirationDates)
     }
 
     private func row(for group: ResetCreditExpirationGroup) -> some View {
@@ -195,7 +162,6 @@ struct ResetCreditsPanelView: View {
         static let dividerVerticalPadding: CGFloat = (rowSpacing - dividerHeight) / 2
         static let verticalPadding: CGFloat = 10
         static let cornerRadius: CGFloat = 12
-        static let statusAnimation = Animation.codexStatus
     }
 }
 

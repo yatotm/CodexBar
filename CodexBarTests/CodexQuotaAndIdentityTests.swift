@@ -1,7 +1,41 @@
+import Combine
 import Foundation
 import Testing
 
 struct CodexQuotaAndIdentityTests {
+    @Test func resetCreditDrawerTracksDatesAndStopsAtAccountOrAvailabilityChange() throws {
+        let account = try #require(accountResponse.account)
+        let other = CodexAccount(type: "chatgpt", email: "other@example.com", planType: account.planType)
+        func snapshot(_ owner: CodexAccount, dates: [Int], count: Int) throws -> CodexQuotaSnapshot {
+            let credits = dates.map { ["id": String($0), "status": "available", "resetType": "codexRateLimits", "expiresAt": $0] as [String: Any] }
+            let data = try JSONSerialization.data(withJSONObject: [
+                "rateLimits": ["primary": ["usedPercent": 1]],
+                "rateLimitResetCredits": ["availableCount": count, "credits": credits]
+            ])
+            return try CodexQuotaSnapshot(
+                accountResponse: .init(account: owner),
+                rateLimitsResponse: JSONDecoder().decode(AccountRateLimitsResponse.self, from: data),
+                generatedAt: Date(timeIntervalSince1970: 1)
+            )
+        }
+        for invalid in try [snapshot(other, dates: [42], count: 1), snapshot(account, dates: [], count: 0)] {
+            let snapshots = PassthroughSubject<CodexQuotaSnapshot?, Never>()
+            var updates: [[Date]] = []
+            var closed = false
+            let subscription = ResetCreditsPanelController.expirationDateUpdates(from: snapshots, for: account)
+                .sink { _ in closed = true } receiveValue: { updates.append($0) }
+            defer { subscription.cancel() }
+            try snapshots.send(snapshot(account, dates: [], count: 2))
+            try snapshots.send(snapshot(account, dates: [42, 8], count: 2))
+            try snapshots.send(snapshot(account, dates: [8, 42], count: 2))
+            try snapshots.send(snapshot(account, dates: [42], count: 1))
+            snapshots.send(invalid)
+            try snapshots.send(snapshot(account, dates: [99], count: 1))
+            #expect(closed)
+            #expect(updates.map { $0.map(\.timeIntervalSince1970) } == [[], [8, 42], [42]])
+        }
+    }
+
     @Test func ordinaryUsageWarningRequiresExplicitFreshRestriction() throws {
         for (value, restricted) in [("false", true), ("true", false), ("null", false)] {
             let response = try TestFixtures.decode(AccountRateLimitsResponse.self, "{\"ordinaryUsageAllowed\":\(value),\"rateLimits\":{\"primary\":{\"usedPercent\":100}}}")

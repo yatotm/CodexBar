@@ -34,16 +34,6 @@ final class ActivityCenterPanelController {
         self.settings = settings
         self.activityPresentation = activityPresentation
         self.presentationState = presentationState
-
-        activityPresentation.$snapshot
-            .dropFirst()
-            .sink { [weak self] snapshot in
-                guard let self, presentationState.isPresented else {
-                    return
-                }
-                schedulePanelUpdate(hasContent: snapshot.hasTaskCenterContent)
-            }
-            .store(in: &cancellables)
     }
 
     var isVisible: Bool {
@@ -73,9 +63,13 @@ final class ActivityCenterPanelController {
 
     func hide(immediate: Bool = false) {
         cancelScheduledPresentation()
+        cancelScheduledPanelUpdate()
+        cancellables.removeAll()
+        currentContext = nil
+        menuSurfaceWindow = nil
+        menuContentView = nil
         // 热力图 hover 等高频路径会盲调 hide; 已隐藏时跳过 @Published 写入, 避免整个菜单重算
         if presentationState.isPresented || presenter.isVisible {
-            cancelScheduledPanelUpdate()
             presentationState.isPresented = false
         } else if !immediate {
             return
@@ -124,6 +118,16 @@ final class ActivityCenterPanelController {
         relativeTo menuSurfaceWindow: NSWindow?,
         contentView: NSView?
     ) {
+        cancelScheduledPanelUpdate()
+        activityPresentation.$snapshot
+            .map { snapshot -> CGSize? in
+                guard snapshot.hasTaskCenterContent else { return nil }
+                return CodexActivityCenterView.panelSize(maximumHeight: .greatestFiniteMagnitude, snapshot: snapshot)
+            }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] size in self?.schedulePanelUpdate(hasContent: size != nil) }
+            .store(in: &cancellables)
         let snapshot = activityPresentation.snapshot
         guard snapshot.hasTaskCenterContent,
               let menuSurfaceWindow else {
@@ -132,17 +136,18 @@ final class ActivityCenterPanelController {
         }
 
         let panel = contentHost.ensurePanel()
-        cancelScheduledPanelUpdate()
         currentContext = context
         self.menuSurfaceWindow = menuSurfaceWindow
         menuContentView = contentView
-        let layout = panelLayout(
+        guard let layout = panelLayout(
             context: context,
             menuSurfaceWindow: menuSurfaceWindow,
             contentView: contentView,
-            snapshot: snapshot,
-            allowsCachedAnchor: false
-        )
+            snapshot: snapshot
+        ) else {
+            hide(immediate: true)
+            return
+        }
 
         updateContent(panelSize: layout.size)
         panel.level = menuSurfaceWindow.level
@@ -151,32 +156,36 @@ final class ActivityCenterPanelController {
             SidePanelSupport.restoreMenuSurfaceKeyWindow(menuSurfaceWindow)
         }
         presenter.present(panel, at: layout.position, relativeTo: menuSurfaceWindow, animated: settings.areEntranceAnimationsEnabled)
+        context.anchorProvider.layoutChanges(in: menuSurfaceWindow)
+            .sink { [weak self] in
+                guard let self, activityPresentation.snapshot.hasTaskCenterContent else { return }
+                if !updateVisibleLayout(for: activityPresentation.snapshot) {
+                    schedulePanelUpdate(hasContent: true)
+                }
+            }.store(in: &cancellables)
     }
 
     private func panelLayout(
         context: CodexActivityCenterPanelContext,
         menuSurfaceWindow: NSWindow,
         contentView: NSView?,
-        snapshot: CodexActivitySnapshot,
-        allowsCachedAnchor: Bool = true
-    ) -> (size: CGSize, position: SidePanelPosition) {
+        snapshot: CodexActivitySnapshot
+    ) -> (size: CGSize, position: SidePanelPosition)? {
         let menuSurfaceFrame = SidePanelSupport.contentScreenFrame(
             for: contentView,
             in: menuSurfaceWindow
         ) ?? menuSurfaceWindow.frame
         let screen = menuSurfaceWindow.screen ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? menuSurfaceFrame
-        let alignmentScreenFrame = SidePanelSupport.validatedAlignmentScreenFrame(
+        guard let alignmentScreenFrame = SidePanelSupport.validatedAlignmentScreenFrame(
             context.anchorProvider.currentScreenFrame(
                 in: menuSurfaceWindow,
-                allowingCachedFrame: allowsCachedAnchor
+                allowingCachedFrame: false
             ),
             menuSurfaceFrame: menuSurfaceFrame
-        )
+        ) else { return nil }
         let screenMaximumHeight = visibleFrame.height - SidePanelSupport.Metrics.screenPadding * 2
-        let menuMaximumHeight = alignmentScreenFrame.map {
-            $0.maxY - menuSurfaceFrame.minY
-        } ?? screenMaximumHeight
+        let menuMaximumHeight = max(1, alignmentScreenFrame.maxY - menuSurfaceFrame.minY)
         let panelSize = CodexActivityCenterView.panelSize(
             maximumHeight: min(screenMaximumHeight, menuMaximumHeight),
             snapshot: snapshot
@@ -193,32 +202,19 @@ final class ActivityCenterPanelController {
         return (panelSize, position)
     }
 
-    private func updateVisibleLayout(for snapshot: CodexActivitySnapshot) {
-        guard let panel = contentHost.panel,
-              panel.isVisible,
-              let currentContext,
-              let menuSurfaceWindow else {
-            return
-        }
-
-        let layout = panelLayout(
-            context: currentContext,
-            menuSurfaceWindow: menuSurfaceWindow,
-            contentView: menuContentView,
-            snapshot: snapshot
-        )
-        guard panel.frame != layout.position.frame else {
-            return
-        }
-        guard settings.areEntranceAnimationsEnabled else {
+    @discardableResult
+    private func updateVisibleLayout(for snapshot: CodexActivitySnapshot) -> Bool {
+        guard let panel = contentHost.panel, panel.isVisible, let currentContext, let menuSurfaceWindow,
+              let layout = panelLayout(
+                  context: currentContext,
+                  menuSurfaceWindow: menuSurfaceWindow,
+                  contentView: menuContentView,
+                  snapshot: snapshot
+              ) else { return false }
+        if panel.frame != layout.position.frame {
             panel.setFrame(layout.position.frame, display: true)
-            return
         }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = Metrics.contentUpdateDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            panel.animator().setFrame(layout.position.frame, display: true)
-        }
+        return true
     }
 
     private func schedulePanelUpdate(hasContent: Bool) {
@@ -239,9 +235,7 @@ final class ActivityCenterPanelController {
             }
 
             panelUpdateTask = nil
-            if hasContent {
-                updateVisibleLayout(for: snapshot)
-            } else {
+            if !hasContent || !updateVisibleLayout(for: snapshot) {
                 hide()
             }
         }
