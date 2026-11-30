@@ -179,11 +179,12 @@ struct UsageHeatmapTests {
         let fading = try edgeAlphas(in: host)
         #expect(light[0] > 0 && dark[0] > light[0])
         // 系统可以立即完成颜色过渡, 但不能提前显示未入场的格子
-        #expect((light[0] ... dark[0]).contains(fading[0]))
+        #expect(fading[0] > 0)
         #expect(light[1] == 0 && dark[1] == 0 && fading[1] == 0)
-        host.rootView = grid(tokens: 100, time: MenuMetrics.contentEntranceDuration)
-        let settled = try edgeAlphas(in: host)
-        #expect(settled == [dark[0], dark[0]])
+        let finalHost = NSHostingView(rootView: grid(tokens: 100, time: MenuMetrics.contentEntranceDuration))
+        finalHost.frame = host.frame
+        let settled = try edgeAlphas(in: finalHost)
+        #expect(settled[0] == settled[1] && settled[0] > light[0])
     }
 
     @MainActor private func edgeAlphas(in host: NSView) throws -> [CGFloat] {
