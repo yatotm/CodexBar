@@ -59,10 +59,15 @@ private enum WakeScheduleCleanupTrigger: String {
     case helperTermination
 }
 
-private enum AutoResetWakeScheduler {
+struct HelperWakeOperations: Sendable {
+    var replace: @Sendable (Date?) -> IOReturn
+    var eventCount: @Sendable () -> Int
+
+    static let system = Self(replace: replaceSchedule, eventCount: { ownedEvents().count })
+
     static let owner = CodexBarHelperIPC.machServiceName + ".auto-reset"
 
-    static func replaceSchedule(with date: Date?) -> IOReturn {
+    private static func replaceSchedule(with date: Date?) -> IOReturn {
         let cancelResult = cancelOwnedEvents()
         guard cancelResult == kIOReturnSuccess else {
             return cancelResult
@@ -87,10 +92,6 @@ private enum AutoResetWakeScheduler {
             return kIOReturnError
         }
         return kIOReturnSuccess
-    }
-
-    static var ownedEventCount: Int {
-        ownedEvents().count
     }
 
     private static func cancelOwnedEvents() -> IOReturn {
@@ -216,6 +217,7 @@ final class CodexBarHelperRuntime: NSObject, NSXPCListenerDelegate, @unchecked S
 
     private let queue = DispatchQueue(label: CodexBarHelperIPC.machServiceName + ".state")
     private let ownershipStore: any OwnershipStoring
+    private let wakeScheduler: HelperWakeOperations
     private let sleepOperations: HelperSleepOperations
     private var ownership = SleepOwnership.idle
     private var transactionID = UUID()
@@ -231,7 +233,8 @@ final class CodexBarHelperRuntime: NSObject, NSXPCListenerDelegate, @unchecked S
     private var signalSources = [DispatchSourceSignal]()
     private var listener: NSXPCListener?
 
-    init(ownershipStore: (any OwnershipStoring)? = nil, sleepOperations: HelperSleepOperations = .system) {
+    init(ownershipStore: (any OwnershipStoring)? = nil, sleepOperations: HelperSleepOperations = .system, wakeScheduler: HelperWakeOperations = .system) {
+        self.wakeScheduler = wakeScheduler
         self.ownershipStore = ownershipStore ?? OwnershipStore(url: CodexBarHelperStorage.ownershipURL)
         self.sleepOperations = sleepOperations
         super.init()
@@ -412,50 +415,39 @@ final class CodexBarHelperRuntime: NSObject, NSXPCListenerDelegate, @unchecked S
                 return
             }
 
-            let date: Date?
             if unixTimestamp == 0 {
-                date = nil
-            } else {
-                let requestedDate = Date(timeIntervalSince1970: unixTimestamp)
-                guard requestedDate > Date() else {
-                    reply(kIOReturnBadArgument)
+                if let owner = autoResetWakeConnectionIdentifier, owner != identifier {
+                    reply(kIOReturnSuccess)
                     return
                 }
-                date = requestedDate
+                guard autoResetWakeConnectionIdentifier != nil || isAutoResetWakeCleanupPending else {
+                    reply(kIOReturnSuccess)
+                    return
+                }
+                reply(cancelAutoResetWakeSchedule(trigger: .appRequest))
+                return
             }
 
-            if date == nil {
-                autoResetWakeConnectionIdentifier = nil
-            } else {
-                autoResetWakeConnectionIdentifier = identifier
+            let date = Date(timeIntervalSince1970: unixTimestamp)
+            guard date > Date() else {
+                reply(kIOReturnBadArgument)
+                return
             }
-
-            let result: IOReturn = if date == nil {
-                cancelAutoResetWakeSchedule(trigger: .appRequest)
-            } else {
-                AutoResetWakeScheduler.replaceSchedule(with: date)
-            }
+            let result = wakeScheduler.replace(date)
             guard result == kIOReturnSuccess else {
-                if date != nil {
+                if autoResetWakeConnectionIdentifier == nil {
+                    isAutoResetWakeCleanupPending = true
                     scheduleOwnershipTimerIfNeeded()
                 }
-                let details = LogFields.joined(
-                    "action=\(date == nil ? "cancel" : "schedule")",
-                    "code=\(result)"
-                )
-                helperLog.error("自动重置唤醒计划更新失败: \(details, privacy: .public)")
+                helperLog.error("自动重置唤醒计划设置失败: code=\(result)")
                 reply(result)
                 return
             }
 
-            if date != nil {
-                isAutoResetWakeCleanupPending = false
-                scheduleOwnershipTimerIfNeeded()
-            }
-            if let date {
-                let epoch = Int(date.timeIntervalSince1970)
-                helperLog.notice("自动重置唤醒计划已设置: epoch=\(epoch)")
-            }
+            autoResetWakeConnectionIdentifier = identifier
+            isAutoResetWakeCleanupPending = false
+            scheduleOwnershipTimerIfNeeded()
+            helperLog.notice("自动重置唤醒计划已设置: epoch=\(Int(date.timeIntervalSince1970))")
             reply(kIOReturnSuccess)
         }
     }
@@ -525,18 +517,19 @@ final class CodexBarHelperRuntime: NSObject, NSXPCListenerDelegate, @unchecked S
         trigger: WakeScheduleCleanupTrigger
     ) -> IOReturn {
         defer { scheduleOwnershipTimerIfNeeded() }
-        let result = AutoResetWakeScheduler.replaceSchedule(with: nil)
+        let result = wakeScheduler.replace(nil)
         guard result == kIOReturnSuccess else {
             isAutoResetWakeCleanupPending = true
             let details = LogFields.joined(
                 "reason=\(trigger.rawValue)",
                 "code=\(result)",
-                "remaining=\(AutoResetWakeScheduler.ownedEventCount)"
+                "remaining=\(wakeScheduler.eventCount())"
             )
             helperLog.error("自动重置唤醒计划取消失败: \(details, privacy: .public)")
             return result
         }
 
+        autoResetWakeConnectionIdentifier = nil
         isAutoResetWakeCleanupPending = false
         helperLog.notice(
             "自动重置唤醒计划已取消: reason=\(trigger.rawValue, privacy: .public)"
@@ -840,7 +833,7 @@ final class CodexBarHelperRuntime: NSObject, NSXPCListenerDelegate, @unchecked S
     }
 
     private func recoverAutoResetWakeScheduleAtStartup() {
-        let initialEventCount = AutoResetWakeScheduler.ownedEventCount
+        let initialEventCount = wakeScheduler.eventCount()
         guard initialEventCount > 0 else {
             return
         }
@@ -850,7 +843,7 @@ final class CodexBarHelperRuntime: NSObject, NSXPCListenerDelegate, @unchecked S
             if delay > 0 {
                 Thread.sleep(forTimeInterval: delay)
             }
-            lastResult = AutoResetWakeScheduler.replaceSchedule(with: nil)
+            lastResult = wakeScheduler.replace(nil)
             if lastResult == kIOReturnSuccess {
                 helperLog.notice(
                     "自动重置遗留唤醒计划已清理: reason=helperStartup count=\(initialEventCount)"
@@ -863,28 +856,28 @@ final class CodexBarHelperRuntime: NSObject, NSXPCListenerDelegate, @unchecked S
         let details = LogFields.joined(
             "reason=\(WakeScheduleCleanupTrigger.helperStartup.rawValue)",
             "code=\(lastResult)",
-            "remaining=\(AutoResetWakeScheduler.ownedEventCount)"
+            "remaining=\(wakeScheduler.eventCount())"
         )
         helperLog.error("自动重置遗留唤醒计划清理失败: \(details, privacy: .public)")
     }
 
-    private func installOwnershipTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.setEventHandler { [weak self] in
-            guard let self else {
-                return
-            }
+    func enqueueOwnershipCheck() {
+        queue.async { [self] in
             if activeClientCount > 0 {
                 _ = reconcileRequestedSleep(logsExternalState: false)
             } else if ownership.needsRestore, watchdogs.isEmpty {
                 _ = restoreOwnedSleep(trigger: .ownershipCheck)
             }
-            if isAutoResetWakeCleanupPending,
-               autoResetWakeConnectionIdentifier == nil {
-                _ = cancelAutoResetWakeSchedule(trigger: .ownershipCheck)
+            if isAutoResetWakeCleanupPending {
+                cancelAutoResetWakeSchedule(trigger: .ownershipCheck)
             }
             scheduleOwnershipTimerIfNeeded()
         }
+    }
+
+    private func installOwnershipTimer() {
+        let timer = DispatchSource.makeTimerSource()
+        timer.setEventHandler { [weak self] in self?.enqueueOwnershipCheck() }
         ownershipTimer = timer
         scheduleOwnershipTimerIfNeeded(force: true)
         timer.resume()

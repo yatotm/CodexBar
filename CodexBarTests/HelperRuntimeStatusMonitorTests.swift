@@ -3,6 +3,32 @@ import Testing
 
 @Suite(.timeLimit(.minutes(1)))
 struct HelperRuntimeStatusMonitorTests {
+    @Test(arguments: [false, true])
+    func inFlightWakeRequestConvergesToLatestTarget(clear: Bool) async {
+        let helper = MonitorHelper()
+        let scheduler = AutoResetWakeScheduler(newConnection: { MonitorConnection(helper: helper) })
+        defer { scheduler.stop() }
+        let (dates, sender) = AsyncStream<TimeInterval>.makeStream()
+        helper.onWakeDate = { sender.yield($0) }
+        var requests = dates.makeAsyncIterator()
+        let first = Date().addingTimeInterval(1800)
+        let second = first.addingTimeInterval(600)
+        scheduler.setWakeDate(first)
+        scheduler.setHelperReady(true)
+        #expect(await requests.next() == first.timeIntervalSince1970)
+        helper.wakeReply?(0)
+        scheduler.setWakeDate(second)
+        #expect(await requests.next() == second.timeIntervalSince1970)
+        if clear {
+            scheduler.autoResetRequestDidChange(false)
+        } else {
+            scheduler.setWakeDate(first)
+        }
+        helper.wakeReply?(0)
+        #expect(await requests.next() == (clear ? 0 : first.timeIntervalSince1970))
+        helper.wakeReply?(0)
+    }
+
     @Test func observationCanRestartAfterCancellationBeforeFirstTick() async {
         let monitor = HelperRuntimeStatusMonitor()
         defer { monitor.cancelObservation() }
@@ -123,6 +149,8 @@ private final nonisolated class MonitorConnection: NSXPCConnection {
         super.init()
     }
 
+    override func resume() {}
+
     override func remoteObjectProxyWithErrorHandler(_: @escaping (any Error) -> Void) -> Any {
         helper
     }
@@ -133,6 +161,7 @@ private final class MonitorHelper: NSObject, CodexBarHelperProtocol {
     let statusRequested = MonitorCheckpoint()
     let wakeRequested = MonitorCheckpoint()
     var statusReply: (@Sendable (Int32, Int, Int, Bool) -> Void)?
+    var onWakeDate: ((TimeInterval) -> Void)?
     var wakeReply: (@Sendable (Int32) -> Void)?
 
     nonisolated func getSleepPreventionStatus(reply: @escaping @Sendable (Int32, Int, Int, Bool) -> Void) {
@@ -142,8 +171,9 @@ private final class MonitorHelper: NSObject, CodexBarHelperProtocol {
         }
     }
 
-    nonisolated func setAutoResetWakeSchedule(_: TimeInterval, reply: @escaping @Sendable (Int32) -> Void) {
+    nonisolated func setAutoResetWakeSchedule(_ timestamp: TimeInterval, reply: @escaping @Sendable (Int32) -> Void) {
         MainActor.assumeIsolated {
+            onWakeDate?(timestamp)
             wakeReply = reply
             wakeRequested.signal()
         }
