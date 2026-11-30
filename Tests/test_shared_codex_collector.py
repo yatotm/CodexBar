@@ -121,6 +121,27 @@ class SharedGraphTests(unittest.TestCase):
         graph.consume(event("thread/status/changed", status=dict(type="active", activeFlags=["waitingOnUserInput"])), 1002)
         self.assertEqual(graph.tasks(1002)[0]["state"], "waiting")
 
+    def test_boolean_request_id_cannot_create_or_clear_an_approval(self):
+        graph = active_graph()
+        request = event("item/commandExecution/requestApproval", itemId="tool")
+        request["id"] = True
+        graph.consume(request, 1001)
+        self.assertEqual(graph.tasks(1001)[0]["state"], "running")
+        request["id"] = "True"
+        graph.consume(request, 1002)
+        graph.consume(dict(method="serverRequest/resolved", params=dict(requestId=True)), 1003)
+        self.assertEqual(graph.tasks(1003)[0]["state"], "waiting")
+        graph.consume(dict(method="serverRequest/resolved", params=dict(requestId="True")), 1004)
+        self.assertEqual(graph.tasks(1004)[0]["state"], "running")
+
+    def test_matching_turn_id_on_child_and_root_does_not_hide_child(self):
+        graph = active_graph()
+        graph.metadata(dict(id="child", parentThreadId="root", source={"subAgent": {}}))
+        graph.turn("child", dict(id="turn", rootTurnId="turn", status="inProgress", startedAt=1001), 1001)
+        graph.turn("root", dict(id="turn", status="completed", completedAt=1002), 1002)
+        rows = graph.tasks(1002)
+        self.assertEqual([(r["state"], r["activeSubagentCount"]) for r in rows], [("running", 1)])
+
     def test_approval_and_matching_resolution(self):
         graph = active_graph()
         request = event("item/commandExecution/requestApproval", itemId="tool", startedAtMs=1001000, command="secret")
@@ -804,7 +825,7 @@ class ObserverTests(unittest.TestCase):
         graph = shared.TaskGraph()
         rpc = self.rpc(graph, ["root", "second"])
         observer = shared.Observer(rpc, graph)
-        with patch.object(shared.time, "monotonic", side_effect=[0, 2]):
+        with patch.object(shared.time, "monotonic", side_effect=[0, 0, 2]):
             observer.reconcile(now=1001)
         self.assertTrue(graph.available)
         self.assertFalse(graph.reconciliation_complete)
@@ -832,6 +853,107 @@ class ObserverTests(unittest.TestCase):
         observer.reconcile(now=1006)
         self.assertEqual(graph.tasks(1006)[0]["state"], "running")
         self.assertTrue(graph.reconciliation_complete)
+
+    def test_slow_discovery_resumes_cursor_before_replacing_complete_loaded_set(self):
+        graph = shared.TaskGraph()
+        graph.loaded = {"previous"}
+        rpc = self.rpc(graph, [])
+        original = rpc.request
+        cursors = []
+        def request(method, params):
+            if method == "thread/loaded/list":
+                cursors.append(params.get("cursor"))
+                return {"data": ["slow"], "nextCursor": "next"} if not params.get("cursor") else {"data": ["other"]}
+            return original(method, params)
+        rpc.request = request
+        observer = shared.Observer(rpc, graph)
+        with patch.object(shared.time, "monotonic", side_effect=[0, 2]):
+            observer.reconcile(force=True, now=1000)
+        self.assertEqual(graph.loaded, {"previous"})
+        self.assertTrue(graph.available)
+        self.assertFalse(graph.reconciliation_complete)
+        observer.reconcile(now=1005)
+        self.assertEqual(cursors, [None, "next"])
+        self.assertEqual(graph.loaded, {"slow", "other"})
+        self.assertTrue(graph.reconciliation_complete)
+
+    def test_slow_thread_does_not_disconnect_other_threads(self):
+        graph = shared.TaskGraph()
+        rpc = self.rpc(graph, ["bad", "good"])
+        original = rpc.request
+        def request(method, params):
+            if method == "thread/read" and params.get("threadId") == "bad":
+                raise shared.CollectorError("rpc-timeout")
+            return original(method, params)
+        rpc.request = request
+        observer = shared.Observer(rpc, graph)
+        observer.reconcile(force=True, now=1001)
+        self.assertTrue(graph.available)
+        self.assertFalse(graph.reconciliation_complete)
+        self.assertEqual([r["id"] for r in graph.tasks(1001)], [shared.digest("codex", "good", "turn")])
+        rpc.request = original
+        observer.reconcile(now=1006)
+        self.assertTrue(graph.reconciliation_complete)
+
+    def test_nested_child_backfills_exact_grandparent_turn_across_slices(self):
+        graph = shared.TaskGraph()
+        graph.metadata(dict(id="middle", parentThreadId="root", source={"subAgent": {}}))
+        graph.metadata(dict(id="leaf", parentThreadId="middle", source={"subAgent": {}}))
+        graph.turn("leaf", dict(id="leaf-turn", rootTurnId="early", status="inProgress", startedAt=990), 1000)
+        calls, clock = [], [0]
+        class FakeRPC:
+            def request(self, method, params):
+                tid = params.get("threadId")
+                calls.append((method, tid, params.get("cursor")))
+                if method == "thread/loaded/list":
+                    return {"data": ["leaf"]}
+                if method in ("thread/resume", "thread/read"):
+                    return {"thread": dict(id=tid, source="cli" if tid == "root" else {"subAgent": {}},
+                                           parentThreadId="middle" if tid == "leaf" else None,
+                                           status={"type": "idle" if tid == "root" else "active"})}
+                if tid == "leaf":
+                    return {"data": [dict(id="leaf-turn", rootTurnId="early", status="inProgress", startedAt=990)]}
+                cursor = params.get("cursor")
+                if cursor is None:
+                    return {"data": [], "nextCursor": "p1"}
+                clock[0] += 2
+                if cursor != "p3":
+                    return {"data": [], "nextCursor": "p2" if cursor == "p1" else "p3"}
+                return {"data": [dict(id="early", status="completed", startedAt=980, completedAt=992)]}
+        observer = shared.Observer(FakeRPC(), graph)
+        with patch.object(shared.time, "monotonic", side_effect=lambda: clock[0]):
+            for index, now in enumerate((1000, 1005, 1010), 1):
+                observer.reconcile(force=index == 1, now=now)
+                self.assertNotIn("root", observer.failures)
+                self.assertEqual(len([c for _, tid, c in calls if tid == "root" and c]), index)
+        rows = graph.tasks(1010)
+        self.assertEqual([(r["id"], r["activeSubagentCount"], r["state"]) for r in rows],
+                         [(shared.digest("codex", "root", "early"), 1, "running")])
+        self.assertNotIn(("thread/resume", "root", None), calls)
+        self.assertEqual([c for method, tid, c in calls if method == "thread/turns/list" and tid == "root" and c], ["p1", "p2", "p3"])
+        self.assertTrue(graph.reconciliation_complete)
+
+    def test_recent_terminal_orphan_backfills_only_in_background(self):
+        graph = shared.TaskGraph()
+        graph.metadata(dict(id="child", source={"subAgent": {}}, parentThreadId="root"))
+        graph.turn("child", dict(id="child-turn", rootTurnId="turn", status="completed", completedAt=997), 1000)
+        rpc = self.rpc(graph, [], thread_status="idle")
+        original = rpc.request
+        def request(method, params):
+            if method == "thread/turns/list":
+                return {"data": [dict(id="turn", status="completed", completedAt=998)]}
+            return original(method, params)
+        rpc.request = request
+        observer = shared.Observer(rpc, graph)
+        observer.reconcile(force=True, now=1000)
+        self.assertEqual([method for method, _ in rpc.calls], ["thread/loaded/list"])
+        self.assertTrue(graph.reconciliation_complete)
+        observer.reconcile(now=1005)
+        self.assertEqual(graph.root_for(("child", "child-turn")), ("root", "turn"))
+        self.assertNotIn("thread/resume", [method for method, _ in rpc.calls])
+        rpc.calls.clear()
+        observer.reconcile(now=1010)
+        self.assertEqual([method for method, _ in rpc.calls], ["thread/loaded/list"])
 
     def test_thread_failures_back_off_and_delayed_source_can_recover(self):
         graph = active_graph()
@@ -911,6 +1033,20 @@ class ObserverTests(unittest.TestCase):
 
 
 class WebSocketTests(unittest.TestCase):
+    def test_only_integer_reply_id_can_match_first_request(self):
+        def serve(connection):
+            _, request = self.receive(connection)
+            for invalid in (True, float(request["id"]), str(request["id"])):
+                self.send(connection, dict(id=invalid, result={"invalid": True}))
+            self.send(connection, dict(id=request["id"], result={"valid": True}))
+        path, errors = self.server(serve)
+        rpc = shared.RPC(path, lambda _: None)
+        try:
+            self.assertEqual(rpc.request("thread/read", {"threadId": "example"}), {"valid": True})
+        finally:
+            rpc.close()
+        self.assertFalse(errors)
+
     def test_probe_consumes_shared_state_table_and_uses_websocket_without_inventing_idle_tasks(self):
         loaded = []
         def serve(connection):

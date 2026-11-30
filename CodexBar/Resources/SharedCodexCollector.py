@@ -247,7 +247,7 @@ class RPC:
             result = self.transport.receive(max(0, deadline - time.monotonic()))
             if result is None:
                 break
-            if result.get("id") == sequence and ("result" in result or "error" in result):
+            if type(result.get("id")) is int and result["id"] == sequence and ("result" in result or "error" in result):
                 if "error" in result:
                     error = result["error"]
                     if isinstance(error, dict) and error.get("code") == -32600:
@@ -478,7 +478,8 @@ class TaskGraph:
         if not isinstance(method, str):
             return
         if method == "serverRequest/resolved":
-            request = text(str(params.get("requestId")))
+            raw = params.get("requestId")
+            request = text(str(raw)) if type(raw) in (int, str) else None
             if request:
                 for node in self.turns.values():
                     if node["requests"].pop(request, None) is not None:
@@ -551,7 +552,8 @@ class TaskGraph:
         elif method in APPROVALS or method in ("item/tool/requestUserInput", "mcpServer/elicitation/request"):
             if params.get("mode") == "openai/userVerification":
                 return
-            request = text(str(envelope.get("id"))) if "id" in envelope else None
+            raw = envelope.get("id")
+            request = text(str(raw)) if type(raw) in (int, str) else None
             if not request:
                 return
             blocking = True if method in APPROVALS else params.get("isBlocking") if type(params.get("isBlocking")) is bool else None
@@ -712,6 +714,16 @@ class TaskGraph:
                 node["items"].clear()
                 node["stage"] = "unknown"
 
+    def root_thread(self, thread):
+        seen = set()
+        while thread not in seen and len(seen) < 128 and not self.ignores(thread):
+            seen.add(thread)
+            parent = self.threads.get(thread, {}).get("parent")
+            if not parent:
+                return thread
+            thread = parent
+        return None
+
     def root_for(self, key):
         if self.ignores(key[0]):
             return None
@@ -723,16 +735,9 @@ class TaskGraph:
         root = node.get("root")
         if not root:
             return None
-        current, ancestors = key[0], set()
-        while current and current not in ancestors and len(ancestors) < 128:
-            ancestors.add(current)
-            current = self.threads.get(current, {}).get("parent")
-        matches = [candidate for candidate in self.turns if candidate[1] == root and candidate[0] in ancestors]
-        if len(matches) != 1:
-            return None
-        candidate = matches[0]
-        metadata = self.threads.get(candidate[0], {})
-        return candidate if metadata.get("origin") in ("main", "unknown") and not metadata.get("parent") and not self.ignores(candidate[0]) else None
+        owner = self.root_thread(key[0])
+        candidate = (owner, root)
+        return candidate if candidate in self.turns and self.threads.get(owner, {}).get("origin") in ("main", "unknown") else None
 
     def tasks(self, now=None):
         now = time.time() if now is None else now
@@ -802,6 +807,13 @@ class TaskGraph:
         retained = {key[0] for key in self.turns} | self.loaded
         retained.update(child for root, children in self.children.items() if root in keep
                         for child, running in children.items() if running)
+        # 中间父线程可能没有本机已知的轮次, 子线程仍需要其父链来定位根轮次
+        pending = list(retained)
+        while pending:
+            parent = self.threads.get(pending.pop(), {}).get("parent")
+            if parent in self.threads and parent not in retained:
+                retained.add(parent)
+                pending.append(parent)
         self.lifecycle = {k: v for k, v in self.lifecycle.items() if k in retained}
         self.unavailable_providers.intersection_update(retained)
         self.threads = {key: value for key, value in self.threads.items() if key in retained}
@@ -939,12 +951,14 @@ class Observer:
         self.verified = set()
         self.failures = {}
         self.seen_lifecycle = {}
+        self.discovery = None
         self.graph.reconciliation_complete = False
 
     def loaded_threads(self):
-        loaded, cursors = set(), set()
-        cursor = None
-        for _ in range(10):
+        loaded, cursors, cursor, checkpoint = self.discovery or (set(), set(), None, self.graph.sequence)
+        self.discovery = None
+        deadline = time.monotonic() + 1
+        while len(cursors) < 10:
             params = dict(limit=100)
             if cursor:
                 params["cursor"] = cursor
@@ -958,15 +972,25 @@ class Observer:
             cursor = result.get("nextCursor")
             if cursor is None:
                 return loaded
-            if not text(cursor, 4096) or cursor in cursors:
+            if not isinstance(cursor, str) or not 0 < len(cursor) <= 4096 or cursor in cursors:
                 raise CollectorError("invalid-cursor")
             cursors.add(cursor)
+            if time.monotonic() >= deadline:
+                # 分页尚未结束时保留上一份完整列表, 下一轮从已收到的游标继续
+                self.discovery = loaded, cursors, cursor, checkpoint
+                return None
         raise CollectorError("loaded-list-truncated")
 
     def reconcile(self, force=False, now=None):
         now = time.time() if now is None else now
-        checkpoint = self.graph.sequence
+        checkpoint = self.discovery[3] if self.discovery else self.graph.sequence
         loaded = self.loaded_threads()
+        if loaded is None:
+            if not self.graph.available or self.graph.reconciliation_complete:
+                self.graph.sequence += 1
+                self.graph.available = True
+                self.graph.reconciliation_complete = False
+            return
         for identifier in loaded - self.graph.loaded:
             revision, change = self.graph.lifecycle.get(identifier, (0, None))
             if revision <= checkpoint and change in ("thread/closed", "thread/archived"):
@@ -983,40 +1007,49 @@ class Observer:
                     self.subscribed.discard(identifier)
         self.seen_lifecycle = self.graph.lifecycle.copy()
         active = {key[0] for key, node in self.graph.turns.items() if is_live(node)}
-        candidates = sorted(self.required_threads(), key=lambda key: (self.checked.get(key, 0), key))
+        live_parents = self.missing_parent_turns(now, live_only=True)
+        required = self.required_threads(live_parents)
+        parents = live_parents if force or not self.graph.reconciliation_complete else self.missing_parent_turns(now, live_only=False)
+        candidates = sorted(required | parents.keys(), key=lambda key: (key not in required, self.checked.get(key, 0), key))
         deadline = time.monotonic() + (20 if force else 1)
         for identifier in candidates:
             if self.graph.retired(identifier):
                 continue
             failure = self.failures.get(identifier)
-            retry_at = failure[2] if failure else self.checked.get(identifier, 0) + (5 if identifier in active else 60)
+            fast = identifier in active or identifier in live_parents or identifier in self.scans
+            retry_at = failure[2] if failure else self.checked.get(identifier, 0) + (5 if fast else 60)
             if not force and now < retry_at:
                 continue
             try:
-                complete = self.reconcile_thread(identifier, loaded, force, now)
+                complete = self.reconcile_thread(identifier, loaded, force, now, parents.get(identifier, ()))
+                advancing = identifier in self.scans
                 self.graph.unavailable_providers.discard(identifier)
             except ThreadChanged:
                 self.verified.discard(identifier)
                 continue
             except CollectorError as error:
-                if not isinstance(error, RPCError) and str(error) not in {"invalid-thread", "invalid-turn", "invalid-turn-list", "invalid-turn-cursor"}:
+                if not isinstance(error, RPCError) and str(error) not in {"rpc-timeout", "invalid-thread", "invalid-turn", "invalid-turn-list", "invalid-turn-cursor"}:
                     raise
                 if isinstance(error, ThreadProviderError):
                     self.graph.unavailable_providers.add(identifier)
                 else:
                     self.graph.unavailable_providers.discard(identifier)
-                complete = False
-                self.subscribed.discard(identifier)
-                self.scans.pop(identifier, None)
+                complete = advancing = False
+                if str(error) != "rpc-timeout":
+                    self.subscribed.discard(identifier)
+                    self.scans.pop(identifier, None)
             if complete:
                 self.verified.add(identifier)
                 self.failures.pop(identifier, None)
             else:
                 self.verified.discard(identifier)
-                count, started, _ = self.failures.get(identifier, (0, now, now))
-                count = min(4, count + 1)
-                delay = (5, 15, 30, 60)[count - 1] if now - started < 60 else 60
-                self.failures[identifier] = (count, started, now + delay)
+                if advancing:
+                    self.failures.pop(identifier, None)
+                else:
+                    count, started, _ = self.failures.get(identifier, (0, now, now))
+                    count = min(4, count + 1)
+                    delay = (5, 15, 30, 60)[count - 1] if now - started < 60 else 60
+                    self.failures[identifier] = (count, started, now + delay)
                 for key, node in self.graph.turns.items():
                     if key[0] == identifier and is_live(node) and not (
                             identifier in self.scans and node["verified"] and not node.get("rechecking")):
@@ -1027,19 +1060,20 @@ class Observer:
             self.checked[identifier] = now
             if time.monotonic() >= deadline:
                 break
-        retained = self.required_threads()
+        required = self.required_threads(self.missing_parent_turns(now, live_only=True))
+        retained = required | self.missing_parent_turns(now, live_only=False).keys()
         self.verified.intersection_update(retained)
         self.checked = {key: value for key, value in self.checked.items() if key in retained}
         self.scans = {key: value for key, value in self.scans.items() if key in retained}
         self.failures = {key: value for key, value in self.failures.items() if key in retained}
         unavailable = self.graph.unavailable_providers
         unavailable.intersection_update(retained)
-        required = retained - unavailable
-        complete = required.issubset(self.verified) and not (self.pending_threads() - unavailable) and all(
-            self.seen_lifecycle.get(thread) == self.graph.lifecycle.get(thread) for thread in required) and all(
+        available = required - unavailable
+        complete = available.issubset(self.verified) and not (self.pending_threads() - unavailable) and all(
+            self.seen_lifecycle.get(thread) == self.graph.lifecycle.get(thread) for thread in available) and all(
             not is_live(node) or key[0] in unavailable or self.graph.ignores(key[0]) or (node["verified"] and self.graph.root_for(key) is not None)
             for key, node in self.graph.turns.items())
-        if retained and retained == unavailable:
+        if required and not available:
             complete = False
         if self.graph.reconciliation_complete != complete:
             self.graph.sequence += 1
@@ -1056,15 +1090,24 @@ class Observer:
         observed = {(self.graph.root_for(key), key[0]) for key in self.graph.turns if key[0] in children}
         return {child for _, child in pending - observed}
 
-    def required_threads(self):
+    def missing_parent_turns(self, now, live_only):
+        targets = {}
+        for (thread, _), node in self.graph.turns.items():
+            if not node.get("root") or node.get("detached") or not self.graph.threads.get(thread, {}).get("parent"):
+                continue
+            if not is_live(node) and (live_only or now - node["updated"] >= 600):
+                continue
+            owner = self.graph.root_thread(thread)
+            if owner and owner != thread and not self.graph.retired(owner) and (owner, node["root"]) not in self.graph.turns:
+                targets.setdefault(owner, set()).add(node["root"])
+        return targets
+
+    def required_threads(self, parents):
         active = {key[0] for key, node in self.graph.turns.items() if is_live(node)}
-        # 已结束子线程不再把父线程永久放入补读队列
-        parents = {self.graph.threads[key[0]].get("parent") for key, node in self.graph.turns.items()
-                   if is_live(node) and not self.graph.ignores(key[0]) and self.graph.root_for(key) is None}
-        return {thread for thread in self.graph.loaded | active | parents | self.pending_threads()
+        return {thread for thread in self.graph.loaded | active | parents.keys() | self.pending_threads()
                 if thread and not self.graph.ignores(thread) and not self.graph.retired(thread)}
 
-    def reconcile_thread(self, identifier, loaded, force, now):
+    def reconcile_thread(self, identifier, loaded, force, now, parent_turns):
         lifecycle = self.graph.lifecycle.get(identifier)
         def request(method, params):
             # 同一连接上的生命周期通知可能先于 RPC 回复到达
@@ -1101,22 +1144,28 @@ class Observer:
             raise CollectorError("invalid-turn-list")
         self.graph.reconcile(identifier, turns, now, checkpoint)
         targets = {key[1] for key, node in self.graph.turns.items() if key[0] == identifier and is_live(node)}
-        targets.update(node["root"] for key, node in self.graph.turns.items()
-                       if is_live(node) and node.get("root") and self.graph.root_for(key) is None
-                       and self.graph.threads.get(key[0], {}).get("parent") == identifier)
+        if not self.graph.threads[identifier].get("parent"):
+            targets.update(parent_turns)
         covered = {value.get("id") for value in turns if isinstance(value, dict)}
-        cursor, previously_seen = self.scans.get(identifier, (page.get("nextCursor"), set()))
+        cursor, previously_seen, previously_visited = self.scans.get(identifier, (page.get("nextCursor"), set(), set()))
+        visited = set(previously_visited)
         covered.update(previously_seen & targets)
         missing = targets - covered
         if not missing:
             cursor = None
-        visited = set()
-        for _ in range(4 if force else 1):
+        page_deadline = time.monotonic() + 1 if force and cursor is not None else None
+        for index in range(4 if force else 1):
             if not missing or cursor is None:
                 break
-            if not text(cursor, 4096) or cursor in visited:
+            # 每轮至少尝试一页, 慢会话保留游标, 让其他线程也能发布进展
+            if index and time.monotonic() >= page_deadline:
+                break
+            if not isinstance(cursor, str) or not 0 < len(cursor) <= 4096:
                 raise CollectorError("invalid-turn-cursor")
-            visited.add(cursor)
+            digest_cursor = hashlib.sha256(cursor.encode()).digest()
+            if digest_cursor in visited or len(visited) >= MAX_TURNS:
+                raise CollectorError("invalid-turn-cursor")
+            visited.add(digest_cursor)
             checkpoint = self.graph.sequence
             older = request("thread/turns/list", dict(threadId=identifier, limit=100, itemsView="notLoaded", cursor=cursor))
             values = older.get("data")
@@ -1131,7 +1180,7 @@ class Observer:
                 raise CollectorError("invalid-turn-cursor")
             cursor = next_cursor
         if missing and cursor:
-            self.scans[identifier] = (cursor, covered & targets)
+            self.scans[identifier] = (cursor, covered & targets, visited)
         else:
             self.scans.pop(identifier, None)
             if lifecycle and lifecycle[1] == "thread/reverted" and cursor is None:
