@@ -96,13 +96,13 @@ struct UsageHeatmapTests {
             date.map { day($0.startDate, tokens: .available(index.isMultiple(of: Metrics.rowCount) ? 100 : 0)) }
         }
         let weeks = UsageHeatmapPeriod.weeks(in: days)
-        let panel = MenuSurfaceVisibilityState()
+        var playback = UsageHeatmapPlayback()
         func grid(_ mode: UsageHeatmapMode, at time: TimeInterval) -> some View {
             UsageHeatmapGrid(
                 days: days, weeks: weeks, mode: mode, selection: .constant(nil),
-                peakDailyTokens: 100, peakWeeklyTokens: 100, uptime: { time }
+                peakDailyTokens: 100, peakWeeklyTokens: 100
             )
-            .environment(\.isMenuHostPresented, panel.isVisible)
+            .tiles(sampling: playback.frameSampler(at: time))
             .environment(\.colorScheme, .light)
         }
 
@@ -119,20 +119,21 @@ struct UsageHeatmapTests {
         let midWave = (left.delay + left.duration + right.delay) / 2
         let closeAt = 3 + midWave
         let reopenAt = closeAt + 0.01
-        panel.beginPresentation()
+        playback.setPresented(true, mode: .daily, animated: true, at: 0)
         _ = try sample(.daily, at: 0)
         let daily = try sample(.daily, at: 2)
+        playback.switchMode(from: .daily, to: .weekly, animated: true, at: 3)
         _ = try sample(.weekly, at: 3)
         let switching = try sample(.weekly, at: closeAt)
-        panel.endPresentation()
+        playback.setPresented(false, mode: .weekly, animated: true, at: closeAt)
         let closing = try sample(.weekly, at: closeAt)
-        panel.beginPresentation()
+        playback.setPresented(true, mode: .weekly, animated: true, at: reopenAt)
         let reopened = try sample(.weekly, at: reopenAt)
         let entering = try sample(.weekly, at: reopenAt + midWave)
-        panel.endPresentation()
+        playback.setPresented(false, mode: .weekly, animated: true, at: reopenAt + midWave)
         _ = try sample(.weekly, at: reopenAt + midWave)
         let frozen = try sample(.weekly, at: 5)
-        panel.beginPresentation()
+        playback.setPresented(true, mode: .weekly, animated: true, at: 5)
         let reopenedAgain = try sample(.weekly, at: 5)
         let weekly = try sample(.weekly, at: 7)
         #expect(zip(daily, weekly).allSatisfy { day, week in day > 0 && week > 0 && day != week })
@@ -142,19 +143,25 @@ struct UsageHeatmapTests {
         #expect(entering == [weekly[0], 0])
         #expect(frozen == entering)
         #expect(reopenedAgain == reopened)
+        playback.setPresented(true, mode: .weekly, animated: false, at: 8)
+        #expect(try sample(.weekly, at: 8) == weekly)
+        playback.switchMode(from: .weekly, to: .daily, animated: false, at: 8)
+        #expect(try sample(.daily, at: 8) == daily)
     }
 
-    @Test @MainActor func settledTileAnimatesUsageRefreshWhileOtherTilesAreEntering() throws {
+    @Test @MainActor func settledTileReflectsUsageRefreshWhileOtherTilesAreEntering() throws {
         typealias Metrics = UsageHeatmap.Metrics
         let today = try #require(CodexDateFormat.dayDate(from: "2026-10-24"))
         let dates = UsageHeatmapDay.grid(usage: nil, workflow: .empty, showsWorkflow: true, columnCount: Metrics.columnCount, today: today)
+        var playback = UsageHeatmapPlayback()
+        playback.setPresented(true, mode: .daily, animated: true, at: 0)
         func grid(tokens: Int, time: TimeInterval, animation: Animation? = nil) -> some View {
             let days = dates.map { $0.map { day($0.startDate, tokens: .available(tokens)) } }
             return UsageHeatmapGrid(
                 days: days, weeks: [], mode: .daily, selection: .constant(nil),
-                peakDailyTokens: 100, peakWeeklyTokens: 1, uptime: { time }
+                peakDailyTokens: 100, peakWeeklyTokens: 1
             )
-            .environment(\.isMenuHostPresented, true)
+            .tiles(sampling: playback.frameSampler(at: time))
             .environment(\.colorScheme, .light)
             .animation(animation, value: days)
         }
@@ -171,8 +178,12 @@ struct UsageHeatmapTests {
         host.rootView = grid(tokens: 0, time: time, animation: .codexStatus)
         let fading = try edgeAlphas(in: host)
         #expect(light[0] > 0 && dark[0] > light[0])
-        #expect(fading[0] > light[0])
-        #expect(fading[1] == 0)
+        // 系统可以立即完成颜色过渡, 但不能提前显示未入场的格子
+        #expect((light[0] ... dark[0]).contains(fading[0]))
+        #expect(light[1] == 0 && dark[1] == 0 && fading[1] == 0)
+        host.rootView = grid(tokens: 100, time: MenuMetrics.contentEntranceDuration)
+        let settled = try edgeAlphas(in: host)
+        #expect(settled == [dark[0], dark[0]])
     }
 
     @MainActor private func edgeAlphas(in host: NSView) throws -> [CGFloat] {

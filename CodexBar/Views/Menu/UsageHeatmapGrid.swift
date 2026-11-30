@@ -9,12 +9,10 @@ struct UsageHeatmapGrid: View {
     @Binding var selection: UsageHeatmapSelection?
     let peakDailyTokens: Int
     let peakWeeklyTokens: Int
-    var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     @Environment(\.mainPanelEntranceAnimationsEnabled) private var animatesHeatmapTransitions
     @Environment(\.isMenuHostPresented) private var isMenuHostPresented
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var activeTransition: UsageHeatmapTransition?
-    @State private var pausedAt: TimeInterval?
+    @State private var playback = UsageHeatmapPlayback()
     @State private var hoverClearTask: Task<Void, Never>?
     @State private var pointedTile: Int?
 
@@ -23,38 +21,27 @@ struct UsageHeatmapGrid: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 60, paused: activeTransition == nil || !isMenuHostPresented)) { _ in
-            let now = pausedAt ?? uptime()
-            let sampleFrame = activeTransition?.frameSampler(at: now)
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: playback.transition == nil || !isMenuHostPresented)) { _ in
+            let now = ProcessInfo.processInfo.systemUptime
+            let sampleFrame = playback.frameSampler(at: now)
             let restingFrame = UsageHeatmapTransition.Frame.resting(mode)
-            HStack(alignment: .top, spacing: Metrics.squareSpacing) {
-                ForEach(0 ..< Metrics.columnCount, id: \.self) { column in
-                    VStack(spacing: Metrics.squareSpacing) {
-                        ForEach(0 ..< Metrics.rowCount, id: \.self) { row in
-                            let timing = UsageHeatmapTransition.tileTimings[column * Metrics.rowCount + row]
-                            HeatmapJellySquare(frame: sampleFrame?(timing) ?? restingFrame) { displayedMode, cornerRadius in
-                                square(column: column, row: row, displayedMode: displayedMode, cornerRadius: cornerRadius)
-                            }
-                        }
+            tiles(sampling: sampleFrame)
+                .onChange(of: pointedTile.flatMap { index -> UsageHeatmapSelection? in
+                    let frame = sampleFrame?(UsageHeatmapTransition.tileTimings[index]) ?? restingFrame
+                    guard isMenuHostPresented, frame.isSettled, frame.mode == mode else { return nil }
+                    return UsageHeatmapSelection.at(column: index / Metrics.rowCount, row: index % Metrics.rowCount, in: days, mode: mode)
+                }) { _, target in
+                    if let target {
+                        activate(target)
+                    } else {
+                        scheduleDeactivate()
                     }
                 }
-            }
-            .onChange(of: pointedTile.flatMap { index -> UsageHeatmapSelection? in
-                let frame = sampleFrame?(UsageHeatmapTransition.tileTimings[index]) ?? restingFrame
-                guard isMenuHostPresented, frame.isSettled, frame.mode == mode else { return nil }
-                return UsageHeatmapSelection.at(column: index / Metrics.rowCount, row: index % Metrics.rowCount, in: days, mode: mode)
-            }) { _, target in
-                if let target {
-                    activate(target)
-                } else {
-                    scheduleDeactivate()
+                .onChange(of: playback.transition.flatMap { playback.pausedAt == nil && now >= $0.endsAt ? $0.startedAt : nil }, initial: true) { _, finished in
+                    if let finished, playback.transition?.startedAt == finished {
+                        playback.transition = nil
+                    }
                 }
-            }
-            .onChange(of: activeTransition.flatMap { now >= $0.endsAt ? $0.startedAt : nil }, initial: true) { _, finished in
-                if let finished, activeTransition?.startedAt == finished {
-                    activeTransition = nil
-                }
-            }
         }
         .frame(width: Metrics.totalWidth, height: Metrics.gridHeight, alignment: .topLeading)
         .contentShape(Rectangle())
@@ -68,11 +55,8 @@ struct UsageHeatmapGrid: View {
             }
         }
         .onChange(of: isMenuHostPresented, initial: true) { _, presented in
-            // 关闭时停在当前帧, 让面板从这里淡出
-            pausedAt = presented ? nil : uptime()
-            if presented {
-                startTransition(from: nil)
-            } else {
+            playback.setPresented(presented, mode: mode, animated: animatesTransitions, at: ProcessInfo.processInfo.systemUptime)
+            if !presented {
                 pointedTile = nil
                 cancelHoverClearTask()
                 selection = nil
@@ -82,17 +66,33 @@ struct UsageHeatmapGrid: View {
             guard isMenuHostPresented else { return }
             cancelHoverClearTask()
             selection = nil
-            startTransition(from: oldMode)
+            playback.switchMode(from: oldMode, to: mode, animated: animatesTransitions, at: ProcessInfo.processInfo.systemUptime)
         }
         .onChange(of: animatesTransitions) { _, enabled in
             if !enabled {
-                activeTransition = nil
+                playback.transition = nil
             }
         }
         .onDisappear {
             pointedTile = nil
             cancelHoverClearTask()
             selection = nil
+        }
+    }
+
+    func tiles(sampling sampleFrame: ((UsageHeatmapTransition.TileTiming) -> UsageHeatmapTransition.Frame)?) -> some View {
+        let restingFrame = UsageHeatmapTransition.Frame.resting(mode)
+        return HStack(alignment: .top, spacing: Metrics.squareSpacing) {
+            ForEach(0 ..< Metrics.columnCount, id: \.self) { column in
+                VStack(spacing: Metrics.squareSpacing) {
+                    ForEach(0 ..< Metrics.rowCount, id: \.self) { row in
+                        let timing = UsageHeatmapTransition.tileTimings[column * Metrics.rowCount + row]
+                        HeatmapJellySquare(frame: sampleFrame?(timing) ?? restingFrame) { displayedMode, cornerRadius in
+                            square(column: column, row: row, displayedMode: displayedMode, cornerRadius: cornerRadius)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -123,15 +123,10 @@ struct UsageHeatmapGrid: View {
         activate(target)
     }
 
-    private func startTransition(from oldMode: UsageHeatmapMode?) {
-        activeTransition = animatesTransitions ? UsageHeatmapTransition(to: mode, from: oldMode, interrupting: activeTransition, at: uptime()) : nil
-    }
-
     private func isSquareInteractive(column: Int, row: Int) -> Bool {
         guard isMenuHostPresented else { return false }
-        guard let activeTransition else { return true }
+        guard let sampleFrame = playback.frameSampler(at: ProcessInfo.processInfo.systemUptime) else { return true }
         let timing = UsageHeatmapTransition.tileTimings[column * Metrics.rowCount + row]
-        let sampleFrame = activeTransition.frameSampler(at: uptime())
         let frame = sampleFrame(timing)
         return frame.isSettled && frame.mode == mode
     }
@@ -162,6 +157,27 @@ struct UsageHeatmapGrid: View {
     private func cancelHoverClearTask() {
         hoverClearTask?.cancel()
         hoverClearTask = nil
+    }
+}
+
+struct UsageHeatmapPlayback {
+    var transition: UsageHeatmapTransition?
+    private(set) var pausedAt: TimeInterval?
+
+    mutating func setPresented(_ presented: Bool, mode: UsageHeatmapMode, animated: Bool, at now: TimeInterval) {
+        // 关闭时从当前帧淡出, 重开时从所选模式重新入场
+        pausedAt = presented ? nil : now
+        if presented {
+            transition = animated ? UsageHeatmapTransition(to: mode, from: nil, interrupting: nil, at: now) : nil
+        }
+    }
+
+    mutating func switchMode(from oldMode: UsageHeatmapMode, to mode: UsageHeatmapMode, animated: Bool, at now: TimeInterval) {
+        transition = animated ? UsageHeatmapTransition(to: mode, from: oldMode, interrupting: transition, at: now) : nil
+    }
+
+    func frameSampler(at now: TimeInterval) -> ((UsageHeatmapTransition.TileTiming) -> UsageHeatmapTransition.Frame)? {
+        transition?.frameSampler(at: pausedAt ?? now)
     }
 }
 
