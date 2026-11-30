@@ -559,6 +559,47 @@ class GeminiAndHubTests(unittest.TestCase):
         self.assertEqual(len(val_export["records"]), 1)
         self.assertEqual(val_export["records"][0]["tokens"]["input"], 12000)
 
+    def test_claude_statusline_supplies_quota_and_metadata_without_creating_a_task(self):
+        session = "shell-owner"
+        payload = {"session_id": session, "cwd": "/root", "model": {"id": "claude-opus-5-5"},
+                   "rate_limits": {"seven_day": {"used_percentage": 33}},
+                   "context_window": {"current_usage": {"input_tokens": 20}}}
+        collector.capture_claude(json.dumps(payload), self.claude, statusline=True)
+        now = time.time()
+        for age in (0, 46, 305, 901):
+            self.assertEqual(probe_mod.read_claude_live_tasks(self.claude, collector, now + age), [])
+        quota, = probe_mod.merge_quotas_with_live([], {"claude": self.claude}, ["claude"], collector, now)
+        self.assertEqual(quota["windows"][0]["usedPercent"], 33)
+
+        sessions = self.claude / "sessions"
+        sessions.mkdir()
+        worker = sessions / f"{os.getpid()}.json"
+        entry = dict(pid=os.getpid(), sessionId=session, status="busy", statusUpdatedAt=now * 1000)
+        worker.write_text(json.dumps(entry))
+        task, = probe_mod.read_claude_live_tasks(self.claude, collector, now + 305)
+        self.assertEqual((task["state"], task["modelName"], task["tokenUsage"]["input_tokens"]), ("running", "claude-opus-5-5", 20))
+        for status in ("", "unrecognized"):
+            worker.write_text(json.dumps(dict(entry, status=status)))
+            self.assertEqual(probe_mod.read_claude_live_tasks(self.claude, collector, now), [])
+        worker.write_text(json.dumps(entry))
+        with patch.object(probe_mod, "pid_alive", return_value=False):
+            self.assertEqual(probe_mod.read_claude_live_tasks(self.claude, collector, now), [])
+
+    def test_claude_sidecar_with_lifecycle_evidence_keeps_its_expiration(self):
+        now = time.time()
+        sid = collector.digest("claude-session", "legacy")
+        live = self.claude / "codexbar-usage/live-state.json"
+        live.parent.mkdir()
+        base = {"id": sid, "provider": "claude", "project": "root", "updatedAt": now}
+        for state, detail in (("running", {"eventName": "PreToolUse"}), ("running", {"stage": "background-shell"}),
+                              ("waiting", {"eventName": "PermissionRequest"}), ("completed", {})):
+            live.write_text(json.dumps({"tasks": {sid: dict(base, state=state, **detail)}}))
+            task, = probe_mod.read_claude_live_tasks(self.claude, collector, now + 2)
+            self.assertEqual(task["state"], state)
+            older, = probe_mod.read_claude_live_tasks(self.claude, collector, now + 305)
+            self.assertEqual(older["state"], "completed" if state == "completed" else "unknown")
+            self.assertEqual(probe_mod.read_claude_live_tasks(self.claude, collector, now + 901), [])
+
     def test_idle_claude_uses_actual_end_time_or_omits_the_row(self):
         now = time.time()
         sessions = self.claude / "sessions"

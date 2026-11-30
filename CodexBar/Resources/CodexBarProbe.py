@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROBE_VERSION = "2.1.2"
+PROBE_VERSION = "2.1.3"
 VALID_PROVIDERS = ("codex", "claude", "gemini")
 
 
@@ -148,6 +148,228 @@ def cached_codex_tasks(codex_home, collector_mod, now):
     return None
 
 
+def claude_worker_pids(home):
+    folder = home / "sessions"
+    pids = set()
+    try:
+        if folder.is_symlink():
+            return pids
+        with os.scandir(folder) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 2048:
+                    break
+                if not re.fullmatch(r"[1-9][0-9]{0,9}\.json", entry.name) or not entry.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    if entry.stat(follow_symlinks=False).st_size > 16384:
+                        continue
+                    worker = json.loads(pathlib.Path(entry.path).read_bytes())
+                    pid = int(entry.name[:-5])
+                    if isinstance(worker, dict) and worker.get("pid") == pid and worker.get("sessionId") and not worker.get("spare"):
+                        pids.add(pid)
+                except (OSError, ValueError, RecursionError):
+                    continue
+    except OSError:
+        pass
+    return pids
+
+
+def linux_exec_files(pids, proc):
+    todo = [(pid, None) for pid in pids]
+    seen = set()
+    while todo and len(seen) < 256:
+        pid, parent = todo.pop()
+        if pid in seen:
+            continue
+        folder = proc / str(pid)
+        try:
+            if folder.stat().st_uid != os.getuid():
+                continue
+            comm = (folder / "comm").read_text().strip()
+            if parent is None:
+                if comm not in ("claude", "claude.exe"):
+                    continue
+            elif int((folder / "stat").read_text().rsplit(")", 1)[1].split()[1]) != parent:
+                continue
+        except (OSError, IndexError, ValueError):
+            continue
+        seen.add(pid)
+        if comm in ("codex", "codex-exec"):
+            try:
+                with os.scandir(folder / "fd") as entries:
+                    for i, fd in enumerate(entries):
+                        if i >= 1024:
+                            break
+                        try:
+                            yield os.readlink(fd.path)
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+        # Linux 逐线程登记子进程, 仅访问已确认 Claude 工作进程的后代
+        try:
+            with os.scandir(folder / "task") as threads:
+                for i, thread in enumerate(threads):
+                    if i >= 128:
+                        break
+                    try:
+                        with (pathlib.Path(thread.path) / "children").open("rb") as stream:
+                            todo.extend((int(n), pid) for n in stream.read(8192).split() if n.isdigit() and 0 < len(n) <= 10)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def mac_exec_files(pids):
+    # comm 只读可执行文件名, 避免将 Claude 交给命令的正文读入进程快照
+    try:
+        rows = subprocess.check_output(["/bin/ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,comm="],
+                                       stderr=subprocess.DEVNULL, timeout=2).splitlines()
+        parents, commands = {}, {}
+        for row in rows:
+            fields = row.split(None, 2)
+            if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+                pid = int(fields[0])
+                parents[pid], commands[pid] = int(fields[1]), os.fsdecode(fields[2])
+        roots = {pid for pid in pids if pathlib.Path(commands.get(pid, "")).name in ("claude", "claude.exe")
+                 or "/claude/versions/" in commands.get(pid, "")}
+        targets = []
+        for pid, exe in commands.items():
+            if pathlib.Path(exe).name not in ("codex", "codex-exec"):
+                continue
+            ancestor = pid
+            for _ in range(64):
+                ancestor = parents.get(ancestor)
+                if ancestor in roots:
+                    targets.append(str(pid))
+                    break
+                if not ancestor or ancestor <= 1:
+                    break
+        if not targets:
+            return []
+        result = subprocess.run(["/usr/sbin/lsof", "-nP", "-w", "-a", "-p", ",".join(targets[:64]), "-Fn"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=False)
+        return [os.fsdecode(line[1:]) for line in result.stdout.splitlines() if line.startswith(b"n/")]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def owned_exec_rollouts(codex_home, claude_home, proc_root=None):
+    pids = claude_worker_pids(claude_home)
+    if not pids:
+        return set()
+    if proc_root is not None or sys.platform.startswith("linux"):
+        names = linux_exec_files(pids, proc_root or pathlib.Path("/proc"))
+    elif sys.platform == "darwin":
+        names = mac_exec_files(pids)
+    else:
+        return set()
+    folder = codex_home.resolve() / "sessions"
+    result = set()
+    for name in names:
+        if not name.startswith(str(folder) + os.sep) or not name.endswith(".jsonl"):
+            continue
+        path = pathlib.Path(name)
+        try:
+            if path.name.startswith("rollout-") and path.resolve() == path and path.is_relative_to(folder) and path.is_file():
+                result.add(path)
+                if len(result) >= 128:
+                    break
+        except (OSError, RuntimeError):
+            continue
+    return result
+
+
+def native_exec_turns(home, owned, previous):
+    paths = {path: [] for path in owned}
+    for (path, turn), (row, _) in previous.items():
+        if row["state"] in ("running", "unknown"):
+            paths.setdefault(path, []).append(turn)
+    state, history = home / "state_5.sqlite", home / "thread_history_1.sqlite"
+    if not paths or any(db.is_symlink() or not db.is_file() for db in (state, history)):
+        return
+    connection = None
+    try:
+        connection = sqlite3.connect(state.as_uri() + "?mode=ro", uri=True, timeout=0.1)
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("PRAGMA trusted_schema=OFF")
+        connection.execute("ATTACH DATABASE ? AS history", (history.as_uri() + "?mode=ro",))
+        for path, prior in paths.items():
+            match = re.search(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$", path.name, re.I)
+            if not match:
+                continue
+            thread = match[1]
+            meta = connection.execute("SELECT cwd,model,reasoning_effort FROM threads WHERE id=? AND source='exec' AND rollout_path=?",
+                                      (thread, str(path))).fetchone()
+            if not meta:
+                continue
+            sql = "SELECT turn_id,status,started_at,completed_at FROM history.thread_turns WHERE thread_id=?"
+            newest = connection.execute(sql + " ORDER BY rollout_ordinal DESC LIMIT 1", (thread,)).fetchone() if path in owned else None
+            if newest:
+                yield path, thread, meta, newest, True
+            for turn in prior:
+                if newest and newest[0] == turn:
+                    continue
+                # 即使进程已退出, 也只核对先前亲眼观察到的那一轮
+                record = connection.execute(sql + " AND turn_id=?", (thread, turn)).fetchone()
+                if record:
+                    yield path, thread, meta, record, False
+    except (OSError, sqlite3.Error):
+        pass
+    finally:
+        if connection:
+            connection.close()
+
+
+class ClaudeCodexExecTracker:
+    def __init__(self):
+        self.tasks = {}
+
+    def read(self, codex_home, claude_home, collector, now):
+        owned = owned_exec_rollouts(codex_home, claude_home)
+        result = {}
+        for path, thread, meta, record, held in native_exec_turns(codex_home, owned, self.tasks):
+            turn, status, started, ended = record
+            if not isinstance(turn, str) or not turn or len(turn) > 128:
+                continue
+            key = (path, turn)
+            previous = self.tasks.get(key)
+            active = status == "inProgress" and held
+            terminal = status in ("completed", "interrupted", "failed")
+            if not active and not (previous and terminal):
+                continue
+            start = session_time(started, now)
+            ended_at = session_time(ended, now)
+            if terminal and ended_at is None and previous[0]["state"] in ("completed", "ended"):
+                ended_at = previous[0]["updatedAt"]
+            begin = start or (previous[0]["startedAt"] if previous else now)
+            updated = begin if active else (ended_at or now)
+            if terminal and now - updated >= 600:
+                continue
+            task_id = hashlib.sha256("\0".join(("codex", thread, turn)).encode()).hexdigest()
+            row = dict(id=task_id, provider="codex", project=collector.text(pathlib.Path(meta[0]).name, 100) if isinstance(meta[0], str) and meta[0] else "Codex",
+                       state="running" if active else "completed" if status == "completed" else "ended",
+                       stage="processing" if active else "unknown", startedAt=min(begin, updated), updatedAt=updated,
+                       lifecycleComplete=start is not None, eventName="SharedProgress" if active else "Stop")
+            if model := collector.text(meta[1], 100):
+                row["modelName"] = model
+            if effort := collector.text(meta[2], 40):
+                row["effort"] = effort
+            result[key] = (row, now)
+        for key, (row, last_seen) in self.tasks.items():
+            if key in result:
+                continue
+            if row["state"] in ("completed", "ended") and now - row["updatedAt"] < 600:
+                result[key] = (row, last_seen)
+            elif row["state"] in ("running", "unknown") and now - last_seen < 60:
+                result[key] = (dict(row, state="unknown", stage="unknown", lifecycleComplete=False), last_seen)
+        if len(result) > 200:
+            result = dict(sorted(result.items(), key=lambda x: (x[1][0]["state"] == "running", x[1][1]), reverse=True)[:200])
+        self.tasks = result
+        return [row for row, _ in result.values()]
+
+
 class CodexProbeSession:
     def __init__(self):
         self.shared = None
@@ -156,6 +378,9 @@ class CodexProbeSession:
         self.next_check = 0
         self.retry_at = 0
         self.last_tasks = []
+        self.exec_tracker = ClaudeCodexExecTracker()
+        self.exec_at = 0
+        self.exec_tasks = []
 
     def close(self):
         if self.rpc:
@@ -163,7 +388,23 @@ class CodexProbeSession:
         self.rpc = self.observer = None
         self.next_check = 0
 
-    def read(self, home, collector, now):
+    def read(self, home, collector, now, claude_home=None):
+        shared = self.read_shared(home, collector, now)
+        clock = time.monotonic()
+        if claude_home is None:
+            self.exec_tracker.tasks.clear()
+            self.exec_tasks = []
+            self.exec_at = 0
+        elif clock >= self.exec_at:
+            self.exec_tasks = self.exec_tracker.read(home.resolve(), claude_home, collector, now)
+            self.exec_at = clock + 5
+        found = {task["id"]: task for task in self.exec_tasks}
+        for task in shared:
+            if task["id"] not in found or task["state"] != "unknown":
+                found[task["id"]] = task
+        return list(found.values())
+
+    def read_shared(self, home, collector, now):
         cached = cached_codex_tasks(home, collector, now)
         if cached is not None:
             tasks, healthy = cached
@@ -544,6 +785,9 @@ def read_claude_live_tasks(claude_home, collector_mod, now_ts, clocks=None):
                 continue
             age = now_ts - updated
             state = base.get("state")
+            # 旧状态栏每次重绘都会写入 running, 只有工具阶段或生命周期事件能单独证明任务
+            if state == "running" and not base.get("stage") and base.get("eventName") in (None, "", "statusline"):
+                continue
             if state in ("running", "waiting") and age <= 45:
                 stage, event_name = base.get("stage"), base.get("eventName")
             elif state in ("completed", "ended") and age < 600:
@@ -929,7 +1173,7 @@ class ProbeAgent:
                 self.write_sync_cursor(sync)
             if "codex" not in valid:
                 self.codex_session.close()
-                self.codex_session.last_tasks = []
+                self.codex_session = CodexProbeSession()
             self.last_scan_mono = 0
             self.config["enabledProviders"] = valid
             changed = True
@@ -963,7 +1207,7 @@ class ProbeAgent:
         enabled = set(self.config["enabledProviders"])
         tasks = []
         if "codex" in enabled:
-            tasks.extend(self.codex_session.read(self.homes["codex"], self.collector_mod, now_ts))
+            tasks.extend(self.codex_session.read(self.homes["codex"], self.collector_mod, now_ts, self.homes["claude"] if "claude" in enabled else None))
         if "claude" in enabled:
             tasks.extend(read_claude_live_tasks(self.homes["claude"], self.collector_mod, now_ts, self.claude_clocks))
         if "gemini" in enabled:
