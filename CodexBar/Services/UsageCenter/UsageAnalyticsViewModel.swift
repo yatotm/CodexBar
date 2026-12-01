@@ -111,7 +111,14 @@ final class UsageAnalyticsViewModel: ObservableObject {
                     var latest = try await client.fetch()
                     try Task.checkCancellation()
                     if let snapshot, snapshot.accountKey == latest.accountKey {
-                        latest.windows = UsageAnalyticsValuation.merge(snapshot.windows + latest.windows)
+                        var previousWindows = snapshot.windows
+                        if let incoming = latest.windows.first, latest.windows.count == 1, incoming.maxUsed == 0,
+                           let last = previousWindows.last, last.maxUsed == 0,
+                           incoming.resetsAt >= last.resetsAt - 2, incoming.resetsAt - last.resetsAt < 604800,
+                           incoming.firstAt >= last.firstAt {
+                            previousWindows.removeLast()
+                        }
+                        latest.windows = UsageAnalyticsValuation.merge(previousWindows + latest.windows)
                         latest.importedHistory = snapshot.importedHistory
                         latest.retainSettledCredits(from: snapshot)
                     }
@@ -151,9 +158,13 @@ final class UsageAnalyticsViewModel: ObservableObject {
               let window = quota.codexLimit?.windows.first(where: { $0.windowDurationMins == 10080 }),
               let reset = window.resetsAt?.timeIntervalSince1970, let used = window.usedPercent else { return }
         let at = quota.generatedAt.timeIntervalSince1970
+        let trailingZero = current.windows.last.flatMap { last -> UsageObservedWindow? in
+            guard last.maxUsed == 0, reset >= last.resetsAt - 2, reset - last.resetsAt < 604800, at >= last.firstAt else { return nil }
+            return last
+        }
         if let plan = quota.planType ?? quota.account.planType, let activeAccountKey {
             var updated = planHistory
-            updated.observe(plan: plan, at: at, resetsAt: reset)
+            updated.observe(plan: plan, at: at, resetsAt: reset, replacingReset: trailingZero?.resetsAt)
             if updated.observations != planHistory.observations, let data = try? JSONEncoder().encode(updated) {
                 planHistory = updated
                 UserDefaults.standard.set(data, forKey: "UsageAnalytics.planHistory." + activeAccountKey)
@@ -173,7 +184,12 @@ final class UsageAnalyticsViewModel: ObservableObject {
             decreased: false,
             observations: [UsageQuotaPoint(at: at, used: Double(used))]
         )
-        current.windows = UsageAnalyticsValuation.merge(current.windows + [sample]).filter { $0.resetsAt > at - 210 * 86400 }
+        var baseWindows = current.windows
+        if Double(used) == 0, trailingZero != nil {
+            // 空闲轮询期间零用量截止时间按分钟顺延, 原地推进末尾占位窗口避免缓存膨胀
+            baseWindows.removeLast()
+        }
+        current.windows = UsageAnalyticsValuation.merge(baseWindows + [sample]).filter { $0.resetsAt > at - 210 * 86400 }
         snapshot = current
         Task { try? await client.save(current) }
         recalculate()

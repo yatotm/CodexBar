@@ -52,11 +52,17 @@ nonisolated struct UsagePlanObservation: Codable, Equatable {
 nonisolated struct UsagePlanHistory: Codable {
     var observations: [UsagePlanObservation] = []
 
-    mutating func observe(plan: String, at: Double, resetsAt: Double) {
+    mutating func observe(plan: String, at: Double, resetsAt: Double, replacingReset: Double? = nil) {
         guard !plan.isEmpty, plan.count <= 64, at.isFinite, resetsAt.isFinite, at >= (observations.last?.at ?? 0) else { return }
         let value = UsagePlanObservation(at: at, resetsAt: resetsAt, plan: plan.lowercased())
-        if let last = observations.last, last.plan == value.plan, abs(last.resetsAt - resetsAt) <= 2 {
-            return
+        if let last = observations.last, last.plan == value.plan {
+            if abs(last.resetsAt - resetsAt) <= 2 {
+                return
+            }
+            if let replacingReset, abs(last.resetsAt - replacingReset) <= 2 {
+                observations[observations.count - 1] = value
+                return
+            }
         }
         observations.append(value)
         observations = observations.filter { $0.at > at - 210 * 86400 }.suffix(512).map(\.self)

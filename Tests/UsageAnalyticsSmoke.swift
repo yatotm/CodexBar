@@ -257,6 +257,73 @@ struct UsageAnalyticsSmoke {
         let settled = UsageAnalyticsValuation.periods(snapshot: driftSnapshot, prices: prices, now: now)
         precondition(settled.count == 2, "零用量的秒级截止时间漂移不能制造额外消费周期")
         precondition(settled[1].end == periods[1].end)
+        let preSleepAt = old.resetsAt + 3 * 3600
+        let preSleepZero = UsageObservedWindow(
+            resetsAt: preSleepAt + 604800,
+            firstAt: preSleepAt,
+            firstUsed: 0,
+            lastAt: preSleepAt,
+            lastUsed: 0,
+            maxUsed: 0,
+            decreased: false,
+            observations: [UsageQuotaPoint(at: preSleepAt, used: 0)]
+        )
+        let postSleepAt = old.resetsAt + 11 * 3600
+        let postSleepZero = UsageObservedWindow(
+            resetsAt: postSleepAt + 604800,
+            firstAt: postSleepAt,
+            firstUsed: 0,
+            lastAt: postSleepAt,
+            lastUsed: 0,
+            maxUsed: 0,
+            decreased: false,
+            observations: [UsageQuotaPoint(at: postSleepAt, used: 0)]
+        )
+        let anchoredStart = old.resetsAt + 16 * 3600
+        let anchoredAfterSleep = UsageObservedWindow(
+            resetsAt: anchoredStart + 604800,
+            firstAt: anchoredStart + 30,
+            firstUsed: 0,
+            lastAt: anchoredStart + 3600,
+            lastUsed: 25,
+            maxUsed: 25,
+            decreased: false,
+            observations: [UsageQuotaPoint(at: anchoredStart + 30, used: 0), UsageQuotaPoint(at: anchoredStart + 3600, used: 25)]
+        )
+        let collapsedAcrossSleep = UsageAnalyticsValuation.settledWindows([old, preSleepZero, postSleepZero, anchoredAfterSleep])
+        precondition(collapsedAcrossSleep.count == 2, "跨休眠顺延的未锚定零用量占位窗口不得残留为空白提前重置周期")
+        precondition(collapsedAcrossSleep[1].firstAt >= anchoredStart - 300, "数小时前的旧零值观测不能拉早新周期起点")
+        let fullQuietWeek = UsageObservedWindow(
+            resetsAt: old.resetsAt + 604800,
+            firstAt: old.resetsAt,
+            firstUsed: 0,
+            lastAt: old.resetsAt + 86400,
+            lastUsed: 0,
+            maxUsed: 0,
+            decreased: false,
+            observations: [UsageQuotaPoint(at: old.resetsAt, used: 0)]
+        )
+        let afterFullQuietWeek = UsageObservedWindow(
+            resetsAt: fullQuietWeek.resetsAt + 604800 + 3600,
+            firstAt: fullQuietWeek.resetsAt + 3600,
+            firstUsed: 10,
+            lastAt: fullQuietWeek.resetsAt + 7200,
+            lastUsed: 10,
+            maxUsed: 10,
+            decreased: false,
+            observations: [UsageQuotaPoint(at: fullQuietWeek.resetsAt + 3600, used: 10)]
+        )
+        precondition(UsageAnalyticsValuation.settledWindows([fullQuietWeek, afterFullQuietWeek]).count == 2, "已完整走完七天的零用量周期不能被后续周期吞并")
+        var slidingPlans = UsagePlanHistory()
+        slidingPlans.observe(plan: "pro", at: first, resetsAt: old.resetsAt)
+        var lastZeroReset = old.resetsAt + 3600
+        slidingPlans.observe(plan: "pro", at: first + 8 * 86400, resetsAt: lastZeroReset)
+        for step in 1 ... 10 {
+            let nextReset = lastZeroReset + Double(step) * 60
+            slidingPlans.observe(plan: "pro", at: first + 8 * 86400 + Double(step) * 60, resetsAt: nextReset, replacingReset: lastZeroReset)
+            lastZeroReset = nextReset
+        }
+        precondition(slidingPlans.observations.count == 2 && slidingPlans.entries(for: old.resetsAt).count == 1, "空闲零用量顺延应原地推进末尾套餐记录, 不挤占历史容量")
         var corrupt = old
         corrupt.observations += [UsageQuotaPoint(at: first + 86400, used: 60)]
         precondition(UsageAnalyticsValuation.merge([corrupt]).first?.decreased == true)

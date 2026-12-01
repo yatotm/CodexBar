@@ -69,12 +69,15 @@ nonisolated enum UsageAnalyticsValuation {
     static func settledWindows(_ windows: [UsageObservedWindow], acrossSources: Bool = false) -> [UsageObservedWindow] {
         var result: [UsageObservedWindow] = []
         for window in merge(windows, acrossSources: acrossSources) {
-            // 零用量时重置时间可能在首次请求前后漂移, 原始证据保留在缓存中
+            // 未锚定的零用量窗口截止时间会随空闲或休眠顺延, 原始证据保留在缓存中
             if let previous = result.last, previous.maxUsed == 0,
                window.firstUsed == 0 || previous.firstAt <= window.firstAt,
-               window.resetsAt - previous.resetsAt <= 300 {
+               window.resetsAt - previous.resetsAt < 604800 {
                 var settled = window
-                settled.observations += previous.observations.filter { window.firstUsed == 0 || $0.at <= window.firstAt }
+                let earliestCarry = window.resetsAt - 604800 - 300
+                settled.observations += previous.observations.filter {
+                    $0.at >= earliestCarry && (window.maxUsed == 0 || $0.at <= window.firstAt)
+                }
                 result[result.count - 1] = normalized(settled, detectsRegression: !acrossSources)
             } else {
                 result.append(window)

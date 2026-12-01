@@ -675,4 +675,63 @@ struct ControlCenterAndValuationTests {
         #expect(periods[0].unreliable == true)
         #expect(periods[0].projectedDollars == nil)
     }
+
+    @Test
+    func settledWindowsCollapsesUnanchoredZeroPlaceholdersAcrossSleepGap() {
+        let baseReset = 1795960519.0
+        let finishedWeek = UsageObservedWindow(
+            resetsAt: baseReset,
+            firstAt: baseReset - 604800 + 30, firstUsed: 0,
+            lastAt: baseReset - 30000, lastUsed: 43, maxUsed: 43, decreased: false,
+            observations: [
+                .init(at: baseReset - 604800 + 30, used: 0),
+                .init(at: baseReset - 30000, used: 43)
+            ]
+        )
+        let beforeSleepZero = UsageObservedWindow(
+            resetsAt: baseReset + 618321,
+            firstAt: baseReset + 13521, firstUsed: 0,
+            lastAt: baseReset + 13521, lastUsed: 0, maxUsed: 0, decreased: false,
+            observations: [.init(at: baseReset + 13521, used: 0)]
+        )
+        let afterSleepZero = UsageObservedWindow(
+            resetsAt: baseReset + 647167,
+            firstAt: baseReset + 42367, firstUsed: 0,
+            lastAt: baseReset + 42367, lastUsed: 0, maxUsed: 0, decreased: false,
+            observations: [.init(at: baseReset + 42367, used: 0)]
+        )
+        let anchoredStart = baseReset + 59116
+        let anchoredActive = UsageObservedWindow(
+            resetsAt: anchoredStart + 604800,
+            firstAt: anchoredStart + 38, firstUsed: 0,
+            lastAt: anchoredStart + 45871, lastUsed: 38, maxUsed: 38, decreased: false,
+            observations: [
+                .init(at: anchoredStart + 38, used: 0),
+                .init(at: anchoredStart + 45871, used: 38)
+            ]
+        )
+
+        let settled = UsageAnalyticsValuation.settledWindows(
+            [finishedWeek, beforeSleepZero, afterSleepZero, anchoredActive]
+        )
+        #expect(settled.count == 2)
+        #expect(settled[0].resetsAt == baseReset && settled[0].maxUsed == 43)
+        #expect(settled[1].resetsAt == anchoredStart + 604800 && settled[1].maxUsed == 38)
+        #expect(settled[1].firstAt >= anchoredStart - 300)
+
+        var plans = UsagePlanHistory()
+        plans.observe(plan: "pro", at: baseReset - 1000, resetsAt: baseReset)
+        plans.observe(plan: "pro", at: baseReset + 13521, resetsAt: beforeSleepZero.resetsAt)
+        plans.observe(
+            plan: "pro", at: baseReset + 42367,
+            resetsAt: afterSleepZero.resetsAt, replacingReset: beforeSleepZero.resetsAt
+        )
+        plans.observe(
+            plan: "pro", at: anchoredStart + 38,
+            resetsAt: anchoredActive.resetsAt, replacingReset: afterSleepZero.resetsAt
+        )
+        #expect(plans.observations.count == 2)
+        #expect(plans.entries(for: baseReset).last?.reference == .pro20x)
+        #expect(plans.entries(for: anchoredActive.resetsAt).last?.reference == .pro20x)
+    }
 }
