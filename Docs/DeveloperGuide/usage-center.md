@@ -103,7 +103,7 @@ SSH 设备改用新探针 ID 时，先核实两者是同一台机器，再运行
 
 `UsageLogValuation` 对同周期请求去重，按 UTC 日保留设备估算，供缺报和重置边界使用。活动周期取设备共同扫描时间与最近额度观察时间中的较早值；冲突或无法计价的日子不用于设备补算。单台设备最多导出最近 60,000 条（传输与缓存上限 24 MiB）。官方日报和设备记录不会重复计入同一段。
 
-Claude 与 Gemini 周限估值共用 `GeminiValuationCalculator`：每条请求按自身发生时刻 `record.at` 匹配促销期与长上下文单价，分子统计上限对齐至窗口最后有效额度采样时间 `window.lastAt`，并跳过零 Token 的合成记录、标记未收录模型。`GeminiPrices.json` 拆分 `claude-opus-5` 与 `claude-opus-5.5` 并为 Claude 模型补充 1 小时缓存写入单价（`2.0×`）；采集器与 `center-v1.sqlite` 通过可选字段/列 `cacheWrite1h` 保持向后兼容，并在升级后对近期仍在磁盘的 Claude 会话日志执行单次有界回填。`GeminiValuationLedger` 与 `ClaudeWeeklyLedger` 一致按会话隔离状态栏重绘，同时容忍 Gemini 上游 2% 或 30 分钟内恢复的短暂波动；零用量漂移窗口在 5 分钟内可并入首个非零窗口，Gemini 本地与 Hub 估值导出上限同步提升至 60,000 条（24 MiB）。
+Claude 与 Gemini 周限估值共用 `GeminiValuationCalculator`：每条请求按自身发生时刻 `record.at` 匹配促销期与长上下文单价，分子统计上限对齐至窗口最后有效额度采样时间 `window.lastAt`，并跳过零 Token 的合成记录、标记未收录模型。`GeminiPrices.json` 拆分 `claude-opus-5` 与 `claude-opus-5.5` 并为 Claude 模型补充 1 小时缓存写入单价（`2.0×`）；采集器与 `center-v1.sqlite` 通过可选字段/列 `cacheWrite1h` 保持向后兼容，并在升级后对近期仍在磁盘的 Claude 会话日志执行单次有界回填。`GeminiValuationLedger` 按会话隔离状态栏重绘，并以同账号同窗口合并时间线确认回落是否已在后续推进中恢复，仅在终态仍比峰值低超过 3 个百分点时标记异常并显示 `暂停外推`，客户端合并层同步对旧探针窗口执行兼容重判；无状态栏信号的 Gemini 会话在同设备唯一已确认账号或同一账号连续确认区间内自动回补 `accountKey`，账号切换边界保持隔离并同步清理中枢归属索引。零用量漂移窗口在 5 分钟内可并入首个非零窗口，Gemini 本地与 Hub 估值导出上限同步提升至 60,000 条（24 MiB）。
 
 Apple 对弹窗尺寸动画的说明见 [NSPopover.contentSize](https://developer.apple.com/documentation/appkit/nspopover/contentsize)
 

@@ -877,14 +877,16 @@ class GeminiAndHubTests(unittest.TestCase):
         try:
             acc = collector.digest("gemini-account", "ultra@example.com")
             reset = int(self.now.timestamp()) + 5 * 86400
-            t0 = self.now.timestamp() - 3600
-            # 同会话出现 0.76% 且 11 分钟后恢复的波动, 以及另一会话重绘旧值, 均不得误判为 decreased
+            t0 = self.now.timestamp() - 7200
+            # 同会话跨空闲间隔 (49 分钟) 恢复的 2.69% 波动, 跨会话接力恢复及尾部微小抖动均不误判为 decreased
             samples = [
-                ("s1", reset, t0 + 0, 3.86),
-                ("s1", reset, t0 + 60, 3.10),
-                ("s2", reset, t0 + 120, 2.40),
-                ("s1", reset, t0 + 720, 3.88),
-                ("s1", reset, t0 + 780, 4.06),
+                ("s1", reset, t0 + 0, 30.19),
+                ("s1", reset, t0 + 1800, 27.50),
+                ("s2", reset, t0 + 1900, 2.40),
+                ("s1", reset, t0 + 2700, 29.56),
+                ("s3", reset, t0 + 4735, 30.26),
+                ("s1", reset, t0 + 5000, 32.24),
+                ("s1", reset, t0 + 5060, 32.05),
             ]
             for idx, (sess, rst, at, used) in enumerate(samples):
                 ledger.connection.execute(
@@ -896,11 +898,12 @@ class GeminiAndHubTests(unittest.TestCase):
                 exported = ledger.export(include_records=False)
             self.assertEqual(len(exported["windows"]), 1)
             self.assertFalse(exported["windows"][0]["decreased"])
-            self.assertAlmostEqual(exported["windows"][0]["lastUsed"], 4.06, places=2)
+            self.assertAlmostEqual(exported["windows"][0]["lastUsed"], 32.24, places=2)
+            self.assertAlmostEqual(exported["windows"][0]["lastAt"], t0 + 5060, places=2)
 
-            # 同会话出现超过 2% 且 30 分钟以上未恢复的真实额度下调时, 仍须保留 decreased=True
+            # 同会话出现超过 3% 且终态仍未恢复的真实额度下调 (含阶梯式下滑) 时, 仍须保留 decreased=True
             reset2 = reset + 7 * 86400
-            for idx, (at, used) in enumerate([(t0 + 1000, 80.0), (t0 + 1060, 40.0), (t0 + 3000, 45.0)]):
+            for idx, (at, used) in enumerate([(t0 + 1000, 80.0), (t0 + 1060, 78.0), (t0 + 1120, 76.0), (t0 + 3000, 74.0)]):
                 ledger.connection.execute(
                     "INSERT INTO samples VALUES(?,?,?,?,?,?,?)",
                     (f"drop-{idx}", "s1", float(reset2), at, used, "Google AI Ultra", acc)
@@ -912,6 +915,105 @@ class GeminiAndHubTests(unittest.TestCase):
             self.assertTrue(dropped["decreased"])
         finally:
             ledger.connection.close()
+
+    def test_gemini_non_statusline_sessions_infer_continuous_account_and_isolate_switch_gap(self):
+        t_base = self.now - dt.timedelta(hours=4)
+        acc_a = collector.digest("gemini-account", "owner-a@example.com")
+        acc_b = collector.digest("gemini-account", "owner-b@example.com")
+
+        def ts_iso(offset_sec):
+            return (t_base + dt.timedelta(seconds=offset_sec)).isoformat()
+
+        def emit_signal(cid, email, offset_sec, used_pct=10.0):
+            sig_dir = self.gemini / "codexbar-usage/signals"
+            sig_dir.mkdir(parents=True, exist_ok=True)
+            acc = collector.digest("gemini-account", email)
+            reset = int((t_base + dt.timedelta(days=5)).timestamp())
+            row = {
+                "type": "codexbar_signal",
+                "timestamp": ts_iso(offset_sec),
+                "event": "statusline",
+                "id": f"sig-{offset_sec}",
+                "session": collector.digest("gemini-session", cid),
+                "auth": "oauth",
+                "project": "Demo",
+                "model": "gemini-4-carbon-high",
+                "planTier": "Google AI Ultra",
+                "account": acc,
+                "rateLimits": {"seven_day": {"used_percentage": used_pct, "resets_at": reset}}
+            }
+            with (sig_dir / "2026-12-01.jsonl").open("a") as fp:
+                fp.write(collector.encode(row) + "\n")
+            live = self.gemini / "codexbar-usage/live-state.json"
+            data = json.loads(live.read_text()) if live.is_file() else {"owners": {}}
+            data["activeAccount"] = acc
+            data.setdefault("owners", {})[cid] = acc
+            live.write_text(collector.encode(data))
+
+        # 首次信号前的无状态栏会话不得倒推归属; 连续确认区间内与单账号尾部的无状态栏会话自动补齐归属
+        self.write_gemini_transcript("cid-pre", [
+            {"step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "created_at": ts_iso(100), "model": "gemini-4-neon-xhigh", "input_tokens": 1000, "output_tokens": 100}
+        ])
+        emit_signal("cid-tui-1", "owner-a@example.com", 500, used_pct=5.0)
+        self.write_gemini_transcript("cid-ide-bracketed", [
+            {"step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "created_at": ts_iso(900), "model": "gemini-4-neon-xhigh", "input_tokens": 2000, "output_tokens": 200}
+        ])
+        emit_signal("cid-tui-2", "owner-a@example.com", 1200, used_pct=8.0)
+        self.write_gemini_transcript("cid-ide-tail", [
+            {"step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "created_at": ts_iso(1500), "model": "gemini-4-carbon-high", "input_tokens": 3000, "output_tokens": 300}
+        ])
+
+        state_dir = self.root / "span_state"
+        store = hub_mod.HubStore(self.root / "span_hub")
+        try:
+            store.upsert_node({"id": "sk203", "enabled": True, "enabledProviders": ["gemini"], "signingKey": "1" * 64})
+            db = collector.Database(state_dir)
+            try:
+                col = collector.Collector(db, self.codex, self.claude, ["gemini"], budget=10, gemini_home=self.gemini)
+                col.collect()
+                exp1 = db.export("", 0, 100, ["gemini"])
+            finally:
+                db.connection.close()
+
+            ledger = collector.GeminiValuationLedger(state_dir, self.gemini, budget=10)
+            try:
+                ledger.scan(usage_collected=True)
+                val1 = ledger.export()
+            finally:
+                ledger.connection.close()
+
+            self.assertEqual(val1["accountKey"], acc_a)
+            valued_inputs = sorted(r["tokens"]["input"] for r in val1["records"])
+            self.assertEqual(valued_inputs, [2000, 3000])
+
+            store.ingest_push({"id": "sk203"}, {
+                "records": exp1["records"], "quotas": exp1["quotas"], "liveTasks": [],
+                "geminiAccountKey": acc_a, "geminiValuation": {k: val1[k] for k in ("accountScoped", "accountKey", "planTier", "windows")}
+            })
+            hub_val1 = store.pull("", 0, 100, gemini_account=acc_a)["geminiValuation"]
+            self.assertEqual(sorted(r["tokens"]["input"] for r in hub_val1["records"]), [2000, 3000])
+
+            # 随后切换到账号 B: 落在 (1200, 1800) 切换边界内的无状态栏会话自动撤回归属并同步清理中枢索引
+            emit_signal("cid-tui-b", "owner-b@example.com", 1800, used_pct=2.0)
+            db = collector.Database(state_dir)
+            try:
+                col = collector.Collector(db, self.codex, self.claude, ["gemini"], budget=10, gemini_home=self.gemini)
+                col.collect()
+                exp2 = db.export(exp1["epoch"], exp1["cursor"], 100, ["gemini"])
+            finally:
+                db.connection.close()
+
+            store.ingest_push({"id": "sk203"}, {
+                "records": exp2["records"], "quotas": exp2["quotas"], "liveTasks": [],
+                "geminiAccountKey": acc_b
+            })
+            hub_val_a_after = store.pull("", 0, 100, gemini_account=acc_a)["geminiValuation"]
+            self.assertEqual([r["tokens"]["input"] for r in hub_val_a_after["records"]], [2000])
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":

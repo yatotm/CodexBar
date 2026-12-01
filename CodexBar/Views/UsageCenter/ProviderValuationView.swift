@@ -107,6 +107,9 @@ struct ProviderValuationView: View {
     }
 
     private func projectedText(for period: GeminiValuationPeriod) -> String {
+        if period.unreliable {
+            return "暂停外推"
+        }
         guard let projected = period.projectedDollars, projected > 0 else {
             return "待补齐"
         }
@@ -193,7 +196,7 @@ private struct ProviderPeriodCard<Content: View>: View {
             ControlCenterStatusBadge(title: statusText, color: statusColor)
                 .frame(width: 78, alignment: .trailing)
             VStack(alignment: .trailing, spacing: 2) {
-                Text("预计周限 ≈ " + estimateText)
+                Text(period.unreliable ? "预计周限 · " + estimateText : "预计周限 ≈ " + estimateText)
                     .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary)
                 Text(planCaption)
@@ -263,6 +266,9 @@ private struct ProviderPeriodDetails: View {
     }
 
     private var projectedDetailText: String {
+        if period.unreliable {
+            return "暂停外推"
+        }
         guard let projected = period.projectedDollars, projected > 0 else {
             return "待补齐"
         }

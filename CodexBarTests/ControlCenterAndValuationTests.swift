@@ -598,4 +598,81 @@ struct ControlCenterAndValuationTests {
         #expect(stored.count == 1)
         #expect(abs(stored[0].dollars - 8.0) < 0.001)
     }
+
+    @Test
+    func geminiValuationReconcilesRecoveredLegacyProbeAndLiveJitter() {
+        let now = Date(timeIntervalSince1970: 1796120000)
+        let earlyReset = 1796287670.0
+        let currentReset = 1796710993.0
+        let account = String(repeating: "e", count: 64)
+        // 旧探针在中间波动后已恢复至 32.24% (尾部仅抖动至 32.05%), 客户端应恢复单调曲线并正常外推
+        let legacyHubWin = UsageObservedWindow(
+            resetsAt: earlyReset, firstAt: earlyReset - 604800 + 60, firstUsed: 0.01,
+            lastAt: currentReset - 604800 + 2600, lastUsed: 32.05, maxUsed: 32.24, decreased: true,
+            observations: [
+                .init(at: earlyReset - 604800 + 60, used: 0.01),
+                .init(at: currentReset - 604800 - 10000, used: 30.22),
+                .init(at: currentReset - 604800 - 6800, used: 28.50),
+                .init(at: currentReset - 604800 - 2300, used: 32.24),
+                .init(at: currentReset - 604800 + 2600, used: 32.05)
+            ]
+        )
+        let currentWin = UsageObservedWindow(
+            resetsAt: currentReset, firstAt: currentReset - 604800 + 90, firstUsed: 0.08,
+            lastAt: now.timeIntervalSince1970 - 120, lastUsed: 11.02, maxUsed: 11.02, decreased: false,
+            observations: [.init(at: currentReset - 604800 + 90, used: 0.08), .init(at: now.timeIntervalSince1970 - 120, used: 11.02)]
+        )
+        // 单来源模式下实时快照出现 1.5% 短期抖动时不应触发回落误判, 并推进对齐上限
+        let jitteredLive = UsageQuotaObservation(
+            provider: "gemini", observedAt: now.timeIntervalSince1970 - 10,
+            windows: [.init(name: "7d", usedPercent: 9.52, resetsAt: currentReset)], accountKey: account
+        )
+        let prevRecord = GeminiStepUsageRecord(
+            id: "gem-prev", at: currentReset - 604800 - 1800, model: "gemini-4-neon",
+            tokens: GeminiStepTokens(input: 10000000, cached: 0, cacheWrite: 0, output: 0)
+        )
+        let curRecord = GeminiStepUsageRecord(
+            id: "gem-cur", at: now.timeIntervalSince1970 - 30, model: "gemini-4-neon",
+            tokens: GeminiStepTokens(input: 1000000, cached: 0, cacheWrite: 0, output: 0)
+        )
+        let periods = GeminiValuationCalculator.computePeriods(
+            provider: "gemini",
+            evidences: [GeminiValuationEvidence(
+                accountKey: account, accountScoped: true, planTier: "Google AI Ultra",
+                windows: [legacyHubWin, currentWin], records: [prevRecord, curRecord]
+            )],
+            liveWeeklyObservation: jitteredLive, preferredGeminiAccount: account, priceBook: .fallback, now: now
+        ) { _, _ in }
+
+        #expect(periods.count == 2)
+        #expect(periods[0].unreliable == false && abs(periods[0].usedPercent - 11.02) < 0.001)
+        #expect(abs(periods[0].dollars - 3.0) < 0.001)
+        #expect(periods[1].unreliable == false && periods[1].earlyReset == true)
+        #expect(abs(periods[1].usedPercent - 32.24) < 0.001)
+        #expect(abs((periods[1].projectedDollars ?? 0) - (30.0 * 100.0 / 32.24)) < 0.02)
+    }
+
+    @Test
+    func geminiValuationPreservesGenuineUnrecoveredRollback() {
+        let now = Date(timeIntervalSince1970: 1796120000)
+        let reset = 1795682870.0
+        let account = String(repeating: "f", count: 64)
+        let genuineRollback = UsageObservedWindow(
+            resetsAt: reset, firstAt: reset - 604800 + 60, firstUsed: 10,
+            lastAt: reset - 86400, lastUsed: 45, maxUsed: 80, decreased: true,
+            observations: [
+                .init(at: reset - 604800 + 60, used: 10),
+                .init(at: reset - 3 * 86400, used: 80),
+                .init(at: reset - 86400, used: 45)
+            ]
+        )
+        let periods = GeminiValuationCalculator.computePeriods(
+            provider: "gemini",
+            evidences: [GeminiValuationEvidence(accountKey: account, accountScoped: true, windows: [genuineRollback], records: [])],
+            liveWeeklyObservation: nil, preferredGeminiAccount: account, priceBook: .fallback, now: now
+        ) { _, _ in }
+        #expect(periods.count == 1)
+        #expect(periods[0].unreliable == true)
+        #expect(periods[0].projectedDollars == nil)
+    }
 }

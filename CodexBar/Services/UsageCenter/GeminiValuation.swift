@@ -221,6 +221,37 @@ nonisolated struct GeminiValuationPeriod: Identifiable, Equatable {
 }
 
 nonisolated enum GeminiValuationCalculator {
+    private static let geminiJitterTolerance = 3.0
+
+    private static func reconcileGeminiWindow(_ window: UsageObservedWindow) -> UsageObservedWindow {
+        // 旧版远端探针可能未按恢复后峰值去抖, 终态与峰值差在容忍范围内时恢复单调曲线
+        let points = window.observations.sorted { ($0.at, $0.used) < ($1.at, $1.used) }
+        guard let lastPoint = points.last else { return window }
+        let peak = max(window.maxUsed, points.map(\.used).max() ?? 0)
+        guard peak - lastPoint.used <= geminiJitterTolerance else { return window }
+        let peakAt = points.first { $0.used >= peak }?.at ?? lastPoint.at
+        var runningHigh = -1.0
+        var cleaned: [UsageQuotaPoint] = []
+        for point in points {
+            if point.used >= runningHigh {
+                runningHigh = point.used
+                cleaned.append(point)
+            } else if point.at >= peakAt, runningHigh - point.used <= geminiJitterTolerance {
+                cleaned.append(UsageQuotaPoint(at: point.at, used: runningHigh))
+            }
+        }
+        guard let first = cleaned.first, let last = cleaned.last else { return window }
+        var result = window
+        result.firstAt = first.at
+        result.firstUsed = first.used
+        result.lastAt = last.at
+        result.lastUsed = last.used
+        result.maxUsed = runningHigh
+        result.decreased = false
+        result.observations = cleaned
+        return result
+    }
+
     static func computePeriods(
         provider: String = "gemini",
         evidences: [GeminiValuationEvidence],
@@ -238,25 +269,33 @@ nonisolated enum GeminiValuationCalculator {
         }
         let selected = isGemini ? evidences.filter { $0.confirmedAccount == account } : evidences
         var rawWindows = selected.flatMap(\.windows)
+        if isGemini {
+            rawWindows = rawWindows.map(reconcileGeminiWindow)
+        }
         if let obs = liveWeeklyObservation,
            obs.provider == provider,
            !isGemini || obs.accountKey == account,
            let win = obs.windows.first(where: { $0.name == "7d" }),
            let reset = win.resetsAt,
            reset > obs.observedAt - 60 {
+            let matchingPeak = isGemini
+                ? rawWindows.filter { abs($0.resetsAt - reset) <= 2 }.map(\.maxUsed).max() ?? 0
+                : 0
+            let liveDropped = isGemini && matchingPeak - win.usedPercent > geminiJitterTolerance
+            let effectiveUsed = isGemini && !liveDropped ? max(win.usedPercent, matchingPeak) : win.usedPercent
             rawWindows.append(UsageObservedWindow(
                 resetsAt: reset,
                 firstAt: obs.observedAt,
-                firstUsed: win.usedPercent,
+                firstUsed: effectiveUsed,
                 lastAt: obs.observedAt,
-                lastUsed: win.usedPercent,
-                maxUsed: win.usedPercent,
-                decreased: false,
-                observations: [UsageQuotaPoint(at: obs.observedAt, used: win.usedPercent)]
+                lastUsed: effectiveUsed,
+                maxUsed: max(win.usedPercent, matchingPeak),
+                decreased: liveDropped,
+                observations: [UsageQuotaPoint(at: obs.observedAt, used: effectiveUsed)]
             ))
         }
         guard !rawWindows.isEmpty else { return [] }
-        let settled = UsageAnalyticsValuation.settledWindows(rawWindows, acrossSources: !isGemini || selected.count > 1)
+        let settled = UsageAnalyticsValuation.settledWindows(rawWindows, acrossSources: true)
         var periods = settled.enumerated().compactMap { index, window -> PeriodTotals? in
             let start = window.resetsAt - 604800
             let nextStart = settled.indices.contains(index + 1) ? settled[index + 1].resetsAt - 604800 : window.resetsAt

@@ -501,7 +501,9 @@ class HubStore:
                     )
                     acc = account_key(rec.get("accountKey"))
                     if acc and rec["provider"] == "gemini" and rec["kind"] == "usage" and rec["auth"] == "oauth":
-                        self.conn.execute("INSERT INTO gemini_usage_accounts VALUES(?,?,?,?)", (node_id, rec["id"], acc, rec["observedAt"]))
+                        self.conn.execute("INSERT OR REPLACE INTO gemini_usage_accounts VALUES(?,?,?,?)", (node_id, rec["id"], acc, rec["observedAt"]))
+                    elif rec["provider"] == "gemini" and rec["kind"] == "usage":
+                        self.conn.execute("DELETE FROM gemini_usage_accounts WHERE node=? AND id=?", (node_id, rec["id"]))
                 self.set_meta("revision", rev)
 
                 old_tasks = [r[0] for r in self.conn.execute("SELECT payload FROM live_tasks WHERE node=? ORDER BY id", (node_id,)).fetchall()]

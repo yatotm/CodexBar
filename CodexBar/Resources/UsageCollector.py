@@ -3,6 +3,7 @@
 """CodexBar 的本地统计采集器, 只输出白名单元数据"""
 
 import argparse
+import bisect
 import datetime as dt
 import hashlib
 import fcntl
@@ -180,6 +181,13 @@ def load_gemini_metadata(home):
             connection = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.3)
             connection.execute("PRAGMA query_only=ON")
             connection.execute("PRAGMA trusted_schema=OFF")
+            parent_links = {}
+            try:
+                for child_id, par_id in connection.execute("SELECT conversation_id, parent_id FROM conversation_parents LIMIT 20000"):
+                    if isinstance(child_id, str) and child_id and isinstance(par_id, str) and par_id:
+                        parent_links[child_id] = par_id
+            except sqlite3.Error:
+                pass
             rows = connection.execute(
                 "SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries LIMIT 20000"
             ).fetchall()
@@ -188,8 +196,9 @@ def load_gemini_metadata(home):
                     continue
                 prev = result.get(cid, {})
                 project = workspace_project_name(uris) or prev.get("project", "")
-                subagent = bool(parent_id) or (isinstance(depth, int) and depth > 0) or prev.get("subagent", False)
-                result[cid] = {"project": project, "subagent": subagent, "parent": parent_id if isinstance(parent_id, str) else ""}
+                resolved_parent = parent_id if isinstance(parent_id, str) and parent_id else parent_links.get(cid, "")
+                subagent = bool(resolved_parent) or (isinstance(depth, int) and depth > 0) or prev.get("subagent", False)
+                result[cid] = {"project": project, "subagent": subagent, "parent": resolved_parent}
         except (OSError, sqlite3.Error, ValueError):
             pass
         finally:
@@ -198,12 +207,13 @@ def load_gemini_metadata(home):
     return result
 
 
-def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None):
+def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None, spans_out=None):
     home = gemini_home.expanduser()
     cid_owners = {}
     session_owners = {}
     known_accounts = set()
     active_account = None
+    anchor_points = []
 
     def associate(session, account):
         previous = session_owners.get(session)
@@ -214,9 +224,14 @@ def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None):
         conn = None
         try:
             conn = sqlite3.connect(ledger_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-            for session, account in conn.execute("SELECT DISTINCT session,account FROM samples WHERE account IS NOT NULL"):
+            query = "SELECT session, MIN(at), MAX(at), account FROM samples WHERE account IS NOT NULL GROUP BY session, account"
+            for session, min_at, max_at, account in conn.execute(query):
                 if isinstance(account, str) and re.fullmatch(r"[0-9a-f]{64}", account):
                     associate(session, account)
+                    if isinstance(min_at, (int, float)) and min_at > 0:
+                        anchor_points.append((float(min_at), account))
+                    if isinstance(max_at, (int, float)) and max_at > min_at:
+                        anchor_points.append((float(max_at), account))
         except sqlite3.Error:
             pass
         finally:
@@ -261,7 +276,7 @@ def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None):
     latest_sig_ts = 0.0
     latest_sig_acc = None
     if signals_dir.is_dir() and not signals_dir.is_symlink():
-        for sig_path in sorted(signals_dir.glob("*.jsonl"), reverse=True)[:5]:
+        for sig_path in sorted(signals_dir.glob("*.jsonl"), reverse=True)[:75]:
             if sig_path.is_symlink():
                 continue
             try:
@@ -281,11 +296,26 @@ def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None):
                             associate(sess, acc)
                         parsed_ts = timestamp(obj.get("timestamp"))
                         ts_val = parsed_ts.timestamp() if parsed_ts else 0.0
+                        if ts_val > 0:
+                            anchor_points.append((ts_val, acc))
                         if ts_val >= latest_sig_ts:
                             latest_sig_ts = ts_val
                             latest_sig_acc = acc
             except (OSError, ValueError):
                 continue
+
+    if isinstance(spans_out, list):
+        spans_out.clear()
+        by_time = {}
+        for ts_val, acc in anchor_points:
+            prev_acc = by_time.get(ts_val)
+            by_time[ts_val] = acc if prev_acc is None or prev_acc == acc else ""
+        for ts_val in sorted(by_time):
+            acc = by_time[ts_val]
+            if spans_out and spans_out[-1][2] == acc and acc != "":
+                spans_out[-1][1] = ts_val
+            else:
+                spans_out.append([ts_val, ts_val, acc])
 
     if not active_account and latest_sig_acc:
         active_account = latest_sig_acc
@@ -318,6 +348,30 @@ def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None):
                 depth += 1
 
     return active_account, cid_owners, session_owners, known_accounts
+
+
+def resolve_gemini_record_account(session, observed_at, existing_account, session_owners, spans, active_account, known_accounts):
+    # 无状态栏会话仅在同设备唯一账号或同一账号连续确认区间内补齐归属, 切换边界保持隔离
+    if session in session_owners:
+        return session_owners[session] or None
+    if not spans or not isinstance(observed_at, (int, float)) or observed_at < spans[0][0]:
+        return existing_account
+    starts = [item[0] for item in spans]
+    idx = bisect.bisect_right(starts, observed_at) - 1
+    if idx < 0:
+        return existing_account
+    _, end_ts, acc = spans[idx]
+    if not acc:
+        return None
+    if observed_at <= end_ts:
+        return acc
+    if idx + 1 < len(spans):
+        return None
+    if active_account == acc and (len(known_accounts) == 1 or observed_at - end_ts <= 7 * 86400):
+        return acc
+    if active_account and active_account != acc:
+        return None
+    return existing_account
 
 
 class Database:
@@ -430,6 +484,8 @@ class Collector:
         self.scan_complete = True
         self.quotas = {q["provider"]: q for q in json.loads(database.get("quotas", "[]"))}
         self.gemini_session_owners = {}
+        self.gemini_account_spans = []
+        self.gemini_known_accounts = set()
         self.gemini_meta = {}
         self.gemini_auth = "oauth"
 
@@ -444,7 +500,15 @@ class Collector:
                        "kind": kind, "state": "", "observedAt": date.timestamp()})
         record.update(values)
         if context["provider"] == "gemini" and kind == "usage":
-            account = self.gemini_session_owners.get(record["session"])
+            account = resolve_gemini_record_account(
+                record["session"],
+                record["observedAt"],
+                None,
+                self.gemini_session_owners,
+                self.gemini_account_spans,
+                getattr(self, "gemini_active_account", None),
+                self.gemini_known_accounts
+            )
             if account and record["auth"] == "oauth":
                 record["accountKey"] = account
         self.db.put(record)
@@ -785,8 +849,11 @@ class Collector:
                 self.warnings.add("未找到 Claude 会话目录, 请检查来源路径")
         if "gemini" in self.providers:
             self.gemini_meta = load_gemini_metadata(self.gemini_home)
-            self.gemini_active_account, _, self.gemini_session_owners, _ = load_gemini_account_context(
-                self.gemini_home, self.gemini_meta, self.db.directory / GeminiValuationLedger.filename)
+            spans = []
+            self.gemini_active_account, _, self.gemini_session_owners, self.gemini_known_accounts = load_gemini_account_context(
+                self.gemini_home, self.gemini_meta, self.db.directory / GeminiValuationLedger.filename, spans_out=spans
+            )
+            self.gemini_account_spans = spans
 
             auth = gemini_authentication_type(self.gemini_home)
             self.gemini_auth = auth if auth != "unknown" else "oauth"
@@ -842,7 +909,18 @@ class Collector:
 
     def backfill_gemini_owners(self):
         # 使用普通用量账本原有的请求 ID 和增量游标, 已同步过的历史请求也可以补上账号
-        fingerprint = digest(sorted(self.gemini_session_owners.items()))
+        closed_spans = [[round(s, 3), round(e, 3), acc] for s, e, acc in self.gemini_account_spans[:-1]]
+        tail_span = None
+        if self.gemini_account_spans:
+            last_s, last_e, last_acc = self.gemini_account_spans[-1]
+            tail_span = [
+                round(last_s, 3),
+                int(last_e // 86400),
+                last_acc,
+                self.gemini_active_account == last_acc,
+                len(self.gemini_known_accounts) == 1
+            ]
+        fingerprint = digest("v2", sorted(self.gemini_session_owners.items()), closed_spans, tail_span)
         previous = json.loads(self.db.get("geminiOwnerBackfill", "{}"))
         cursor = previous.get("cursor", "") if previous.get("fingerprint") == fingerprint else ""
         if cursor is None:
@@ -857,7 +935,15 @@ class Collector:
                 record = json.loads(raw)
                 if record["kind"] != "usage" or record["auth"] != "oauth":
                     continue
-                account = self.gemini_session_owners.get(record["session"], record.get("accountKey"))
+                account = resolve_gemini_record_account(
+                    record["session"],
+                    record.get("observedAt", 0),
+                    record.get("accountKey"),
+                    self.gemini_session_owners,
+                    self.gemini_account_spans,
+                    self.gemini_active_account,
+                    self.gemini_known_accounts
+                )
                 if (account or None) != record.get("accountKey"):
                     record.pop("accountKey", None)
                     if account:
@@ -2164,18 +2250,46 @@ class GeminiValuationLedger:
         )
 
     @staticmethod
-    def without_transient_declines(rows):
-        # 与 Claude 一致按会话隔离重绘回执, 同时容忍 Gemini 上游 2% / 30 分钟内的短暂估算波动
+    def without_transient_declines(rows, tolerance=3.0):
+        # 按会话隔离状态栏重绘, 并以同窗口后续推进确认上游临时波动是否已恢复
         sessions = {}
         for row in rows:
             sessions.setdefault(row[0], []).append(row)
+        fresh = []
+        for samples in sessions.values():
+            prev_used = None
+            for sample in samples:
+                if sample[3] != prev_used:
+                    fresh.append((sample[2], sample[3]))
+                    prev_used = sample[3]
+        fresh.sort()
+        suffix_max = [0.0] * len(fresh)
+        running = -1.0
+        for idx in range(len(fresh) - 1, -1, -1):
+            if fresh[idx][1] > running:
+                running = fresh[idx][1]
+            suffix_max[idx] = running
+        fresh_times = [item[0] for item in fresh]
+
+        def post_max_at(ts):
+            pos = bisect.bisect_left(fresh_times, ts)
+            return suffix_max[pos] if pos < len(fresh_times) else -1.0
+
         cleaned = []
         for samples in sessions.values():
-            kept, decreased = ValuationLedger.without_transient_declines(samples, tolerance=2, recovery_window=1800)
-            if decreased:
-                return rows, True
-            cleaned.extend(kept)
-        high = -1
+            session_high = -1.0
+            for sample in samples:
+                used = sample[3]
+                if used >= session_high:
+                    session_high = used
+                    cleaned.append(sample)
+                    continue
+                future_peak = max(used, post_max_at(sample[2]))
+                if session_high - future_peak > tolerance:
+                    return rows, True
+                if future_peak < session_high:
+                    cleaned.append((sample[0], sample[1], sample[2], session_high))
+        high = -1.0
         points = []
         for row in sorted(cleaned, key=lambda r: (r[2], r[3])):
             if row[3] >= high:
@@ -2187,13 +2301,19 @@ class GeminiValuationLedger:
         return points, False
 
     def export(self, include_records=True):
-        active, _, owners, _ = load_gemini_account_context(self.home, ledger_path=self.directory / self.filename)
+        spans = []
+        active, _, owners, known = load_gemini_account_context(
+            self.home, ledger_path=self.directory / self.filename, spans_out=spans
+        )
         samples = self.connection.execute(
             "SELECT session,reset,at,used,plan,account FROM samples ORDER BY reset,at,used").fetchall()
         if not active:
             tagged = [r for r in samples if isinstance(r[5], str) and re.fullmatch(r"[0-9a-f]{64}", r[5])]
             active = max(tagged, key=lambda r: r[2])[5] if tagged else None
-        selected = [r for r in samples if active and (r[5] or owners.get(r[0])) == active]
+        selected = [
+            r for r in samples
+            if active and (r[5] or resolve_gemini_record_account(r[0], r[2], None, owners, spans, active, known)) == active
+        ]
         windows = ValuationLedger.build_windows(
             [r[:4] for r in selected],
             decline_filter=self.without_transient_declines
