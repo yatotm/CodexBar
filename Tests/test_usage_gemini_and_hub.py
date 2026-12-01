@@ -1015,6 +1015,60 @@ class GeminiAndHubTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_gemini_ignores_transient_degraded_fallback_bucket_and_reverted_resets(self):
+        now_ts = int(time.time())
+        cid = "dddddddd-1111-2222-3333-eeeeeeeeeeee"
+        email = "ultra-owner@example.com"
+        acc = collector.digest("gemini-account", email)
+        sess = collector.digest("gemini-session", cid)
+        real_5h_reset = now_ts + 3600
+        real_7d_reset = now_ts + 5 * 86400
+        phantom_7d_reset = real_7d_reset + 13609
+
+        # 1. 同一账号已有未过期 5h+7d 快照时, 临时缺失 5h 的兜底 7d 快照不得写入状态栏信号
+        collector.capture_gemini(json.dumps({
+            "conversation_id": cid, "cwd": "/Users/demo/CodexBar",
+            "model": {"id": "gemini-4-carbon-high"}, "plan_tier": "Google AI Ultra", "email": email,
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.7126, "reset_time": dt.datetime.fromtimestamp(real_5h_reset, dt.timezone.utc).isoformat()},
+                "gemini-weekly": {"remaining_fraction": 0.7299, "reset_time": dt.datetime.fromtimestamp(real_7d_reset, dt.timezone.utc).isoformat()}
+            }
+        }).encode(), self.gemini)
+        collector.capture_gemini(json.dumps({
+            "conversation_id": cid, "cwd": "/Users/demo/CodexBar",
+            "model": {"id": "gemini-4-carbon-high"}, "plan_tier": "Google AI Ultra", "email": email,
+            "quota": {
+                "gemini-weekly": {"remaining_fraction": 0.9324, "reset_time": dt.datetime.fromtimestamp(phantom_7d_reset, dt.timezone.utc).isoformat()}
+            }
+        }).encode(), self.gemini)
+
+        state_dir = self.root / "degraded_bucket_state"
+        ledger = collector.GeminiValuationLedger(state_dir, self.gemini, budget=10)
+        try:
+            ledger.scan()
+            # 2. 即便旧库已落盘一段 59 秒的临时跳变并在同会话恢复回原窗口, 导出时也必须剔除该回退段
+            for offset in (10, 40, 69):
+                sample_at = float(now_ts + offset)
+                sid = collector.digest("gemini-weekly-sample", sess, sample_at, phantom_7d_reset, 6.76)
+                ledger.connection.execute(
+                    "INSERT OR IGNORE INTO samples VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    (sid, sess, float(phantom_7d_reset), sample_at, 6.76, "Google AI Ultra", acc)
+                )
+            resumed_at = float(now_ts + 70)
+            resumed_id = collector.digest("gemini-weekly-sample", sess, resumed_at, real_7d_reset, 27.14)
+            ledger.connection.execute(
+                "INSERT OR IGNORE INTO samples VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (resumed_id, sess, float(real_7d_reset), resumed_at, 27.14, "Google AI Ultra", acc)
+            )
+            ledger.connection.commit()
+            exported = ledger.export(include_records=False)
+        finally:
+            ledger.connection.close()
+
+        self.assertEqual(len(exported["windows"]), 1)
+        self.assertAlmostEqual(exported["windows"][0]["resetsAt"], real_7d_reset, delta=2)
+        self.assertAlmostEqual(exported["windows"][0]["lastUsed"], 27.14, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

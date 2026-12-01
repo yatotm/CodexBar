@@ -1825,7 +1825,7 @@ def format_quota_windows(provider, rate_limits, observed_at):
     return {"provider": provider, "observedAt": observed_at, "windows": windows}
 
 
-def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, active_account=None, raw_cid=""):
+def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, active_account=None, raw_cid="", accepted_quota_out=None):
     live_path = bridge_dir / "live-state.json"
     lock_path = bridge_dir / "live-state.lock"
     with open(lock_path, "a") as lock:
@@ -1846,9 +1846,21 @@ def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, a
         if account_switched:
             existing_quota = None
         now_ts = time.time()
+        chosen_quota = existing_quota
+        quota_accepted = bool(latest_quota)
+        if latest_quota:
+            if not existing_quota or claude_quota_priority(latest_quota, now_ts) >= claude_quota_priority(existing_quota, now_ts):
+                chosen_quota = latest_quota
+            elif claude_quota_priority(existing_quota, now_ts)[0] and not claude_quota_priority(latest_quota, now_ts)[0]:
+                # 同一账号已有未过期 5h 完整快照时, 缺失 5h 的临时兜底快照不覆盖指纹或写入信号
+                quota_accepted = False
+        if accepted_quota_out is not None:
+            accepted_quota_out.append(quota_accepted)
         if session_hash and entry:
             tasks = {k: v for k, v in tasks.items() if isinstance(v, dict) and now_ts - float(v.get("updatedAt", 0)) < 86400}
             prev = tasks.get(session_hash)
+            if not quota_accepted:
+                entry["quotaFingerprint"] = prev.get("quotaFingerprint", "") if prev else ""
             if prev:
                 entry["startedAt"] = prev.get("startedAt", entry["updatedAt"])
                 if prev.get("state") == entry["state"]:
@@ -1871,11 +1883,7 @@ def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, a
                 entry["lastSignalAt"] = prev.get("lastSignalAt", 0)
             tasks[session_hash] = entry
         else:
-            should_append_signal = bool(latest_quota) or account_switched
-        chosen_quota = existing_quota
-        if latest_quota:
-            if not existing_quota or claude_quota_priority(latest_quota, now_ts) >= claude_quota_priority(existing_quota, now_ts):
-                chosen_quota = latest_quota
+            should_append_signal = quota_accepted or account_switched
         out_payload = {"updatedAt": now_ts, "tasks": tasks}
         effective_account = active_account or prev_account
         if effective_account:
@@ -2044,6 +2052,7 @@ def capture_gemini(raw, gemini_home):
     if latest_gemini_quota and account_hash:
         latest_gemini_quota["accountKey"] = account_hash
     should_write_signal = True
+    accepted_quota = []
     try:
         entry = None
         if cid:
@@ -2063,10 +2072,13 @@ def capture_gemini(raw, gemini_home):
                 entry,
                 latest_quota=latest_gemini_quota,
                 active_account=account_hash,
-                raw_cid=cid
+                raw_cid=cid,
+                accepted_quota_out=accepted_quota
             )
     except (OSError, BlockingIOError):
         pass
+    if accepted_quota and not accepted_quota[0]:
+        rate_limits = {}
     if not should_write_signal and not rate_limits:
         return
     record = {"type": "codexbar_signal", "timestamp": now.isoformat(), "event": "statusline",
@@ -2204,7 +2216,7 @@ class GeminiValuationLedger:
                     try:
                         row = json.loads(line)
                         if isinstance(row, dict):
-                            self._observe_signal(row)
+                            self._observe_signal(row, state)
                     except (ValueError, TypeError, AttributeError):
                         continue
                 if stream.tell() < stat.st_size:
@@ -2217,7 +2229,7 @@ class GeminiValuationLedger:
         except OSError:
             self.complete = False
 
-    def _observe_signal(self, row):
+    def _observe_signal(self, row, state=None):
         if row.get("type") != "codexbar_signal" or row.get("event") != "statusline":
             return
         parsed = timestamp(row.get("timestamp"))
@@ -2243,6 +2255,20 @@ class GeminiValuationLedger:
             return
         session = row.get("session") if isinstance(row.get("session"), str) and len(row.get("session")) == 64 else digest("gemini-session", "signal")
         account = row.get("account") if isinstance(row.get("account"), str) and len(row.get("account")) == 64 else None
+        five = limits.get("five_hour")
+        five_reset = number(five.get("resets_at")) if isinstance(five, dict) else 0
+        if isinstance(state, dict):
+            active_5h = state.setdefault("active5h", {})
+            scope_key = account or session
+            if five_reset > at:
+                active_5h[scope_key] = float(five_reset)
+                if len(active_5h) > 256:
+                    for old_key in list(active_5h.keys())[:-256]:
+                        active_5h.pop(old_key, None)
+            elif not isinstance(five, dict):
+                known_5h = float(active_5h.get(scope_key) or 0)
+                if at < known_5h <= at + 6 * 3600:
+                    return
         sample_id = digest("gemini-weekly-sample", session, at, reset, used)
         self.connection.execute(
             "INSERT OR IGNORE INTO samples VALUES(?, ?, ?, ?, ?, ?, ?)",
@@ -2300,6 +2326,58 @@ class GeminiValuationLedger:
                     points.append(row)
         return points, False
 
+    @staticmethod
+    def without_reverted_resets(rows):
+        # 同一会话内短暂跳变到同周另一截止时间又迅速恢复回原窗口时, 剔除该兜底回执段
+        by_session = {}
+        for row in rows:
+            by_session.setdefault(row[0], []).append(row)
+        kept = []
+        for samples in by_session.values():
+            ordered = sorted(samples, key=lambda r: (r[2], r[1], r[3]))
+            runs = []
+            for sample in ordered:
+                if runs and abs(runs[-1][0][1] - sample[1]) <= 2:
+                    runs[-1].append(sample)
+                else:
+                    runs.append([sample])
+            min_reset = float("inf")
+            accepted_runs = []
+            for run in reversed(runs):
+                rst = run[0][1]
+                span = run[-1][2] - run[0][2]
+                if min_reset + 60 < rst < min_reset + 604800 and span <= 300:
+                    continue
+                min_reset = min(min_reset, rst)
+                accepted_runs.append(run)
+            for run in reversed(accepted_runs):
+                kept.extend(run)
+        return sorted(kept, key=lambda r: (r[1], r[2], r[3]))
+
+    @staticmethod
+    def without_sandwiched_windows(windows):
+        result = []
+        for candidate in windows:
+            if candidate["lastAt"] - candidate["firstAt"] > 300:
+                result.append(candidate)
+                continue
+            sandwiched = False
+            for earlier in windows:
+                if not (earlier["resetsAt"] + 60 < candidate["resetsAt"] < earlier["resetsAt"] + 604800):
+                    continue
+                if not (earlier["firstAt"] < candidate["firstAt"] and earlier["lastAt"] > candidate["lastAt"]):
+                    continue
+                obs = earlier.get("observations") or []
+                pre_peak = max((p["used"] for p in obs if p["at"] <= candidate["firstAt"]), default=earlier["firstUsed"])
+                post_peak = max((p["used"] for p in obs if p["at"] > candidate["lastAt"]), default=-1.0)
+                stagnant_brief = candidate["firstUsed"] == candidate["maxUsed"] and earlier["lastAt"] > candidate["lastAt"] + 300
+                if post_peak > pre_peak or stagnant_brief:
+                    sandwiched = True
+                    break
+            if not sandwiched:
+                result.append(candidate)
+        return result
+
     def export(self, include_records=True):
         spans = []
         active, _, owners, known = load_gemini_account_context(
@@ -2310,14 +2388,14 @@ class GeminiValuationLedger:
         if not active:
             tagged = [r for r in samples if isinstance(r[5], str) and re.fullmatch(r"[0-9a-f]{64}", r[5])]
             active = max(tagged, key=lambda r: r[2])[5] if tagged else None
-        selected = [
+        selected = self.without_reverted_resets([
             r for r in samples
             if active and (r[5] or resolve_gemini_record_account(r[0], r[2], None, owners, spans, active, known)) == active
-        ]
-        windows = ValuationLedger.build_windows(
+        ])
+        windows = self.without_sandwiched_windows(ValuationLedger.build_windows(
             [r[:4] for r in selected],
             decline_filter=self.without_transient_declines
-        ) if selected else []
+        )) if selected else []
         plans = []
         for _, reset, at, _, plan, _ in sorted(selected, key=lambda r: r[2]):
             if plan and (not plans or plans[-1]["plan"] != plan or abs(plans[-1]["resetsAt"] - reset) > 2):

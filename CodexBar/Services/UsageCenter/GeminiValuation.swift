@@ -252,6 +252,23 @@ nonisolated enum GeminiValuationCalculator {
         return result
     }
 
+    private static func excludeSandwichedPhantomWindows(_ windows: [UsageObservedWindow]) -> [UsageObservedWindow] {
+        // 真实周期被重置后不会继续累计新用量, 被原窗口前后包裹且原窗口继续推进的短暂跳变属于上游临时兜底桶
+        windows.filter { candidate in
+            guard candidate.lastAt - candidate.firstAt <= 300 else { return true }
+            return !windows.contains { earlier in
+                guard earlier.resetsAt + 60 < candidate.resetsAt,
+                      candidate.resetsAt - earlier.resetsAt < 604800,
+                      earlier.firstAt < candidate.firstAt,
+                      earlier.lastAt > candidate.lastAt else { return false }
+                let prePeak = earlier.observations.filter { $0.at <= candidate.firstAt }.map(\.used).max() ?? earlier.firstUsed
+                let postPeak = earlier.observations.filter { $0.at > candidate.lastAt }.map(\.used).max() ?? -1
+                let stagnantBrief = candidate.firstUsed == candidate.maxUsed && earlier.lastAt > candidate.lastAt + 300
+                return postPeak > prePeak || stagnantBrief
+            }
+        }
+    }
+
     static func computePeriods(
         provider: String = "gemini",
         evidences: [GeminiValuationEvidence],
@@ -295,7 +312,8 @@ nonisolated enum GeminiValuationCalculator {
             ))
         }
         guard !rawWindows.isEmpty else { return [] }
-        let settled = UsageAnalyticsValuation.settledWindows(rawWindows, acrossSources: true)
+        let settledRaw = UsageAnalyticsValuation.settledWindows(rawWindows, acrossSources: true)
+        let settled = isGemini ? excludeSandwichedPhantomWindows(settledRaw) : settledRaw
         var periods = settled.enumerated().compactMap { index, window -> PeriodTotals? in
             let start = window.resetsAt - 604800
             let nextStart = settled.indices.contains(index + 1) ? settled[index + 1].resetsAt - 604800 : window.resetsAt

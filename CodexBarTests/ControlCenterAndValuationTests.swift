@@ -734,4 +734,67 @@ struct ControlCenterAndValuationTests {
         #expect(plans.entries(for: baseReset).last?.reference == .pro20x)
         #expect(plans.entries(for: anchoredActive.resetsAt).last?.reference == .pro20x)
     }
+
+    @Test
+    func geminiValuationExcludesSandwichedPhantomFallbackWindow() {
+        let now = Date(timeIntervalSince1970: 1796142500)
+        let prevReset = 1796287670.0
+        let realReset = 1796710993.0
+        let phantomReset = 1796724602.0
+        let account = String(repeating: "a", count: 64)
+
+        // 远端空闲终端在真实新周期开启后仍重绘固定旧值 32.24%, 不得误删真实新周期
+        let prevWin = UsageObservedWindow(
+            resetsAt: prevReset,
+            firstAt: prevReset - 5 * 86400, firstUsed: 0.03,
+            lastAt: realReset - 604800 + 2643, lastUsed: 32.24, maxUsed: 32.24, decreased: false,
+            observations: [
+                .init(at: prevReset - 5 * 86400, used: 0.03),
+                .init(at: realReset - 604800 - 60, used: 32.24),
+                .init(at: realReset - 604800 + 2643, used: 32.24)
+            ]
+        )
+        let realWin = UsageObservedWindow(
+            resetsAt: realReset,
+            firstAt: realReset - 604800 + 97, firstUsed: 0.08,
+            lastAt: 1796142200, lastUsed: 35.23, maxUsed: 35.23, decreased: false,
+            observations: [
+                .init(at: realReset - 604800 + 97, used: 0.08),
+                .init(at: 1796139757, used: 27.01),
+                .init(at: 1796139818, used: 27.14),
+                .init(at: 1796142200, used: 35.23)
+            ]
+        )
+        let phantomWin = UsageObservedWindow(
+            resetsAt: phantomReset,
+            firstAt: 1796139758, firstUsed: 6.76,
+            lastAt: 1796139817, lastUsed: 6.76, maxUsed: 6.76, decreased: false,
+            observations: [
+                .init(at: 1796139758, used: 6.76),
+                .init(at: 1796139817, used: 6.76)
+            ]
+        )
+        let earlyRec = GeminiStepUsageRecord(
+            id: "r-early", at: realReset - 604800 + 3600, model: "gemini-4-carbon-high",
+            tokens: GeminiStepTokens(input: 1000000, cached: 0, cacheWrite: 0, output: 0)
+        )
+        let lateRec = GeminiStepUsageRecord(
+            id: "r-late", at: phantomReset - 604800 + 3600, model: "gemini-4-carbon-high",
+            tokens: GeminiStepTokens(input: 1000000, cached: 0, cacheWrite: 0, output: 0)
+        )
+
+        let periods = GeminiValuationCalculator.computePeriods(
+            provider: "gemini",
+            evidences: [GeminiValuationEvidence(
+                accountKey: account, accountScoped: true, planTier: "Google AI Ultra",
+                windows: [prevWin, realWin, phantomWin], records: [earlyRec, lateRec]
+            )],
+            liveWeeklyObservation: nil, preferredGeminiAccount: account, priceBook: .fallback, now: now
+        ) { _, _ in }
+
+        #expect(periods.count == 2)
+        #expect(periods[0].id == realReset && periods[0].earlyReset == false)
+        #expect(abs(periods[0].usedPercent - 35.23) < 0.001)
+        #expect(abs(periods[0].dollars - 8.0) < 0.001)
+    }
 }
