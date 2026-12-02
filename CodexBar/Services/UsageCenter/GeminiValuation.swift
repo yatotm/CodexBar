@@ -203,6 +203,7 @@ nonisolated struct GeminiValuationPeriod: Identifiable, Equatable {
     let scheduledEnd: Date
     let usedPercent: Double
     let valuedThrough: Date
+    let recordedThrough: Date
     let tokens: GeminiStepTokens
     let dollars: Double
     let projectedDollars: Double?
@@ -223,7 +224,13 @@ nonisolated struct GeminiValuationPeriod: Identifiable, Equatable {
 nonisolated enum GeminiValuationCalculator {
     private static let geminiJitterTolerance = 3.0
 
-    private static func reconcileGeminiWindow(_ window: UsageObservedWindow) -> UsageObservedWindow {
+    private static func reconcileGeminiWindow(_ supplied: UsageObservedWindow, asOf now: Double) -> UsageObservedWindow? {
+        var window = supplied
+        if window.lastAt > now || window.observations.contains(where: { $0.at > now }) {
+            window.observations.removeAll { $0.at > now }
+            guard !window.observations.isEmpty, let observed = UsageAnalyticsValuation.merge([window]).first else { return nil }
+            window = observed
+        }
         // 旧版远端探针可能未按恢复后峰值去抖, 终态与峰值差在容忍范围内时恢复单调曲线
         let points = window.observations.sorted { ($0.at, $0.used) < ($1.at, $1.used) }
         guard let lastPoint = points.last else { return window }
@@ -287,11 +294,11 @@ nonisolated enum GeminiValuationCalculator {
         let selected = isGemini ? evidences.filter { $0.confirmedAccount == account } : evidences
         var rawWindows = selected.flatMap(\.windows)
         if isGemini {
-            rawWindows = rawWindows.map(reconcileGeminiWindow)
+            rawWindows = rawWindows.compactMap { reconcileGeminiWindow($0, asOf: nowTs) }
         }
         if let obs = liveWeeklyObservation,
            obs.provider == provider,
-           !isGemini || obs.accountKey == account,
+           !isGemini || (obs.accountKey == account && obs.observedAt <= nowTs),
            let win = obs.windows.first(where: { $0.name == "7d" }),
            let reset = win.resetsAt,
            reset > obs.observedAt - 60 {
@@ -314,21 +321,16 @@ nonisolated enum GeminiValuationCalculator {
         guard !rawWindows.isEmpty else { return [] }
         let settledRaw = UsageAnalyticsValuation.settledWindows(rawWindows, acrossSources: true)
         let settled = isGemini ? excludeSandwichedPhantomWindows(settledRaw) : settledRaw
-        var periods = settled.enumerated().compactMap { index, window -> PeriodTotals? in
-            let start = window.resetsAt - 604800
+        var periods = settled.enumerated().compactMap { index, window in
             let nextStart = settled.indices.contains(index + 1) ? settled[index + 1].resetsAt - 604800 : window.resetsAt
-            let end = min(nextStart, window.resetsAt)
-            guard start < nowTs, start < end else { return nil }
-            // 分子金额与分母百分比对齐至最新有效采样时间, 避免采样停滞后多计消费
-            let alignedThrough = window.lastAt >= start ? min(end, nowTs, window.lastAt) : min(end, nowTs)
-            return PeriodTotals(window: window, start: start, end: end, through: alignedThrough)
+            return PeriodTotals(window: window, nextStart: nextStart, now: nowTs, requiresInWindowSample: isGemini)
         }
         guard let firstStart = periods.first?.start else { return [] }
         var rates: [String: (rate: GeminiPriceBook.Rate, unknown: Bool)] = [:]
         func accumulate(_ record: GeminiStepUsageRecord) {
             guard record.tokens.input > 0 || record.tokens.cached > 0 || record.tokens.cw > 0 || record.tokens.output > 0 else { return }
-            guard let index = periods.lastIndex(where: { $0.start <= record.at }),
-                  record.at < periods[index].end, record.at <= periods[index].through else { return }
+            guard record.at <= nowTs, let index = periods.lastIndex(where: { $0.start <= record.at }),
+                  record.at < periods[index].end, isGemini || record.at <= periods[index].quotaThrough else { return }
             let resolved: (rate: GeminiPriceBook.Rate, unknown: Bool) = if let cached = rates[record.model] {
                 cached
             } else if let known = priceBook.knownRate(for: record.model, provider: provider) {
@@ -366,11 +368,23 @@ nonisolated enum GeminiValuationCalculator {
         let window: UsageObservedWindow
         let start: Double
         let end: Double
-        let through: Double
+        let quotaThrough: Double
+        var recordedThrough: Double
         var tokens = GeminiStepTokens.zero
         var dollars = 0.0
+        var sampledDollars = 0.0
         var models: [String: GeminiModelPeriodBreakdown] = [:]
         var unknownModels: Set<String> = []
+
+        init?(window: UsageObservedWindow, nextStart: Double, now: Double, requiresInWindowSample: Bool) {
+            self.window = window
+            start = window.resetsAt - 604800
+            end = min(nextStart, window.resetsAt)
+            guard start < now, start < end else { return nil }
+            let observedEnd = min(end, now)
+            quotaThrough = requiresInWindowSample || window.lastAt >= start ? min(observedEnd, window.lastAt) : observedEnd
+            recordedThrough = quotaThrough
+        }
 
         mutating func add(_ record: GeminiStepUsageRecord, rate: GeminiPriceBook.Rate, unknownModel: Bool) {
             let unit = rate.unitRates(at: record.at, promptTokens: record.tokens.promptTotal)
@@ -383,6 +397,12 @@ nonisolated enum GeminiValuationCalculator {
             ) / 1000000
             tokens += record.tokens
             dollars += cost
+            // 额度采样之后的请求已发生, 新的同周期百分比返回后才进入外推分子
+            if record.at <= quotaThrough {
+                sampledDollars += cost
+            } else {
+                recordedThrough = max(recordedThrough, record.at)
+            }
             var model = models[record.model] ?? GeminiModelPeriodBreakdown(model: record.model, tokens: .zero, dollars: 0)
             model.tokens += record.tokens
             model.dollars += cost
@@ -397,8 +417,9 @@ nonisolated enum GeminiValuationCalculator {
             return GeminiValuationPeriod(
                 start: Date(timeIntervalSince1970: start), end: Date(timeIntervalSince1970: end),
                 scheduledEnd: Date(timeIntervalSince1970: window.resetsAt), usedPercent: used,
-                valuedThrough: Date(timeIntervalSince1970: through), tokens: tokens, dollars: dollars,
-                projectedDollars: !window.decreased && used >= 1 && dollars >= 0.03 ? dollars * 100 / used : nil,
+                valuedThrough: Date(timeIntervalSince1970: quotaThrough), recordedThrough: Date(timeIntervalSince1970: recordedThrough),
+                tokens: tokens, dollars: dollars,
+                projectedDollars: !window.decreased && used >= 1 && sampledDollars >= 0.03 ? sampledDollars * 100 / used : nil,
                 models: models.values.sorted { $0.dollars > $1.dollars }, unreliable: window.decreased, planTitle: plan,
                 unknownModels: unknownModels.sorted()
             )

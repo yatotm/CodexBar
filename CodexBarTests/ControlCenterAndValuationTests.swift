@@ -486,7 +486,7 @@ struct ControlCenterAndValuationTests {
             id: "g-after", at: promoEnd + 1800, model: "gemini-4-carbon-high",
             tokens: GeminiStepTokens(input: 1000000, cached: 0, cacheWrite: 0, output: 0)
         )
-        // 晚于最后额度采样时间的请求不得计入分子, 保持分子与分母时间对齐
+        // 晚于额度采样的请求进入已用明细, 不进入本次外推的分子
         let afterQuotaObs = GeminiStepUsageRecord(
             id: "g-late", at: promoEnd + 7200, model: "gemini-4-carbon-high",
             tokens: GeminiStepTokens(input: 1000000, cached: 0, cacheWrite: 0, output: 0)
@@ -503,9 +503,97 @@ struct ControlCenterAndValuationTests {
             now: now
         ) { _, _ in }
         #expect(gPeriods.count == 1)
-        #expect(abs(gPeriods[0].dollars - 6.0) < 0.001)
+        #expect(abs(gPeriods[0].dollars - 10.0) < 0.001)
+        #expect(gPeriods[0].tokens.input == 3000000)
+        #expect(gPeriods[0].models.first?.dollars == 10)
         #expect(gPeriods[0].valuedThrough.timeIntervalSince1970 == promoEnd + 3600)
+        #expect(gPeriods[0].recordedThrough.timeIntervalSince1970 == afterQuotaObs.at)
         #expect(abs((gPeriods[0].projectedDollars ?? 0) - 60.0) < 0.01)
+    }
+
+    @Test
+    func geminiPendingLogsFollowKnownResetBoundariesAndRejoinTheForecastOnce() {
+        let start: Double = 1800000000
+        let reset = start + 86400
+        let now = reset + 1800
+        let account = String(repeating: "b", count: 64)
+        let old = UsageObservedWindow(
+            resetsAt: start + 604800, firstAt: start, firstUsed: 0, lastAt: start + 600, lastUsed: 10, maxUsed: 10, decreased: false,
+            observations: [.init(at: start, used: 0), .init(at: start + 600, used: 10)]
+        )
+        let current = UsageObservedWindow(
+            resetsAt: reset + 604800, firstAt: reset, firstUsed: 1, lastAt: reset + 600, lastUsed: 10, maxUsed: 10, decreased: false,
+            observations: [.init(at: reset, used: 1), .init(at: reset + 600, used: 10)]
+        )
+        func request(_ time: Double, model: String = "gemini-4-neon") -> GeminiStepUsageRecord {
+            .init(id: "\(time)", at: time, model: model, tokens: .init(input: 1000000, cached: 0, cacheWrite: 0, output: 0))
+        }
+        let requests = [request(start + 601), request(reset - 1), request(reset), request(now, model: "gemini-4-hydrogen"), request(now + 1)]
+        let evidence = GeminiValuationEvidence(accountKey: account, accountScoped: true, windows: [old, current], records: requests)
+        let copied = GeminiValuationEvidence(accountKey: account, accountScoped: true, windows: [], records: [requests[3]])
+        let other = GeminiValuationEvidence(accountKey: String(repeating: "a", count: 64), accountScoped: true, windows: [], records: [request(now - 1)])
+        func periods(observation: UsageQuotaObservation?) -> [GeminiValuationPeriod] {
+            GeminiValuationCalculator.computePeriods(
+                evidences: [evidence, copied, other], liveWeeklyObservation: observation,
+                preferredGeminiAccount: account, priceBook: .fallback, now: Date(timeIntervalSince1970: now)
+            ) { _, _ in Issue.record("不能将未分账号的普通账本算入 Gemini") }
+        }
+        let initial = periods(observation: nil)
+        #expect(initial.count == 2)
+        #expect(initial.last?.earlyReset == true && initial.last?.dollars == 6)
+        #expect(initial.last?.projectedDollars == nil)
+        #expect(initial.first?.dollars == 4.5)
+        #expect(initial.first?.tokens.input == 2000000)
+        #expect(initial.first?.models.map(\.dollars) == [3, 1.5])
+        #expect(initial.first?.projectedDollars == 30)
+
+        let fresh = UsageQuotaObservation(provider: "gemini", observedAt: now, windows: [
+            .init(name: "7d", usedPercent: 20, resetsAt: current.resetsAt)
+        ], accountKey: account)
+        let refreshed = periods(observation: fresh)
+        #expect(refreshed.first?.dollars == initial.first?.dollars)
+        #expect(refreshed.first?.tokens == initial.first?.tokens)
+        #expect(refreshed.first?.projectedDollars == 22.5)
+        #expect(refreshed.last == initial.last)
+
+        let expired = GeminiValuationCalculator.computePeriods(
+            evidences: [GeminiValuationEvidence(
+                accountKey: account,
+                accountScoped: true,
+                windows: [old],
+                records: [request(old.resetsAt - 1), request(old.resetsAt)]
+            )],
+            liveWeeklyObservation: nil, preferredGeminiAccount: account, priceBook: .fallback,
+            now: Date(timeIntervalSince1970: old.resetsAt + 1)
+        ) { _, _ in }
+        #expect(expired.count == 1 && expired[0].dollars == 3 && expired[0].projectedDollars == nil)
+    }
+
+    @Test
+    func geminiFutureQuotaPointsCannotAdvanceTheProjectionSample() {
+        let now = Date(timeIntervalSince1970: 1800000000)
+        let t = now.timeIntervalSince1970
+        let reset = t + 86400
+        let account = String(repeating: "c", count: 64)
+        let window = UsageObservedWindow(
+            resetsAt: reset, firstAt: t - 600, firstUsed: 10, lastAt: t + 60, lastUsed: 30, maxUsed: 30, decreased: false,
+            observations: [.init(at: t - 600, used: 10), .init(at: t + 60, used: 30)]
+        )
+        let future = UsageQuotaObservation(
+            provider: "gemini",
+            observedAt: t + 1,
+            windows: [.init(name: "7d", usedPercent: 40, resetsAt: reset)],
+            accountKey: account
+        )
+        let records = [t - 600, t, t + 1].enumerated().map { index, at in
+            GeminiStepUsageRecord(id: String(index), at: at, model: "gemini-4-neon", tokens: .init(input: 1000000, cached: 0, cacheWrite: 0, output: 0))
+        }
+        let periods = GeminiValuationCalculator.computePeriods(
+            evidences: [.init(accountKey: account, accountScoped: true, windows: [window], records: records)],
+            liveWeeklyObservation: future, preferredGeminiAccount: account, priceBook: .fallback, now: now
+        ) { _, _ in }
+        #expect(periods.first?.usedPercent == 10 && periods.first?.dollars == 6 && periods.first?.projectedDollars == 30)
+        #expect(periods.first?.valuedThrough == Date(timeIntervalSince1970: t - 600))
     }
 
     @Test
@@ -541,8 +629,10 @@ struct ControlCenterAndValuationTests {
             for item in [opus55, opus5, synthetic, unknown] {
                 visit(item)
             }
+            visit(.init(id: "c-after-sample", at: claudeWin.lastAt + 1, model: opus5.model, tokens: opus5.tokens))
         }
         #expect(cPeriods.count == 1)
+        #expect(cPeriods[0].recordedThrough == cPeriods[0].valuedThrough)
         #expect(abs(cPeriods[0].dollars - 39.3) < 0.001)
         #expect(!cPeriods[0].models.contains { $0.model == "<synthetic>" })
         #expect(cPeriods[0].unknownModels == ["claude-future-9"])

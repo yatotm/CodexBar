@@ -240,12 +240,12 @@ private struct ProviderPeriodDetails: View {
                 metricCell("缓存读取", tokensText(period.tokens.cached))
                 metricCell("缓存写入", tokensText(period.tokens.cw))
             }
-            Text("日志对齐至 \(period.valuedThrough.formatted(date: .abbreviated, time: .shortened)), 对应已用 \(period.usedPercent.formatted(.number.precision(.fractionLength(1))))% 周限")
+            Text("\(provider == "gemini" ? "外推对齐" : "日志对齐")至 \(period.valuedThrough.formatted(date: .abbreviated, time: .shortened)), 对应已用 \(period.usedPercent.formatted(.number.precision(.fractionLength(1))))% 周限")
                 .foregroundStyle(.secondary)
             if period.unreliable {
                 Text("同一窗口内额度出现回落, 暂停周限外推").foregroundStyle(.orange)
             } else if period.projectedDollars == nil {
-                Text("已用周限低于 1% 或已记录折合价值不足 $0.03, 暂不外推周限总额").foregroundStyle(.secondary)
+                Text("已用周限低于 1% 或\(provider == "gemini" ? "同期" : "已记录")折合价值不足 $0.03, 暂不外推周限总额").foregroundStyle(.secondary)
             }
             if !period.unknownModels.isEmpty {
                 Text("未收录模型 \(period.unknownModels.joined(separator: ", ")) 按默认档位单价估算")
@@ -292,7 +292,7 @@ private struct ProviderPeriodDetails: View {
     private func unitPriceCaption(for modelName: String) -> some View {
         let rate = priceBook.rate(for: modelName, provider: provider)
         let startTs = period.start.timeIntervalSince1970
-        let refTs = min(Date().timeIntervalSince1970, period.valuedThrough.timeIntervalSince1970)
+        let refTs = period.recordedThrough.timeIntervalSince1970
         if let promo = rate.promo, startTs < promo.endExclusive, refTs >= promo.endExclusive {
             let before = rate.unitRates(at: promo.endExclusive - 1, promptTokens: 0)
             let after = rate.unitRates(at: promo.endExclusive, promptTokens: 0)
