@@ -382,6 +382,12 @@ private struct NodeConsoleRowView: View {
             topRow
             Divider().opacity(0.45)
             channelPillBar
+            if source.id == "local", source.transport == .local, source.isEnabled, source.includesGemini,
+               viewModel.localGeminiQuotaProbeEnabled, viewModel.localGeminiQuotaProbeFailed {
+                Label("本机 Gemini 额度查询暂不可用, 15 分钟后重试", systemImage: "exclamationmark.circle")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
             if let error = status?.error {
                 Label(error, systemImage: "exclamationmark.circle")
                     .font(.system(size: 11.5))
@@ -553,6 +559,19 @@ private struct NodeConsoleRowView: View {
                 Task { await viewModel.setChannel(.gemini, enabled: !source.includesGemini, for: source) }
             }
             Spacer()
+            if source.id == "local", source.transport == .local {
+                ChannelToggleChip(
+                    label: "额外主动探测",
+                    tint: ControlCenterPalette.gemini,
+                    isOn: viewModel.localGeminiQuotaProbeEnabled,
+                    isDisabled: !source.isEnabled || !source.includesGemini
+                ) {
+                    viewModel.localGeminiQuotaProbeEnabled.toggle()
+                }
+                .accessibilityLabel("额外主动探测")
+                .accessibilityValue(viewModel.localGeminiQuotaProbeEnabled ? "已开启" : "已关闭")
+                .help("每 15 分钟通过本机 agy /usage 查询 Gemini 额度, 休眠时暂停")
+            }
             if source.transport == .local || source.transport == .probe {
                 ChannelToggleChip(
                     label: "状态栏无感桥接",

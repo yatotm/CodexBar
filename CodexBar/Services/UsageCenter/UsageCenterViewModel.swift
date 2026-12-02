@@ -9,6 +9,7 @@ final class UsageCenterViewModel: ObservableObject {
             analytics.history.setSources(effectiveSources)
             remoteActivity.setSources(sources)
             reconcileMenuScope()
+            updateLocalGeminiQuotaPolling()
         }
     }
 
@@ -64,12 +65,26 @@ final class UsageCenterViewModel: ObservableObject {
         }
     }
 
-    @Published var automaticRefresh = UserDefaults.standard.object(forKey: "UsageCenter.automaticRefresh") as? Bool ?? true {
+    @Published var automaticRefresh: Bool {
         didSet {
-            UserDefaults.standard.set(automaticRefresh, forKey: "UsageCenter.automaticRefresh")
+            refreshDefaults.set(automaticRefresh, forKey: "UsageCenter.automaticRefresh")
             scheduleRefresh()
         }
     }
+
+    @Published var localGeminiQuotaProbeEnabled: Bool {
+        didSet {
+            guard localGeminiQuotaProbeEnabled != oldValue else { return }
+            refreshDefaults.set(localGeminiQuotaProbeEnabled, forKey: Self.geminiProbePreference)
+            localGeminiQuotaProbeFailed = false
+            updateLocalGeminiQuotaPolling()
+        }
+    }
+
+    @Published private(set) var localGeminiQuotaProbeFailed = false
+    private static let geminiProbePreference = "UsageCenter.localGeminiQuotaProbeEnabled"
+    private let refreshDefaults: UserDefaults
+    private let localQuotaPolling = LocalGeminiQuotaPolling()
 
     let analytics = UsageAnalyticsViewModel()
     let remoteActivity = RemoteActivityController()
@@ -83,8 +98,22 @@ final class UsageCenterViewModel: ObservableObject {
     private var menuDashboardTask: Task<Void, Never>?
     private var hubEventTask: Task<Void, Never>?
     private var localLiveTask: Task<Void, Never>?
-    private var localGeminiEvidence = GeminiValuationEvidence.empty
-    private var localLiveGeminiAccount: String?
+    private var localGeminiEvidence = GeminiValuationEvidence.empty {
+        didSet {
+            if localGeminiEvidence.confirmedAccount != oldValue.confirmedAccount {
+                updateLocalGeminiQuotaPolling()
+            }
+        }
+    }
+
+    private var localLiveGeminiAccount: String? {
+        didSet {
+            if localLiveGeminiAccount != oldValue {
+                updateLocalGeminiQuotaPolling()
+            }
+        }
+    }
+
     private var hubGeminiEvidence = GeminiValuationEvidence.empty
     private var localClaudeEvidence = GeminiValuationEvidence.empty
     private var hubClaudeEvidence = GeminiValuationEvidence.empty
@@ -93,6 +122,13 @@ final class UsageCenterViewModel: ObservableObject {
     private var failures: [String: Int] = [:]
     private var nextAttempts: [String: Date] = [:]
     private var isSleeping = false
+    private var isStarted = false
+
+    init(refreshDefaults: UserDefaults = .standard) {
+        self.refreshDefaults = refreshDefaults
+        automaticRefresh = refreshDefaults.object(forKey: "UsageCenter.automaticRefresh") as? Bool ?? true
+        localGeminiQuotaProbeEnabled = refreshDefaults.bool(forKey: Self.geminiProbePreference)
+    }
 
     var effectiveSources: [UsageSource] {
         topologyMode == .localOnly ? sources.filter { $0.id == "local" } : sources
@@ -167,6 +203,8 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     func start() {
+        guard !isStarted else { return }
+        isStarted = true
         filter.localOnly = (topologyMode == .localOnly)
         Task { [weak self] in
             guard let self else { return }
@@ -227,6 +265,8 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     func stop() {
+        isStarted = false
+        localQuotaPolling.suspend()
         remoteActivity.stop()
         refreshTask?.cancel()
         timerTask?.cancel()
@@ -241,6 +281,7 @@ final class UsageCenterViewModel: ObservableObject {
     func pauseForSleep() {
         guard !isSleeping else { return }
         isSleeping = true
+        localQuotaPolling.suspend()
         cancelRefresh()
         timerTask?.cancel()
         timerTask = nil
@@ -481,21 +522,27 @@ final class UsageCenterViewModel: ObservableObject {
 
         localLiveTask = Task { [weak self] in
             while !Task.isCancelled {
+                // 复用已有本机采集循环的唤醒机会, 主动额度独立按十五分钟限频
+                self?.updateLocalGeminiQuotaPolling()
+                let accountAtRead = self?.localLiveGeminiAccount
                 if let self, let local = sources.first(where: { $0.id == "local" }),
                    local.isEnabled, local.includesClaude || local.includesGemini,
                    let snapshot = try? await client.fetchLocalZeroHookSnapshot(source: local) {
+                    guard !Task.isCancelled else { return }
                     remoteActivity.applyProbeSnapshot(
                         sourceID: "local",
                         tasks: snapshot.tasks,
                         isOnline: true,
                         emitLiveNotifications: true
                     )
-                    if let account = snapshot.geminiAccountKey, account != localLiveGeminiAccount {
+                    // 读取旧快照期间主动命令可能已确认新账号, 下一次快照会重新对账
+                    let staleGemini = accountAtRead != localLiveGeminiAccount && snapshot.geminiAccountKey != localLiveGeminiAccount
+                    if !staleGemini, let account = snapshot.geminiAccountKey, account != localLiveGeminiAccount {
                         localLiveGeminiAccount = account
                         statuses["local"]?.quotas.removeAll { $0.provider == "gemini" && $0.accountKey != account }
                         recalculateGeminiValuation()
                     }
-                    applyLocalLiveQuotas(snapshot.quotas)
+                    applyLocalLiveQuotas(staleGemini ? snapshot.quotas.filter { $0.provider != "gemini" } : snapshot.quotas)
                 }
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
             }
@@ -532,6 +579,48 @@ final class UsageCenterViewModel: ObservableObject {
                 } catch {
                     do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 }
+            }
+        }
+    }
+
+    private func updateLocalGeminiQuotaPolling() {
+        guard localGeminiQuotaProbeEnabled, isStarted, !isSleeping else {
+            localQuotaPolling.suspend()
+            return
+        }
+        let local = sources.first { $0.id == "local" && $0.transport == .local }
+        localQuotaPolling.update(source: local, account: currentLocalGeminiAccount) { [weak self] observation, account in
+            guard let self, !Task.isCancelled, isStarted, !isSleeping, localGeminiQuotaProbeEnabled else { return }
+            if localGeminiQuotaProbeFailed {
+                localGeminiQuotaProbeFailed = false
+            }
+            await acceptActiveGeminiQuota(observation, for: account)
+        } failed: { [weak self] in
+            if self?.localGeminiQuotaProbeFailed == false {
+                self?.localGeminiQuotaProbeFailed = true
+            }
+        }
+    }
+
+    private func acceptActiveGeminiQuota(_ observation: UsageQuotaObservation, for account: String) async {
+        guard localGeminiQuotaProbeEnabled, !isSleeping, !Task.isCancelled, observation.accountKey == account,
+              let local = sources.first(where: { $0.id == "local" && $0.transport == .local && UsageMenuScope.gemini.includes($0) }) else { return }
+        do {
+            guard try await client.recordLocalGeminiQuota(observation, source: local) else { return }
+            try Task.checkCancellation()
+            if localLiveGeminiAccount != account {
+                statuses[local.id]?.quotas.removeAll { $0.provider == "gemini" && $0.accountKey != account }
+                localLiveGeminiAccount = account
+            }
+            applyLocalLiveQuotas([observation])
+            let evidence = try await client.fetchLocalGeminiValuation(source: local, scan: false)
+            try Task.checkCancellation()
+            guard localLiveGeminiAccount == account, evidence.confirmedAccount == account else { return }
+            localGeminiEvidence = evidence
+            recalculateGeminiValuation()
+        } catch {
+            if !Task.isCancelled {
+                localGeminiQuotaProbeFailed = true
             }
         }
     }

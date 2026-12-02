@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROBE_VERSION = "2.1.6"
+PROBE_VERSION = "2.1.7"
 VALID_PROVIDERS = ("codex", "claude", "gemini")
 
 

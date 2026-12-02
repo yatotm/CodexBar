@@ -31,6 +31,44 @@ PROBE_SPEC.loader.exec_module(probe_mod)
 
 
 class GeminiAndHubTests(unittest.TestCase):
+    def test_local_active_quota_persists_without_statusline_or_usage_records(self):
+        home = self.root / "unbridged"
+        directory = self.root / "local-state"
+        ledger = collector.GeminiValuationLedger(directory, home, 2)
+        self.addCleanup(ledger.connection.close)
+        now = time.time()
+        account = "a" * 64
+        weekly = {"name": "7d", "usedPercent": 76.54321, "resetsAt": int(now) + 7200}
+        five = {"name": "5h", "usedPercent": 3.14159, "resetsAt": int(now) + 3600}
+        sample = {"provider": "gemini", "observedAt": now, "windows": [five, weekly], "accountKey": account}
+        self.assertTrue(ledger.record_active_quota(sample))
+        self.assertTrue(ledger.record_active_quota(sample))
+        saved = json.loads((home / "codexbar-usage/live-state.json").read_bytes())
+        self.assertEqual(saved["tasks"], {})
+        self.assertEqual(saved["activeAccount"], account)
+        self.assertEqual(saved["latestQuota"], sample)
+        self.assertFalse((home / "settings.json").exists())
+        self.assertFalse((directory / "usage-v1.sqlite").exists())
+        evidence = ledger.export()
+        self.assertEqual((evidence["accountKey"], evidence["records"]), (account, []))
+        self.assertEqual(len(evidence["windows"]), 1)
+        self.assertAlmostEqual(evidence["windows"][0]["lastUsed"], weekly["usedPercent"])
+        self.assertEqual(ledger.connection.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 1)
+        _, _, owners, known = collector.load_gemini_account_context(home, ledger_path=directory / ledger.filename)
+        self.assertEqual(owners, {})
+        self.assertEqual(known, {account})
+
+        self.assertFalse(ledger.record_active_quota(dict(sample, windows=[weekly], observedAt=now + 0.1)))
+        other = "b" * 64
+        self.assertTrue(ledger.record_active_quota(dict(sample, accountKey=other, observedAt=now + 0.2)))
+        self.assertFalse(ledger.record_active_quota(dict(sample, observedAt=now - 1)))
+        self.assertEqual(ledger.export()["accountKey"], other)
+        self.assertEqual(ledger.connection.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 2)
+        with self.assertRaises(ValueError):
+            ledger.record_active_quota(dict(sample, accountKey="unverified"))
+        with self.assertRaises(ValueError):
+            ledger.record_active_quota(dict(sample, windows=[dict(weekly, resetsAt=0)]))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.temp.name)

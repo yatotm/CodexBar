@@ -21,7 +21,8 @@ nonisolated enum UsageCommandRunner {
         arguments: [String],
         input: Data = Data(),
         timeout: TimeInterval = 45,
-        outputLimit: Int = 8 * 1024 * 1024
+        outputLimit: Int = 8 * 1024 * 1024,
+        workingDirectory: URL? = nil
     ) async throws -> Data {
         let cancellation = UsageCommandCancellation()
         return try await withTaskCancellationHandler {
@@ -32,7 +33,8 @@ nonisolated enum UsageCommandRunner {
                     input: input,
                     timeout: timeout,
                     outputLimit: outputLimit,
-                    cancellation: cancellation
+                    cancellation: cancellation,
+                    workingDirectory: workingDirectory
                 )
             }.value
         } onCancel: {
@@ -46,7 +48,8 @@ nonisolated enum UsageCommandRunner {
         input: Data,
         timeout: TimeInterval,
         outputLimit: Int,
-        cancellation: UsageCommandCancellation
+        cancellation: UsageCommandCancellation,
+        workingDirectory: URL?
     ) throws -> Data {
         if cancellation.isCancelled {
             throw CancellationError()
@@ -56,6 +59,7 @@ nonisolated enum UsageCommandRunner {
         let errorPipe = Pipe()
         let inputPipe = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
+        process.currentDirectoryURL = workingDirectory
         process.arguments = arguments
         process.environment = CodexCLIResolver.environment
         process.standardInput = inputPipe
@@ -245,9 +249,6 @@ actor UsageCollectorClient {
         if !scan || source.collectorCacheDirectory?.isEmpty == false {
             arguments.append("--skip-scan")
         }
-        if let directory = source.collectorCacheDirectory, !directory.isEmpty {
-            arguments += ["--state-dir", directory]
-        }
         let providers = source.enabledProviderNames.joined(separator: ",")
         guard !providers.isEmpty else {
             throw UsageCenterError(message: "至少启用一个监控渠道")
@@ -256,14 +257,17 @@ actor UsageCollectorClient {
         if source.includesCodex {
             arguments.append("--include-auth-type")
         }
-        for (flag, path) in [
+        return try await runCollector(source: source, arguments: arguments + Self.sourcePaths(source))
+    }
+
+    private static func sourcePaths(_ source: UsageSource) -> [String] {
+        let fields = [
             ("--codex-home", source.codexHome),
             ("--claude-home", source.claudeHome),
-            ("--gemini-home", source.geminiHome)
-        ] where !path.isEmpty {
-            arguments += [flag, path]
-        }
-        return try await runCollector(source: source, arguments: arguments)
+            ("--gemini-home", source.geminiHome),
+            ("--state-dir", source.collectorCacheDirectory ?? "")
+        ]
+        return fields.filter { !$0.1.isEmpty }.flatMap { [$0.0, $0.1] }
     }
 
     func fetchValuationHistory(source: UsageSource) async throws -> UsageValueEvidence {
@@ -341,14 +345,19 @@ actor UsageCollectorClient {
         if !scan {
             arguments.append("--skip-scan")
         }
-        if !source.geminiHome.isEmpty {
-            arguments += ["--gemini-home", source.geminiHome]
-        }
-        if let directory = source.collectorCacheDirectory, !directory.isEmpty {
-            arguments += ["--state-dir", directory]
-        }
-        let data = try await runCollector(source: source, arguments: arguments, outputLimit: 24 * 1024 * 1024)
+        let data = try await runCollector(source: source, arguments: arguments + Self.sourcePaths(source), outputLimit: 24 * 1024 * 1024)
         return try JSONDecoder().decode(GeminiValuationEvidence.self, from: data)
+    }
+
+    func recordLocalGeminiQuota(_ observation: UsageQuotaObservation, source: UsageSource) async throws -> Bool {
+        guard source.id == "local", source.transport == .local, source.isEnabled, source.includesGemini,
+              observation.provider == "gemini", observation.isValid,
+              let script = Bundle.main.url(forResource: "UsageCollector", withExtension: "py") else {
+            throw UsageCenterError(message: "无法保存本机 Gemini 额度")
+        }
+        let arguments = ["record-gemini-quota", "--providers", "gemini"] + Self.sourcePaths(source)
+        let data = try await runLocalCollector(script: script, arguments: arguments, input: JSONEncoder().encode(observation), outputLimit: 256)
+        return try JSONDecoder().decode(Bool.self, from: data)
     }
 
     func fetchLocalClaudeValuation(source: UsageSource) async throws -> GeminiValuationEvidence {
@@ -455,12 +464,7 @@ actor UsageCollectorClient {
             throw UsageCenterError(message: "App 包内缺少统计采集器")
         }
         if source.transport == .local {
-            let candidates = (CodexCLIResolver.environment["PATH"] ?? "").split(separator: ":").map { "\($0)/python3" }
-                + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
-            guard let python = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-                throw UsageCenterError(message: "本机统计需要 Python 3.9 或以上")
-            }
-            return try await UsageCommandRunner.run(executable: python, arguments: [script.path] + arguments, outputLimit: outputLimit)
+            return try await runLocalCollector(script: script, arguments: arguments, outputLimit: outputLimit)
         }
         let bootstrap = "import sys; CODEXBAR_SCRIPT_SOURCE=sys.stdin.buffer.read(1048576); exec(compile(CODEXBAR_SCRIPT_SOURCE, '<codexbar>', 'exec'))"
         let command = (["python3", "-c", bootstrap] + arguments).map(Self.shellQuote).joined(separator: " ")
@@ -480,6 +484,15 @@ actor UsageCollectorClient {
             command
         ]
         return try await UsageCommandRunner.run(executable: "/usr/bin/ssh", arguments: ssh, input: Data(contentsOf: script), outputLimit: outputLimit)
+    }
+
+    private func runLocalCollector(script: URL, arguments: [String], input: Data = Data(), outputLimit: Int) async throws -> Data {
+        let candidates = (CodexCLIResolver.environment["PATH"] ?? "").split(separator: ":").map { "\($0)/python3" }
+            + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+        guard let python = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            throw UsageCenterError(message: "本机统计需要 Python 3.9 或以上")
+        }
+        return try await UsageCommandRunner.run(executable: python, arguments: ["-B", script.path] + arguments, input: input, outputLimit: outputLimit)
     }
 
     private static func shellQuote(_ value: String) -> String {

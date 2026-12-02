@@ -224,10 +224,16 @@ def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None, sp
         conn = None
         try:
             conn = sqlite3.connect(ledger_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-            query = "SELECT session, MIN(at), MAX(at), account FROM samples WHERE account IS NOT NULL GROUP BY session, account"
+            # 主动额度来自账号, 没有对应的会话. 切换账号时保留每个真实观测点
+            query = """SELECT session, MIN(at), MAX(at), account FROM samples
+                       WHERE account IS NOT NULL AND session NOT GLOB 'active:*' GROUP BY session, account
+                       UNION ALL SELECT NULL, at, at, account FROM samples WHERE session GLOB 'active:*' AND account IS NOT NULL"""
             for session, min_at, max_at, account in conn.execute(query):
                 if isinstance(account, str) and re.fullmatch(r"[0-9a-f]{64}", account):
-                    associate(session, account)
+                    if session is None:
+                        known_accounts.add(account)
+                    else:
+                        associate(session, account)
                     if isinstance(min_at, (int, float)) and min_at > 0:
                         anchor_points.append((float(min_at), account))
                     if isinstance(max_at, (int, float)) and max_at > min_at:
@@ -1825,7 +1831,8 @@ def format_quota_windows(provider, rate_limits, observed_at):
     return {"provider": provider, "observedAt": observed_at, "windows": windows}
 
 
-def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, active_account=None, raw_cid="", accepted_quota_out=None):
+def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, active_account=None, raw_cid="", accepted_quota_out=None,
+                           persist_quota=None):
     live_path = bridge_dir / "live-state.json"
     lock_path = bridge_dir / "live-state.lock"
     with open(lock_path, "a") as lock:
@@ -1856,6 +1863,12 @@ def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, a
                 quota_accepted = False
         if accepted_quota_out is not None:
             accepted_quota_out.append(quota_accepted)
+        if persist_quota is not None:
+            # 与状态栏共用锁, 慢查询不能把较新账号或额度覆盖回去
+            if chosen_quota is not latest_quota or (existing_quota and existing_quota.get("observedAt", 0) > latest_quota["observedAt"]) or (
+                    account_switched and data.get("updatedAt", 0) > latest_quota["observedAt"]):
+                return False
+            persist_quota()
         if session_hash and entry:
             tasks = {k: v for k, v in tasks.items() if isinstance(v, dict) and now_ts - float(v.get("updatedAt", 0)) < 86400}
             prev = tasks.get(session_hash)
@@ -2269,11 +2282,49 @@ class GeminiValuationLedger:
                 known_5h = float(active_5h.get(scope_key) or 0)
                 if at < known_5h <= at + 6 * 3600:
                     return
+        self._store_weekly_sample(session, at, reset, used, plan, account)
+
+    def _store_weekly_sample(self, session, at, reset, used, plan, account):
         sample_id = digest("gemini-weekly-sample", session, at, reset, used)
         self.connection.execute(
             "INSERT OR IGNORE INTO samples VALUES(?, ?, ?, ?, ?, ?, ?)",
             (sample_id, session, float(reset), at, float(used), plan, account)
         )
+
+    def record_active_quota(self, observation):
+        if not isinstance(observation, dict):
+            raise ValueError("本机 Gemini 额度回执无效")
+        account = observation.get("accountKey")
+        at = observation.get("observedAt")
+        windows = observation.get("windows")
+        if (observation.get("provider") != "gemini" or not isinstance(account, str) or not re.fullmatch("[0-9a-f]{64}", account)
+                or type(at) not in (int, float) or not time.time() - 300 <= at <= time.time() + 2
+                or not isinstance(windows, list) or not 1 <= len(windows) <= 2):
+            raise ValueError("本机 Gemini 额度回执无效")
+        clean = {}
+        for item in windows:
+            if not isinstance(item, dict):
+                raise ValueError("Gemini 额度窗口无效")
+            name, used, reset = item.get("name"), item.get("usedPercent"), item.get("resetsAt")
+            if (name not in ("5h", "7d") or name in clean or type(used) not in (int, float) or not 0 <= used <= 100
+                    or type(reset) not in (int, float) or not at < reset <= at + (8 * 86400 if name == "7d" else 6 * 3600)):
+                raise ValueError("Gemini 额度窗口无效")
+            clean[name] = {"name": name, "usedPercent": used, "resetsAt": reset}
+        if "7d" not in clean:
+            raise ValueError("缺少有效的 Gemini 周额度窗口")
+        quota = {"provider": "gemini", "observedAt": at, "accountKey": account, "windows": list(clean.values())}
+        bridge = self.home / "codexbar-usage"
+        bridge.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        def persist():
+            # 主动回执提供账号在该时刻的证据, 不关联任一会话或生成 Token 记录
+            key = "active:" + account
+            weekly = clean["7d"]
+            with self.connection:
+                self._store_weekly_sample(key, at, weekly["resetsAt"], weekly["usedPercent"], None, account)
+                self.connection.execute("DELETE FROM samples WHERE at<?", (self.cutoff,))
+
+        return update_live_state_file(bridge, None, None, latest_quota=quota, active_account=account, persist_quota=persist)
 
     @staticmethod
     def without_transient_declines(rows, tolerance=3.0):
@@ -2571,7 +2622,7 @@ def parser():
     result.add_argument(
         "command",
         choices=(
-            "collect", "valuation", "quota-history", "token-history", "gemini-valuation", "claude-valuation",
+            "collect", "valuation", "quota-history", "token-history", "gemini-valuation", "record-gemini-quota", "claude-valuation",
             "install-claude", "uninstall-claude", "claude-statusline", "claude-hook",
             "install-gemini", "uninstall-gemini", "gemini-statusline"
         )
@@ -2624,6 +2675,16 @@ def main():
     if not 1 <= args.limit <= 3000 or not 0 < args.budget <= 60:
         raise ValueError("采集参数超出范围")
     directory = args.state_dir.expanduser() if args.state_dir else default_source_state_dir(args.codex_home, args.claude_home, args.gemini_home)
+    if args.command == "record-gemini-quota":
+        data = sys.stdin.buffer.read(4097)
+        if len(data) > 4096:
+            raise ValueError("本机 Gemini 额度回执过大")
+        ledger = GeminiValuationLedger(directory, args.gemini_home, args.budget)
+        try:
+            print(encode(ledger.record_active_quota(json.loads(data))))
+        finally:
+            ledger.connection.close()
+        return
     if args.command == "claude-valuation":
         if not args.quiet:
             print(encode(scan_claude_weekly_windows(args.claude_home, budget=min(8.0, args.budget), directory=directory)))
