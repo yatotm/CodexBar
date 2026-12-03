@@ -4,7 +4,7 @@ import Foundation
 struct UsageCenterSmoke {
     static func main() async throws {
         checkMenuScopesAndDates()
-        checkClaudeQuotaSelection()
+        checkQuotaSelection()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = UsageCenterStore(directory: directory)
@@ -87,8 +87,18 @@ struct UsageCenterSmoke {
         print("UsageCenter store smoke tests passed")
     }
 
-    private static func checkClaudeQuotaSelection() {
+    private static func checkQuotaSelection() {
         let now: Double = 2000000000
+        func gemini(_ time: Double, _ expiry: Double) -> UsageQuotaObservation {
+            UsageQuotaObservation(provider: "gemini", observedAt: time, windows: [
+                .init(name: "5h", usedPercent: 10, resetsAt: now + 3600),
+                .init(name: "7d", usedPercent: 20, resetsAt: expiry)
+            ], accountKey: String(repeating: "a", count: 64))
+        }
+        let alternate = gemini(now - 20, now + 50000)
+        let restored = gemini(now, now + 30000)
+        precondition(restored.isPreferred(over: alternate, at: now, confirmedGeminiRead: true))
+        precondition(!alternate.isPreferred(over: restored, at: now, confirmedGeminiRead: true))
         func quota(_ observed: Double, reset: Double?, provider: String = "claude") -> UsageQuotaObservation {
             UsageQuotaObservation(provider: provider, observedAt: observed, windows: [.init(name: "5h", usedPercent: 23, resetsAt: reset)])
         }

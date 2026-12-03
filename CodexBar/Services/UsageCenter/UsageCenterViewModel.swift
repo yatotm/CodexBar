@@ -612,7 +612,7 @@ final class UsageCenterViewModel: ObservableObject {
                 statuses[local.id]?.quotas.removeAll { $0.provider == "gemini" && $0.accountKey != account }
                 localLiveGeminiAccount = account
             }
-            applyLocalLiveQuotas([observation])
+            applyLocalLiveQuotas([observation], confirmedGeminiRead: true)
             let evidence = try await client.fetchLocalGeminiValuation(source: local, scan: false)
             try Task.checkCancellation()
             guard localLiveGeminiAccount == account, evidence.confirmedAccount == account else { return }
@@ -625,7 +625,7 @@ final class UsageCenterViewModel: ObservableObject {
         }
     }
 
-    private func applyLocalLiveQuotas(_ liveQuotas: [UsageQuotaObservation]) {
+    private func applyLocalLiveQuotas(_ liveQuotas: [UsageQuotaObservation], confirmedGeminiRead: Bool = false) {
         guard !liveQuotas.isEmpty else { return }
         let previous = liveValuationWindows
         var st = statuses["local"] ?? UsageSourceStatus()
@@ -634,7 +634,7 @@ final class UsageCenterViewModel: ObservableObject {
         var changed = false
         for q in liveQuotas where q.isValid {
             if let existing = byProvider[q.provider] {
-                if q.isPreferred(over: existing, at: now), q != existing {
+                if q.isPreferred(over: existing, at: now, confirmedGeminiRead: confirmedGeminiRead), q != existing {
                     byProvider[q.provider] = q
                     changed = true
                 }

@@ -1865,10 +1865,12 @@ def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, a
             accepted_quota_out.append(quota_accepted)
         if persist_quota is not None:
             # 与状态栏共用锁, 慢查询不能把较新账号或额度覆盖回去
-            if chosen_quota is not latest_quota or (existing_quota and existing_quota.get("observedAt", 0) > latest_quota["observedAt"]) or (
+            if not quota_accepted or (existing_quota and existing_quota.get("observedAt", 0) > latest_quota["observedAt"]) or (
                     account_switched and data.get("updatedAt", 0) > latest_quota["observedAt"]):
                 return False
+            # 主动查询已核实本次账号和采样时间, 套餐恢复后周截止可以早于缓存
             persist_quota()
+            chosen_quota = latest_quota
         if session_hash and entry:
             tasks = {k: v for k, v in tasks.items() if isinstance(v, dict) and now_ts - float(v.get("updatedAt", 0)) < 86400}
             prev = tasks.get(session_hash)
@@ -2378,56 +2380,56 @@ class GeminiValuationLedger:
         return points, False
 
     @staticmethod
-    def without_reverted_resets(rows):
-        # 同一会话内短暂跳变到同周另一截止时间又迅速恢复回原窗口时, 剔除该兜底回执段
-        by_session = {}
-        for row in rows:
-            by_session.setdefault(row[0], []).append(row)
-        kept = []
-        for samples in by_session.values():
-            ordered = sorted(samples, key=lambda r: (r[2], r[1], r[3]))
-            runs = []
-            for sample in ordered:
-                if runs and abs(runs[-1][0][1] - sample[1]) <= 2:
-                    runs[-1].append(sample)
-                else:
-                    runs.append([sample])
-            min_reset = float("inf")
-            accepted_runs = []
-            for run in reversed(runs):
-                rst = run[0][1]
-                span = run[-1][2] - run[0][2]
-                if min_reset + 60 < rst < min_reset + 604800 and span <= 300:
-                    continue
-                min_reset = min(min_reset, rst)
-                accepted_runs.append(run)
-            for run in reversed(accepted_runs):
-                kept.extend(run)
-        return sorted(kept, key=lambda r: (r[1], r[2], r[3]))
+    def short_reset_returns(rows):
+        # 只有同一会话短暂离开原窗口并返回更高读数, 才能为单次恢复提供证据
+        previous, before_switch, returned = {}, {}, {}
+        for row in sorted(rows, key=lambda r: (r[2], r[1], r[3])):
+            session, reset, at, used = row[:4]
+            last = previous.get(session)
+            if last and abs(last[1] - reset) > 2:
+                before = before_switch.get(session)
+                if (before and abs(before[1] - reset) <= 2 and 60 < last[1] - reset < 604800
+                        and last[1] - 604800 <= before[2] < last[2] < at <= reset
+                        and at - before[2] <= 300 and used > before[3]):
+                    pair = (last[1], reset)
+                    returned[pair] = max(used, returned.get(pair, -1.0))
+                before_switch[session] = last
+            previous[session] = row
+        return returned
 
     @staticmethod
-    def without_sandwiched_windows(windows):
-        result = []
-        for candidate in windows:
-            if candidate["lastAt"] - candidate["firstAt"] > 300:
-                result.append(candidate)
-                continue
-            sandwiched = False
+    def without_sandwiched_windows(windows, short_returns=None):
+        def displaced(candidate):
+            start = candidate["firstAt"]
+            points = candidate.get("observations") or []
+            if (candidate["decreased"] or not points
+                    or any(point["used"] != candidate["firstUsed"] for point in points)):
+                return False
             for earlier in windows:
-                if not (earlier["resetsAt"] + 60 < candidate["resetsAt"] < earlier["resetsAt"] + 604800):
+                reset = earlier["resetsAt"]
+                if (earlier["decreased"] or not 60 < candidate["resetsAt"] - reset < 604800
+                        or not earlier["firstAt"] < start < reset):
                     continue
-                if not (earlier["firstAt"] < candidate["firstAt"] and earlier["lastAt"] > candidate["lastAt"]):
+                obs = earlier["observations"]
+                if not any(reset - 604800 <= p["at"] < start for p in obs):
                     continue
-                obs = earlier.get("observations") or []
-                pre_peak = max((p["used"] for p in obs if p["at"] <= candidate["firstAt"]), default=earlier["firstUsed"])
-                post_peak = max((p["used"] for p in obs if p["at"] > candidate["lastAt"]), default=-1.0)
-                stagnant_brief = candidate["firstUsed"] == candidate["maxUsed"] and earlier["lastAt"] > candidate["lastAt"] + 300
-                if post_peak > pre_peak or stagnant_brief:
-                    sandwiched = True
-                    break
-            if not sandwiched:
-                result.append(candidate)
-        return result
+                peak = max(p["used"] for p in obs if reset - 604800 <= p["at"] <= start)
+                if 0 < candidate["firstUsed"] < peak and 0 < candidate["lastAt"] - start <= 300 and any(
+                    abs(alt - candidate["resetsAt"]) <= 2 and abs(origin - reset) <= 2 and resumed > peak
+                    for (alt, origin), resumed in (short_returns or {}).items()
+                ):
+                    return True
+                # 固定读数可跨天重绘, 从首次出现起核对原窗口在有效期内的两次实际推进
+                advanced_at = None
+                for point in obs:
+                    if start < point["at"] <= reset and point["used"] > peak:
+                        peak = point["used"]
+                        if advanced_at is not None and point["at"] > advanced_at:
+                            return True
+                        advanced_at = point["at"]
+            return False
+
+        return [window for window in windows if not displaced(window)]
 
     def export(self, include_records=True):
         spans = []
@@ -2439,17 +2441,19 @@ class GeminiValuationLedger:
         if not active:
             tagged = [r for r in samples if isinstance(r[5], str) and re.fullmatch(r"[0-9a-f]{64}", r[5])]
             active = max(tagged, key=lambda r: r[2])[5] if tagged else None
-        selected = self.without_reverted_resets([
+        selected = [
             r for r in samples
             if active and (r[5] or resolve_gemini_record_account(r[0], r[2], None, owners, spans, active, known)) == active
-        ])
+        ]
         windows = self.without_sandwiched_windows(ValuationLedger.build_windows(
             [r[:4] for r in selected],
             decline_filter=self.without_transient_declines
-        )) if selected else []
+        ), self.short_reset_returns(selected)) if selected else []
         plans = []
+        retained = {window["resetsAt"] for window in windows}
+        accepted = {reset for reset in {row[1] for row in selected} if reset in retained or any(abs(reset - allowed) <= 2 for allowed in retained)}
         for _, reset, at, _, plan, _ in sorted(selected, key=lambda r: r[2]):
-            if plan and (not plans or plans[-1]["plan"] != plan or abs(plans[-1]["resetsAt"] - reset) > 2):
+            if reset in accepted and plan and (not plans or plans[-1]["plan"] != plan or abs(plans[-1]["resetsAt"] - reset) > 2):
                 plans.append({"at": at, "resetsAt": reset, "plan": plan})
         records = []
         path = self.directory / "usage-v1.sqlite"

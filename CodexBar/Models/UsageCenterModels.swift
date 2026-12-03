@@ -325,7 +325,11 @@ nonisolated struct UsageQuotaObservation: Codable, Identifiable, Equatable {
             }
     }
 
-    func isPreferred(over other: UsageQuotaObservation, at now: Double) -> Bool {
+    func isPreferred(over other: UsageQuotaObservation, at now: Double, confirmedGeminiRead: Bool = false) -> Bool {
+        if confirmedGeminiRead, provider == "gemini", other.provider == provider {
+            guard observedAt >= other.observedAt else { return false }
+            return accountKey != other.accountKey || hasCurrentFiveHourReset(at: now) || !other.hasCurrentFiveHourReset(at: now)
+        }
         if provider == "gemini", other.provider == provider, accountKey != other.accountKey {
             return observedAt >= other.observedAt
         }

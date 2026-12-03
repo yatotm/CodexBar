@@ -31,6 +31,27 @@ PROBE_SPEC.loader.exec_module(probe_mod)
 
 
 class GeminiAndHubTests(unittest.TestCase):
+    def test_fresh_verified_gemini_quota_can_restore_an_earlier_deadline(self):
+        home = self.root / "active-quota"
+        ledger = collector.GeminiValuationLedger(self.root / "state", home, 2)
+        self.addCleanup(ledger.connection.close)
+        now = time.time()
+
+        def receipt(at, used, reset):
+            return {"provider": "gemini", "observedAt": at, "accountKey": "a" * 64, "windows": [
+                {"name": "5h", "usedPercent": 10, "resetsAt": int(now) + 3600},
+                {"name": "7d", "usedPercent": used, "resetsAt": reset}
+            ]}
+
+        alternate = receipt(now - 15, 6.76, int(now) + 4 * 86400)
+        resumed = receipt(now, 82.19, int(now) + 3 * 86400)
+        self.assertTrue(ledger.record_active_quota(alternate))
+        self.assertTrue(ledger.record_active_quota(resumed))
+        self.assertFalse(ledger.record_active_quota(alternate))
+        self.assertEqual(ledger.connection.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 2)
+        live = json.loads((home / "codexbar-usage/live-state.json").read_bytes())
+        self.assertEqual(live["latestQuota"], resumed)
+
     def test_local_active_quota_persists_without_statusline_or_usage_records(self):
         home = self.root / "unbridged"
         directory = self.root / "local-state"
@@ -1052,6 +1073,65 @@ class GeminiAndHubTests(unittest.TestCase):
             self.assertEqual([r["tokens"]["input"] for r in hub_val_a_after["records"]], [2000])
         finally:
             store.close()
+
+    def test_gemini_repeated_stagnant_reset_cannot_split_a_progressing_window(self):
+        now = int(time.time()) - 3 * 86400
+        real, fallback = now + 5 * 86400, now + 5 * 86400 + 13609
+        account = collector.digest("gemini-account", "weekly@example.org")
+        session = collector.digest("gemini-session", "main")
+        other = collector.digest("gemini-session", "other")
+        ledger = collector.GeminiValuationLedger(self.root / "repeated_fallback", self.gemini, budget=10)
+        try:
+            events = [
+                (session, real, 0, 27.01, "Google AI Ultra"),
+                (other, fallback, 1, 6.76, "Antigravity Starter Quota"),
+                (session, real, 61, 27.14, "Google AI Ultra"),
+                (session, real, 150, 27.52, "Google AI Ultra"),
+                ("active:" + account, fallback, 36 * 3600, 6.76, None)
+            ]
+            for sid, reset, offset, used, plan in events:
+                ledger._store_weekly_sample(sid, now + offset, reset, used, plan, account)
+            ledger.connection.commit()
+            evidence = ledger.export(include_records=False)
+            self.assertEqual([w["resetsAt"] for w in evidence["windows"]], [real])
+            self.assertEqual({p["resetsAt"] for p in evidence["plans"]}, {real})
+            self.assertEqual(ledger.connection.execute("SELECT COUNT(*) FROM samples").fetchone()[0], len(events))
+        finally:
+            ledger.connection.close()
+
+    def test_gemini_keeps_windows_without_evidence_to_displace_them(self):
+        at = int(time.time())
+        first = at + 5 * 86400
+        alt = first + 3600
+        other_account = collector.digest("gemini-account", "other@example.org")
+        own = collector.digest("gemini-account", "owner@example.org")
+        bridge = self.gemini / "codexbar-usage"
+        bridge.mkdir(parents=True, exist_ok=True)
+        (bridge / "live-state.json").write_text(json.dumps({"activeAccount": own}))
+        # 每个用例独立导出, A 和 B 代表不同截止时间
+        cases = {
+            "no prior A": [(alt, 5, 1), (first, 10, 49), (first, 20, 50)],
+            "prior A outside its week": [(first, -2 * 86400 - 1, 0), (first, 5, 48), (alt, 5, 1), (first, 10, 49), (first, 20, 50)],
+            "one delayed A": [(first, 0, 50), (alt, 3, 0), (first, 4, 51), (first, 900, 51)],
+            "single nonzero B": [(first, 0, 50), (alt, 3, 5), (first, 4, 51)],
+            "no new high": [(first, 0, 50), (alt, 3, 5), (first, 9, 49), (first, 1000, 50)],
+            "candidate progresses": [(first, 0, 20), (alt, 1, 2), (alt, 3, 3), (first, 4, 25), (first, 900, 40)],
+            "expired A": [(first, 0, 20), (alt, 60, 4), (first, 5 * 86400 + 2, 24), (first, 5 * 86400 + 6, 28)],
+            "same timestamp": [(first, 0, 20), (alt, 60, 0), (first, 1800, 24), (first, 1800, 30)],
+            "other account gain": [(first, 0, 20), (alt, 60, 0)]
+        }
+        for name, events in cases.items():
+            with self.subTest(name=name):
+                ledger = collector.GeminiValuationLedger(self.root / name, self.gemini, budget=10)
+                try:
+                    for reset, offset, used in events:
+                        ledger._store_weekly_sample("worker", at + offset, reset, used, None, own)
+                    ledger._store_weekly_sample("other", at + 1801, first, 90, None, other_account)
+                    ledger._store_weekly_sample("other", at + 1802, first, 91, None, other_account)
+                    result = ledger.export(include_records=False)
+                    self.assertEqual({w["resetsAt"] for w in result["windows"]}, {first, alt})
+                finally:
+                    ledger.connection.close()
 
     def test_gemini_ignores_transient_degraded_fallback_bucket_and_reverted_resets(self):
         now_ts = int(time.time())

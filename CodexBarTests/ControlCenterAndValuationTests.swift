@@ -506,7 +506,7 @@ struct ControlCenterAndValuationTests {
         #expect(abs(gPeriods[0].dollars - 10.0) < 0.001)
         #expect(gPeriods[0].tokens.input == 3000000)
         #expect(gPeriods[0].models.first?.dollars == 10)
-        #expect(gPeriods[0].valuedThrough.timeIntervalSince1970 == promoEnd + 3600)
+        #expect(gPeriods[0].valuedThrough?.timeIntervalSince1970 == promoEnd + 3600)
         #expect(gPeriods[0].recordedThrough.timeIntervalSince1970 == afterQuotaObs.at)
         #expect(abs((gPeriods[0].projectedDollars ?? 0) - 60.0) < 0.01)
     }
@@ -721,6 +721,7 @@ struct ControlCenterAndValuationTests {
             id: "gem-prev", at: currentReset - 604800 - 1800, model: "gemini-4-neon",
             tokens: GeminiStepTokens(input: 10000000, cached: 0, cacheWrite: 0, output: 0)
         )
+        let sampledRecord = GeminiStepUsageRecord(id: "gem-sampled", at: currentReset - 604800 - 2800, model: prevRecord.model, tokens: prevRecord.tokens)
         let curRecord = GeminiStepUsageRecord(
             id: "gem-cur", at: now.timeIntervalSince1970 - 30, model: "gemini-4-neon",
             tokens: GeminiStepTokens(input: 1000000, cached: 0, cacheWrite: 0, output: 0)
@@ -729,16 +730,17 @@ struct ControlCenterAndValuationTests {
             provider: "gemini",
             evidences: [GeminiValuationEvidence(
                 accountKey: account, accountScoped: true, planTier: "Google AI Ultra",
-                windows: [legacyHubWin, currentWin], records: [prevRecord, curRecord]
+                windows: [legacyHubWin, currentWin], records: [sampledRecord, prevRecord, curRecord]
             )],
             liveWeeklyObservation: jitteredLive, preferredGeminiAccount: account, priceBook: .fallback, now: now
         ) { _, _ in }
 
         #expect(periods.count == 2)
-        #expect(periods[0].unreliable == false && abs(periods[0].usedPercent - 11.02) < 0.001)
+        #expect(periods[0].unreliable == false && periods[0].usedPercent == 11.02)
         #expect(abs(periods[0].dollars - 3.0) < 0.001)
         #expect(periods[1].unreliable == false && periods[1].earlyReset == true)
-        #expect(abs(periods[1].usedPercent - 32.24) < 0.001)
+        #expect(periods[1].usedPercent == 32.24)
+        #expect(periods[1].dollars == 60)
         #expect(abs((periods[1].projectedDollars ?? 0) - (30.0 * 100.0 / 32.24)) < 0.02)
     }
 
@@ -884,7 +886,7 @@ struct ControlCenterAndValuationTests {
 
         #expect(periods.count == 2)
         #expect(periods[0].id == realReset && periods[0].earlyReset == false)
-        #expect(abs(periods[0].usedPercent - 35.23) < 0.001)
+        #expect(periods[0].usedPercent == 35.23)
         #expect(abs(periods[0].dollars - 8.0) < 0.001)
     }
 }

@@ -168,7 +168,7 @@ private struct ProviderPeriodCard<Content: View>: View {
     }
 
     private var rowContent: some View {
-        let clamped = min(max(period.usedPercent, 0), 100)
+        let clamped = min(max(period.usedPercent ?? 0, 0), 100)
         return HStack(spacing: 12) {
             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                 .font(.system(size: 9.5, weight: .semibold))
@@ -188,7 +188,7 @@ private struct ProviderPeriodCard<Content: View>: View {
                     }
                 }
                 .frame(width: 48, height: 5)
-                Text(period.usedPercent.formatted(.number.precision(.fractionLength(0))) + "%")
+                Text(period.usedPercent.map { $0.formatted(.number.precision(.fractionLength(0))) + "%" } ?? "—")
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .frame(width: 36, alignment: .trailing)
@@ -228,11 +228,13 @@ private struct ProviderPeriodDetails: View {
     let priceBook: GeminiPriceBook
 
     var body: some View {
+        let percent = period.usedPercent.map { $0.formatted(.number.precision(.fractionLength(1))) + "%" } ?? "—"
+        let sampleTime = period.valuedThrough?.formatted(date: .abbreviated, time: .shortened) ?? "—"
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 metricCell("已记录折合价值", dollarsText(period.dollars))
                 metricCell("预计周限总额", projectedDetailText)
-                metricCell("已采样周限", period.usedPercent.formatted(.number.precision(.fractionLength(1))) + "%")
+                metricCell("已采样周限", percent)
             }
             HStack(spacing: 12) {
                 metricCell("未缓存输入", tokensText(period.tokens.input))
@@ -240,12 +242,12 @@ private struct ProviderPeriodDetails: View {
                 metricCell("缓存读取", tokensText(period.tokens.cached))
                 metricCell("缓存写入", tokensText(period.tokens.cw))
             }
-            Text("\(provider == "gemini" ? "外推对齐" : "日志对齐")至 \(period.valuedThrough.formatted(date: .abbreviated, time: .shortened)), 对应已用 \(period.usedPercent.formatted(.number.precision(.fractionLength(1))))% 周限")
+            Text("\(provider == "gemini" ? "外推对齐" : "日志对齐")至 \(sampleTime), 对应已用 \(percent) 周限")
                 .foregroundStyle(.secondary)
             if period.unreliable {
                 Text("同一窗口内额度出现回落, 暂停周限外推").foregroundStyle(.orange)
             } else if period.projectedDollars == nil {
-                Text("已用周限低于 1% 或\(provider == "gemini" ? "同期" : "已记录")折合价值不足 $0.03, 暂不外推周限总额").foregroundStyle(.secondary)
+                Text(provider == "gemini" ? "同期额度与用量样本不足, 暂不外推周限总额" : "已用周限低于 1% 或已记录折合价值不足 $0.03, 暂不外推周限总额").foregroundStyle(.secondary)
             }
             if !period.unknownModels.isEmpty {
                 Text("未收录模型 \(period.unknownModels.joined(separator: ", ")) 按默认档位单价估算")
