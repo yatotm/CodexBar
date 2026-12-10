@@ -8,6 +8,7 @@ final class UsageCenterViewModel: ObservableObject {
         didSet {
             analytics.history.setSources(effectiveSources)
             remoteActivity.setSources(sources)
+            updateLocalLiveReader()
             reconcileMenuScope()
             updateLocalGeminiQuotaPolling()
         }
@@ -106,6 +107,7 @@ final class UsageCenterViewModel: ObservableObject {
     private var menuDashboardTask: Task<Void, Never>?
     private var hubEventTask: Task<Void, Never>?
     private var localLiveTask: Task<Void, Never>?
+    private var localLiveSource: UsageSource?
     private var localGeminiEvidence = GeminiValuationEvidence.empty {
         didSet {
             if localGeminiEvidence.confirmedAccount != oldValue.confirmedAccount {
@@ -271,8 +273,12 @@ final class UsageCenterViewModel: ObservableObject {
             }
         }
         sources = loaded
-        if let local = loaded.first(where: { $0.id == "local" }), local.bridgeStatusLine {
-            await reconcileLocalBridges(for: local)
+        if let local = loaded.first(where: { $0.id == "local" }) {
+            do {
+                try await client.reconcileLocalBridges(for: local, previous: nil)
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -285,7 +291,7 @@ final class UsageCenterViewModel: ObservableObject {
         dashboardTask?.cancel()
         menuDashboardTask?.cancel()
         hubEventTask?.cancel()
-        localLiveTask?.cancel()
+        updateLocalLiveReader()
         Task { await hubClient.stopLanHub() }
         analytics.stop()
     }
@@ -299,8 +305,7 @@ final class UsageCenterViewModel: ObservableObject {
         timerTask = nil
         hubEventTask?.cancel()
         hubEventTask = nil
-        localLiveTask?.cancel()
-        localLiveTask = nil
+        updateLocalLiveReader()
         Task { await hubClient.stopLanHub() }
         analytics.pauseForSleep()
     }
@@ -378,7 +383,7 @@ final class UsageCenterViewModel: ObservableObject {
             try Task.checkCancellation()
             try await store.apply(response, source: source)
             if source.codexAuthentication == .api,
-               response.records.contains(where: { $0.provider == "codex" && $0.auth == "oauth" && $0.kind == "usage" }),
+               response.records.contains(where: { $0.provider == "codex" && $0.auth == "oauth" && $0.kind == "usage" && $0.subscriptionEligible != false }),
                let index = sources.firstIndex(where: { $0.id == source.id && !$0.hasRecordedCodexOAuth }) {
                 sources[index].hasRecordedCodexOAuth = true
             }
@@ -533,38 +538,8 @@ final class UsageCenterViewModel: ObservableObject {
     private func restartTopologyLoops() {
         hubEventTask?.cancel()
         hubEventTask = nil
-        localLiveTask?.cancel()
-        localLiveTask = nil
+        updateLocalLiveReader()
         guard !isSleeping else { return }
-
-        localLiveTask = Task { [weak self] in
-            while !Task.isCancelled {
-                // 复用已有本机采集循环的唤醒机会, 主动额度独立按十五分钟限频
-                self?.updateLocalGeminiQuotaPolling()
-                let accountAtRead = self?.localLiveGeminiAccount
-                if let self, let local = sources.first(where: { $0.id == "local" }),
-                   local.isEnabled, local.includesClaude || local.includesGemini,
-                   let snapshot = try? await client.fetchLocalZeroHookSnapshot(source: local) {
-                    guard !Task.isCancelled else { return }
-                    remoteActivity.applyProbeSnapshot(
-                        sourceID: "local",
-                        tasks: snapshot.tasks,
-                        isOnline: true,
-                        emitLiveNotifications: true
-                    )
-                    // 读取旧快照期间主动命令可能已确认新账号, 下一次快照会重新对账
-                    let staleGemini = accountAtRead != localLiveGeminiAccount && snapshot.geminiAccountKey != localLiveGeminiAccount
-                    if !staleGemini, let account = snapshot.geminiAccountKey, account != localLiveGeminiAccount {
-                        localLiveGeminiAccount = account
-                        statuses["local"]?.quotas.removeAll { $0.provider == "gemini" && $0.accountKey != account }
-                        recalculateGeminiValuation()
-                    }
-                    applyLocalLiveQuotas(staleGemini ? snapshot.quotas.filter { $0.provider != "gemini" } : snapshot.quotas)
-                }
-                do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            }
-        }
-
         guard topologyMode != .localOnly else {
             Task { await hubClient.stopLanHub() }
             hubHealthy = nil
@@ -598,6 +573,57 @@ final class UsageCenterViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private func updateLocalLiveReader() {
+        let local = sources.first { source in
+            source.id == "local" && source.transport == .local && source.isEnabled
+                && (source.includesClaude || source.includesGemini
+                    || (source.includesCodex && source.additionalDirectories?.contains { $0.provider == .codex } == true))
+        }
+        let target = isStarted && !isSleeping ? local : nil
+        guard target != localLiveSource else { return }
+        let previous = localLiveTask
+        previous?.cancel()
+        localLiveSource = target
+        remoteActivity.invalidateLocalProbe(clearTasks: !isSleeping)
+        guard let target else { return }
+        localLiveTask = Task { [weak self] in
+            // 先等旧进程关闭套接字, 防止配置切换后同时订阅同一目录
+            await previous?.value
+            while !Task.isCancelled {
+                guard let self, localLiveSource == target else { return }
+                updateLocalGeminiQuotaPolling()
+                var accountAtRead = localLiveGeminiAccount
+                do {
+                    try await client.streamLocalActivity(source: target) { [weak self] snapshot in
+                        guard let self, !Task.isCancelled, localLiveSource == target else { return false }
+                        applyLocalSnapshot(snapshot, accountAtRead: accountAtRead)
+                        try await Task.sleep(for: .seconds(3))
+                        try Task.checkCancellation()
+                        updateLocalGeminiQuotaPolling()
+                        accountAtRead = localLiveGeminiAccount
+                        return true
+                    }
+                } catch {
+                    guard !Task.isCancelled, localLiveSource == target else { return }
+                    remoteActivity.invalidateLocalProbe(clearTasks: false)
+                }
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            }
+        }
+    }
+
+    private func applyLocalSnapshot(_ snapshot: UsageCollectorClient.LocalActivitySnapshot, accountAtRead: String?) {
+        remoteActivity.applyProbeSnapshot(sourceID: "local", tasks: snapshot.tasks, isOnline: true, emitLiveNotifications: true)
+        // 主动额度查询可能在读取快照期间切换账号
+        let staleGemini = accountAtRead != localLiveGeminiAccount && snapshot.geminiAccountKey != localLiveGeminiAccount
+        if !staleGemini, let account = snapshot.geminiAccountKey, account != localLiveGeminiAccount {
+            localLiveGeminiAccount = account
+            statuses["local"]?.quotas.removeAll { $0.provider == "gemini" && $0.accountKey != account }
+            recalculateGeminiValuation()
+        }
+        applyLocalLiveQuotas(staleGemini ? snapshot.quotas.filter { $0.provider != "gemini" } : snapshot.quotas)
     }
 
     private func updateLocalGeminiQuotaPolling() {
@@ -725,56 +751,42 @@ final class UsageCenterViewModel: ObservableObject {
         }
     }
 
-    func upsertProbeNode(
-        nodeID: String,
-        name: String,
-        includesCodex: Bool,
-        includesClaude: Bool,
-        includesGemini: Bool,
-        bridgeStatusLine: Bool,
-        rotateToken: Bool
-    ) async throws -> String {
-        guard let endpoint = try await activeHubEndpoint() else {
-            throw UsageCenterError(message: "请先切换到局域网直连或自建常驻中枢模式")
-        }
-        let cleanID = nodeID.trimmingCharacters(in: .whitespacesAndNewlines)
-        var rawWriteToken = await hubClient.loadSecret(account: cleanID, isNodeToken: true) ?? ""
-        var signingKey: String?
-        if rotateToken || rawWriteToken.isEmpty {
-            rawWriteToken = HubCrypto.randomToken(prefix: "cbw_")
-            try await hubClient.saveSecret(rawWriteToken, account: cleanID, isNodeToken: true)
-            signingKey = HubCrypto.deriveSigningKey(rawWriteToken: rawWriteToken)
-        }
-        let existing = sources.first { $0.id == cleanID }
-        var source = existing ?? UsageSource(id: cleanID, name: name, transport: .probe)
-        source.transport = .probe
-        source.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        source.isEnabled = existing?.isEnabled ?? true
-        source.includesCodex = includesCodex
-        source.includesClaude = includesClaude
-        source.includesGemini = includesGemini
-        source.bridgeStatusLine = bridgeStatusLine
+    func upsertProbeNode(_ proposed: UsageSource, rotateToken: Bool) async throws -> String {
+        var source = proposed
+        source.id = source.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        source.name = source.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if let validation = source.validationError {
             throw UsageCenterError(message: validation)
         }
+        guard source.transport == .probe, source.id != "local" else {
+            throw UsageCenterError(message: "请指定独立的探针节点标识")
+        }
+        if !rotateToken, sources.contains(where: { $0.id == source.id }) {
+            throw UsageCenterError(message: "节点标识已存在, 请在该节点的目录设置中更新安装命令")
+        }
+        guard let endpoint = try await activeHubEndpoint() else {
+            throw UsageCenterError(message: "请先切换到局域网直连或自建常驻中枢模式")
+        }
+        let rawWriteToken = HubCrypto.randomToken(prefix: "cbw_")
         try await hubClient.upsertNode(
             hubURL: endpoint.url,
             readToken: endpoint.token,
             source: source,
-            signingKey: signingKey,
+            signingKey: HubCrypto.deriveSigningKey(rawWriteToken: rawWriteToken),
             allowHTTP: endpoint.allowHTTP
         )
-        try await store.save(source)
+        try await hubClient.saveSecret(rawWriteToken, account: source.id, isNodeToken: true)
+        try await store.save(source, updateDirectories: !rotateToken)
         sources = try await store.sources()
         reloadDashboard()
         reloadMenuDashboards()
-        return await installCommand(for: source) ?? ""
+        return try await installCommand(for: source)
     }
 
-    func installCommand(for source: UsageSource) async -> String? {
-        guard source.transport == .probe else { return nil }
+    func installCommand(for source: UsageSource) async throws -> String {
+        guard source.transport == .probe else { throw UsageCenterError(message: "请先选择探针节点") }
         guard let rawToken = await hubClient.loadSecret(account: source.id, isNodeToken: true), !rawToken.isEmpty else {
-            return nil
+            throw UsageCenterError(message: "本机缺少该节点的写入密钥, 可在节点菜单中选择轮换密钥后重新安装")
         }
         let externalURL: String
         switch topologyMode {
@@ -784,16 +796,30 @@ final class UsageCenterViewModel: ObservableObject {
             let ip = HubCrypto.localIPv4Addresses().first ?? "127.0.0.1"
             externalURL = "http://\(ip):\(lanPort)"
         case .localOnly:
-            return nil
+            throw UsageCenterError(message: "请先选择探针的中枢连接方式")
         }
-        guard !externalURL.isEmpty else { return nil }
-        return HubCrypto.probeInstallCommand(
+        guard !externalURL.isEmpty else { throw UsageCenterError(message: "请先配置中枢地址") }
+        return try HubCrypto.probeInstallCommand(
             hubURL: externalURL,
             nodeID: source.id,
             rawWriteToken: rawToken,
             providers: source.isEnabled ? source.enabledProviderNames : [],
-            bridgeStatusLine: source.bridgeStatusLine
+            bridgeStatusLine: source.bridgeStatusLine,
+            directoryArguments: source.additionalDirectoryArguments
         )
+    }
+
+    func updateProbeDirectories(_ directories: [UsageDataDirectory]?, nodeID: String) async throws -> String {
+        guard var source = sources.first(where: { $0.id == nodeID && $0.transport == .probe }) else {
+            throw UsageCenterError(message: "探针节点已移除")
+        }
+        source.additionalDirectories = directories ?? source.additionalDirectories
+        let command = try await installCommand(for: source)
+        if let directories {
+            try await store.setProbeDirectories(directories, nodeID: nodeID)
+            sources = try await store.sources()
+        }
+        return command
     }
 
     func setChannel(_ provider: UsageMenuScope, enabled: Bool, for source: UsageSource) async {
@@ -837,11 +863,8 @@ final class UsageCenterViewModel: ObservableObject {
                     allowHTTP: endpoint.allowHTTP
                 )
             }
-            try await store.save(updated)
+            try await saveSourceConfiguration(updated, updateDirectories: false)
             sources = try await store.sources()
-            if updated.transport == .local {
-                await reconcileLocalBridges(for: updated)
-            }
             recalculateGeminiValuation()
             reloadDashboard()
             reloadMenuDashboards()
@@ -853,16 +876,20 @@ final class UsageCenterViewModel: ObservableObject {
         }
     }
 
-    private func reconcileLocalBridges(for local: UsageSource) async {
-        if local.includesClaude {
-            try? await client.configureClaude(source: local, install: local.bridgeStatusLine && local.isEnabled, includeHooks: false)
-        } else {
-            try? await client.configureClaude(source: local, install: false, includeHooks: false)
+    private func saveSourceConfiguration(_ source: UsageSource, updateDirectories: Bool) async throws {
+        guard source.transport == .local else {
+            try await store.save(source, updateDirectories: updateDirectories)
+            return
         }
-        if local.includesGemini {
-            try? await client.configureGemini(source: local, install: local.bridgeStatusLine && local.isEnabled)
-        } else {
-            try? await client.configureGemini(source: local, install: false)
+        let previous = sources.first { $0.id == source.id }
+        do {
+            try await client.reconcileLocalBridges(for: source, previous: previous)
+            try await store.save(source, updateDirectories: updateDirectories)
+        } catch {
+            if let previous {
+                try? await client.reconcileLocalBridges(for: previous, previous: source)
+            }
+            throw error
         }
     }
 
@@ -885,18 +912,20 @@ final class UsageCenterViewModel: ObservableObject {
 
     func save(_ source: UsageSource, token: String) async -> Bool {
         guard !isRefreshing else { return false }
+        let previous = sources.first { $0.id == source.id }
+        let directoriesChanged = previous?.additionalDirectories != source.additionalDirectories
         do {
             if let validation = source.validationError {
                 throw UsageCenterError(message: validation)
             }
             try await client.saveToken(token, for: source.id)
-            try await store.save(source)
+            try await saveSourceConfiguration(source, updateDirectories: true)
             sources = try await store.sources()
-            if source.transport == .local {
-                await reconcileLocalBridges(for: source)
-            }
             reloadDashboard()
             reloadMenuDashboards()
+            if source.transport == .local, source.isEnabled, directoriesChanged {
+                refresh(manual: true)
+            }
             return true
         } catch {
             self.error = error.localizedDescription

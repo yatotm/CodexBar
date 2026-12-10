@@ -140,7 +140,6 @@ final class ActivityPresentationModel: ObservableObject {
             && (enabled.contains(source.id) || source.transport == .probe || (source.transport == .local && tasks[source.id]?.isEmpty == false)) {
             for task in tasks[source.id] ?? [] where scope == .all || scope.rawValue == task.provider {
                 guard source.includesProvider(task.provider) else { continue }
-                guard task.provider != "codex" || source.transport != .local else { continue }
                 guard now.timeIntervalSince1970 - task.updatedAt < CodexActivityRetention.window else { continue }
                 if task.state == "completed" || task.state == "ended" {
                     guard now.timeIntervalSince1970 - task.updatedAt < CodexActivityRetention.recentHistory else { continue }
@@ -152,7 +151,7 @@ final class ActivityPresentationModel: ObservableObject {
                 let machine = source.transport == .local ? "本机" : source.name
                 let updated = Date(timeIntervalSince1970: task.updatedAt)
                 let row = taskSnapshot(task, id: id, machine: machine)
-                let health = states[RemoteActivityController.connectionKey(source.id, provider: task.provider)] ?? states[source.id]
+                let health = RemoteActivityController.taskConnectionState(sourceID: source.id, provider: task.provider, states: states)
                 if (task.isActive && health != "实时连接") || task.state == "unknown" {
                     unknown.append(row)
                 } else {

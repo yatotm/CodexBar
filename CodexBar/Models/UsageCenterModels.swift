@@ -1,6 +1,6 @@
 import Foundation
 
-nonisolated enum UsageMenuScope: String, CaseIterable, Identifiable {
+nonisolated enum UsageMenuScope: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case all = ""
     case codex
     case claude
@@ -112,6 +112,72 @@ nonisolated enum UsageAuthentication: String, Codable, CaseIterable, Identifiabl
     }
 }
 
+nonisolated struct UsageDataDirectory: Codable, Equatable, Hashable, Sendable {
+    var provider: UsageMenuScope
+    var path: String
+    var isAPIOnly: Bool
+
+    init(provider: UsageMenuScope, path: String, isAPIOnly: Bool = false) {
+        self.provider = provider
+        self.path = path
+        self.isAPIOnly = isAPIOnly
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try values.decode(UsageMenuScope.self, forKey: .provider)
+        path = try values.decode(String.self, forKey: .path)
+        isAPIOnly = try values.decodeIfPresent(Bool.self, forKey: .isAPIOnly) ?? false
+    }
+
+    static let maximumCount = 64
+
+    static func validatedJSON(for entries: [Self]) throws -> String {
+        guard entries.count <= maximumCount else { throw UsageCenterError(message: "每个节点最多设置 \(maximumCount) 个额外目录") }
+        var roles: [UsageMenuScope: [Data: Bool]] = [:]
+        var unique: [Self] = []
+        for entry in entries {
+            guard entry.provider != .all else { throw UsageCenterError(message: "请为额外目录选择一个工具") }
+            guard entry.provider == .codex || !entry.isAPIOnly else {
+                throw UsageCenterError(message: "仅 Codex 目录支持 API 专用标记")
+            }
+            guard entry.path.hasPrefix("/") || entry.path.hasPrefix("~/") else {
+                throw UsageCenterError(message: "额外数据目录需要使用绝对路径或 ~/ 开头的路径")
+            }
+            guard entry.path.unicodeScalars.count <= 1024,
+                  entry.path.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) else {
+                throw UsageCenterError(message: "额外数据目录路径过长或包含控制字符")
+            }
+            // 远端目录中的 ~ 和符号链接由所在机器解析
+            let prefix = entry.path.hasPrefix("/") ? "/" : ""
+            let normalized = prefix + entry.path.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
+            let key = Data(normalized.utf8)
+            if let previous = roles[entry.provider]?[key] {
+                guard previous == entry.isAPIOnly else { throw UsageCenterError(message: "同一工具目录的 API 专用标记不一致") }
+                continue
+            }
+            roles[entry.provider, default: [:]][key] = entry.isAPIOnly
+            unique.append(entry)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(unique)
+        guard data.count <= 128 * 1024 else { throw UsageCenterError(message: "额外目录配置超过 128 KiB") }
+        guard let json = String(data: data, encoding: .utf8) else { throw UsageCenterError(message: "额外目录配置无法编码") }
+        return json
+    }
+
+    static func validationError(for entries: [Self]?) -> String? {
+        guard let entries, !entries.isEmpty else { return nil }
+        do {
+            _ = try validatedJSON(for: entries)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+}
+
 nonisolated struct UsageSource: Codable, Equatable, Identifiable {
     var id = UUID().uuidString
     var name = ""
@@ -125,6 +191,8 @@ nonisolated struct UsageSource: Codable, Equatable, Identifiable {
     var codexHome = ""
     var claudeHome = ""
     var geminiHome = ""
+    // 独立保存到来源的本地配置列, 旧客户端和探针心跳只更新原有 payload
+    var additionalDirectories: [UsageDataDirectory]?
     var collectorCacheDirectory: String?
     var bridgeStatusLine = true
     var detectedProviders: [String] = []
@@ -213,6 +281,13 @@ nonisolated struct UsageSource: Codable, Equatable, Identifiable {
 
     static let local = UsageSource(id: "local", name: "本机 Mac", transport: .local, includesClaude: true)
 
+    var additionalDirectoryArguments: [String] {
+        get throws {
+            guard let additionalDirectories else { return [] }
+            return try ["--additional-dirs", UsageDataDirectory.validatedJSON(for: additionalDirectories)]
+        }
+    }
+
     var enabledProviderNames: [String] {
         [
             includesCodex ? "codex" : nil,
@@ -260,7 +335,7 @@ nonisolated struct UsageSource: Codable, Equatable, Identifiable {
                 return "数据目录格式无效"
             }
         }
-        return nil
+        return UsageDataDirectory.validationError(for: additionalDirectories)
     }
 }
 
@@ -288,6 +363,7 @@ nonisolated struct UsageRecord: Codable {
     let subagents: Int64
     let durationMs: Int64
     var nodeId: String?
+    var subscriptionEligible: Bool?
 
     var isValid: Bool {
         let counters = [input, output, cacheRead, cacheWrite, reasoning, turns, tools, permissions, compactions, subagents, durationMs]

@@ -83,12 +83,23 @@ nonisolated enum HubCrypto {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func probeInstallCommand(hubURL: String, nodeID: String, rawWriteToken: String, providers: [String], bridgeStatusLine: Bool) -> String {
-        let trimmedHub = hubURL.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-        let provList = providers.joined(separator: ",")
-        let extra = bridgeStatusLine ? "" : " --pure-readonly"
-        let fetchInstall = "(curl --noproxy '*' -fsSL \"\(trimmedHub)/install.sh\" 2>/dev/null || curl -fsSL \"\(trimmedHub)/install.sh\")"
-        return "env CODEXBAR_TOKEN='\(shellEscape(rawWriteToken))' sh -c '\(fetchInstall) | sh -s -- --hub \"\(trimmedHub)\" --node \"\(shellEscape(nodeID))\" --providers \"\(provList)\"\(extra)'"
+    static func probeInstallCommand(
+        hubURL: String, nodeID: String, rawWriteToken: String, providers: [String], bridgeStatusLine: Bool,
+        directoryArguments: [String] = []
+    ) -> String {
+        let hub = hubURL.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        var arguments = [hub + "/install.sh", "--hub", hub, "--node", nodeID, "--providers", providers.joined(separator: ",")]
+        if !bridgeStatusLine {
+            arguments.append("--pure-readonly")
+        }
+        arguments += directoryArguments
+        var script = #"url=$1; shift; setup=$(curl --noproxy "*" -fsSL -- "$url" 2>/dev/null) || setup=$(curl -fsSL -- "$url") || exit 1; "#
+        if !directoryArguments.isEmpty {
+            // 旧中枢会跳过未知选项, 在执行安装前核对其是否支持目录列表
+            script += #"case "$setup" in *'# codexbar-installer-feature: additional-dirs'*) ;; *) echo 'CodexBar: 请先更新中枢以使用额外目录' >&2; exit 1 ;; esac; "#
+        }
+        script += #"printf "%s\n" "$setup" | sh -s -- "$@""#
+        return "env CODEXBAR_TOKEN=\(shellWord(rawWriteToken)) sh -c \(shellWord(script)) sh " + arguments.map(shellWord).joined(separator: " ")
     }
 
     static func localIPv4Addresses() -> [String] {
@@ -115,8 +126,11 @@ nonisolated enum HubCrypto {
         return addresses.sorted { lhs, _ in lhs.hasPrefix("192.168.") || lhs.hasPrefix("100.") }
     }
 
-    private static func shellEscape(_ value: String) -> String {
-        value.replacingOccurrences(of: "'", with: "'\\''")
+    private static func shellWord(_ value: String) -> String {
+        // fish 对单引号内相邻的反斜杠有额外转义规则, 在引号外逐个传递反斜杠
+        value.components(separatedBy: "\\").map {
+            "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }.joined(separator: "\\\\")
     }
 }
 

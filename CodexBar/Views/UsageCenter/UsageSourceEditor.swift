@@ -9,6 +9,20 @@ struct UsageSourceEditor: View {
     @State private var bridgeMessage: String?
     @Environment(\.dismiss) private var dismiss
 
+    @State private var directoryDraft: UsageDirectoryDraft
+
+    init(viewModel: UsageCenterViewModel, source: UsageSource) {
+        self.viewModel = viewModel
+        _source = State(initialValue: source)
+        _directoryDraft = State(initialValue: UsageDirectoryDraft(source.additionalDirectories))
+    }
+
+    private var editedSource: UsageSource {
+        var value = source
+        value.additionalDirectories = directoryDraft.directories
+        return value
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             ControlCenterSectionHeader(
@@ -46,7 +60,7 @@ struct UsageSourceEditor: View {
                 if source.includesCodex {
                     Section("Codex 身份识别") {
                         LabeledContent("当前 Codex 凭据", value: viewModel.statuses[source.id]?.currentCodexAuthentication?.title ?? "尚未检测")
-                        Picker("缺失身份的旧日志补充标签", selection: $source.codexAuthentication) {
+                        Picker(source.transport == .local ? "主目录旧日志的身份补充标签" : "缺失身份的旧日志补充标签", selection: $source.codexAuthentication) {
                             ForEach(UsageAuthentication.allCases) { Text($0.title).tag($0) }
                         }
                     }
@@ -72,6 +86,9 @@ struct UsageSourceEditor: View {
                             ), prompt: Text("可选, 如 /srv/codexbar/data"))
                         }
                     }
+                }
+                if source.transport == .local {
+                    UsageDirectorySection(draft: $directoryDraft, isProbe: false)
                 }
             }
             .formStyle(.grouped)
@@ -106,7 +123,7 @@ struct UsageSourceEditor: View {
 
     @ViewBuilder
     private var statusMessages: some View {
-        if let validation = source.validationError {
+        if let validation = editedSource.validationError {
             Text(validation).font(.caption).foregroundStyle(.orange)
         }
         if let error = viewModel.error {
@@ -124,7 +141,7 @@ struct UsageSourceEditor: View {
             Button("保存更改") {
                 isSaving = true
                 Task {
-                    if await viewModel.save(source, token: token) {
+                    if await viewModel.save(editedSource, token: token) {
                         dismiss()
                     }
                     isSaving = false
@@ -132,7 +149,85 @@ struct UsageSourceEditor: View {
             }
             .keyboardShortcut(.defaultAction)
             .buttonStyle(.borderedProminent)
-            .disabled(source.validationError != nil || isSaving)
+            .disabled(editedSource.validationError != nil || isSaving || viewModel.isRefreshing)
+        }
+    }
+}
+
+struct UsageDirectoryDraft {
+    struct Row: Identifiable {
+        let id = UUID()
+        var directory: UsageDataDirectory
+    }
+
+    var rows: [Row]
+    var isSpecified: Bool
+
+    init(_ entries: [UsageDataDirectory]?) {
+        rows = (entries ?? []).map { Row(directory: $0) }
+        isSpecified = entries != nil
+    }
+
+    var directories: [UsageDataDirectory]? {
+        isSpecified ? rows.map(\.directory) : nil
+    }
+}
+
+struct UsageDirectorySection: View {
+    @Binding var draft: UsageDirectoryDraft
+    let isProbe: Bool
+
+    var body: some View {
+        Section("额外数据目录") {
+            ForEach($draft.rows) { $row in
+                HStack {
+                    Text(row.directory.provider.title)
+                        .frame(width: 48, alignment: .leading)
+                    TextField("目录路径", text: $row.directory.path, prompt: Text("~/ 或绝对路径"))
+                        .accessibilityLabel(row.directory.provider.title + " 额外目录")
+                    if row.directory.provider == .codex {
+                        Toggle("API 专用", isOn: $row.directory.isAPIOnly)
+                            .toggleStyle(.checkbox)
+                            .fixedSize()
+                            .help("仅用于确定使用 API 凭据的目录, 为缺少登录证据的用量补充标签")
+                    }
+                    Button {
+                        let id = row.id
+                        draft.rows.removeAll { $0.id == id }
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("移除 " + row.directory.provider.title + " 额外目录")
+                }
+            }
+            HStack {
+                Menu("添加目录") {
+                    ForEach([UsageMenuScope.codex, .claude, .gemini]) { provider in
+                        Button(provider.title) {
+                            draft.isSpecified = true
+                            draft.rows.append(.init(directory: .init(provider: provider, path: "")))
+                        }
+                    }
+                }
+                .fixedSize()
+                .disabled(draft.rows.count >= UsageDataDirectory.maximumCount)
+                if isProbe, !draft.isSpecified {
+                    Button("仅使用主目录") { draft.isSpecified = true }
+                        .buttonStyle(.borderless)
+                        .help("在目标机器重新安装后移除额外目录配置")
+                }
+            }
+            if isProbe {
+                Text(draft.isSpecified ? "在目标机器执行安装命令后, 此列表会替换已有的额外目录配置" : "当前安装命令沿用目标机器已有的额外目录设置")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if !draft.rows.isEmpty {
+                Text("额外目录参与用量和任务统计, 账号额度与订阅区间使用主目录")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }

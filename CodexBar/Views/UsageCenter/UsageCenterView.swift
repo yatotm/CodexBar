@@ -8,7 +8,6 @@ struct UsageCenterView: View {
     @State private var showAddProbeSheet = false
     @State private var isQuotaExpanded = false
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         HStack(spacing: 0) {
@@ -19,7 +18,6 @@ struct UsageCenterView: View {
                 .frame(width: 1)
             VStack(spacing: 0) {
                 mainHeaderBar
-                    .background { headerMaterial }
                 Rectangle()
                     .fill(ControlCenterPalette.subtleBorder(colorScheme))
                     .frame(height: 1)
@@ -162,13 +160,7 @@ struct UsageCenterView: View {
             Spacer(minLength: 0)
             sidebarFooter
         }
-        .background {
-            if reduceTransparency {
-                ControlCenterPalette.cardBackground(colorScheme)
-            } else {
-                ControlCenterVibrancy(material: .sidebar)
-            }
-        }
+        .background(ControlCenterVibrancySidebar())
     }
 
     private func sidebarSectionTitle(_ text: String) -> some View {
@@ -270,22 +262,6 @@ struct UsageCenterView: View {
         }
         .padding(.horizontal, 22)
         .frame(height: 56)
-    }
-
-    @ViewBuilder
-    private var headerMaterial: some View {
-        if reduceTransparency {
-            ControlCenterPalette.cardBackground(colorScheme)
-        } else {
-            ControlCenterVibrancy(material: .headerView)
-                .overlay {
-                    LinearGradient(
-                        colors: [.white.opacity(colorScheme == .dark ? 0.055 : 0.30), .clear],
-                        startPoint: .topLeading, endPoint: .bottomTrailing
-                    )
-                }
-                .allowsHitTesting(false)
-        }
     }
 
     private var headerTitle: String {

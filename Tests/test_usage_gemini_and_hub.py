@@ -271,8 +271,8 @@ class GeminiAndHubTests(unittest.TestCase):
         sidecar.write_text(json.dumps([str(self.codex), str(alias), "relative", "~/api-only"]))
         with patch.dict(os.environ, HOME=str(self.root)), patch.object(sys, "stderr", new_callable=io.StringIO):
             agent = probe_mod.ProbeAgent(cfg, self.root / "probe-state")
-        self.assertEqual(agent.codex_api_homes, (extra,))
-        self.assertIn("codex", probe_mod.detect_installed_providers(dict(agent.homes, codex=self.root / "missing"), (extra,)))
+        self.assertEqual(agent.live.api_homes, {extra})
+        self.assertIn("codex", probe_mod.detect_installed_providers(dict(agent.live.roots, codex=(self.root / "missing", extra))))
         now = time.time()
         duplicate, independent = "1" * 64, "2" * 64
         oauth = dict(id=duplicate, provider="codex", project="OAuth", state="running", startedAt=now-20, updatedAt=now-10)
@@ -290,11 +290,11 @@ class GeminiAndHubTests(unittest.TestCase):
             return [oauth] if home == self.codex else [api_copy, api]
 
         with patch.object(probe_mod.CodexProbeSession, "collect_tasks", autospec=True, side_effect=read):
-            first = {t["id"]: t for t in agent.collect_live_snapshot()}
+            first = {t["id"]: t for t in agent.live.read(agent.config["enabledProviders"])}
             self.assertEqual(first, {duplicate: oauth, independent: api})
-            self.assertIsNot(agent.codex_sessions[self.codex], agent.codex_sessions[extra])
+            self.assertIsNot(agent.live.codex_sessions[self.codex], agent.live.codex_sessions[extra])
             offline = True
-            second = {t["id"]: t for t in agent.collect_live_snapshot()}
+            second = {t["id"]: t for t in agent.live.read(agent.config["enabledProviders"])}
             self.assertEqual(second[duplicate], oauth)
             self.assertEqual(second[independent]["state"], "unknown")
             self.assertFalse(second[independent]["hasBlockingInputRequest"])
@@ -303,12 +303,12 @@ class GeminiAndHubTests(unittest.TestCase):
             connections[self.codex].close.assert_not_called()
             agent._save_config_updates([], False)
             connections[self.codex].close.assert_called_once()
-            self.assertFalse(agent.codex_sessions)
-            self.assertEqual(agent.collect_live_snapshot(), [])
+            self.assertFalse(agent.live.codex_sessions)
+            self.assertEqual(agent.live.read(agent.config["enabledProviders"]), [])
             agent._save_config_updates(["codex"], False)
             offline = False
-            self.assertEqual(len(agent.collect_live_snapshot()), 2)
-            agent.close_codex_sessions()
+            self.assertEqual(len(agent.live.read(agent.config["enabledProviders"])), 2)
+            agent.live.close()
             self.assertTrue(sidecar.is_file())
             for connection in connections.values():
                 connection.close.assert_called_once()
@@ -317,6 +317,182 @@ class GeminiAndHubTests(unittest.TestCase):
         with patch.object(sys, "stderr", new_callable=io.StringIO):
             self.assertEqual(probe_mod.configured_codex_api_homes(cfg, self.codex), ())
 
+    def test_install_sh_replaces_all_directories_and_preserves_legacy_reinstalls(self):
+        store = hub_mod.HubStore(self.root / "hub", read_token_hash=hub_mod.hash_read_token("cbr_" + "a"*40))
+        server = hub_mod.HubHTTPServer(("127.0.0.1", 0), store)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(store.close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        hub = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(hub + "/install.sh") as response:
+            script = response.read()
+        cfg = self.root / "probe/config.json"
+        cfg.parent.mkdir()
+        sidecar = cfg.with_suffix(".dirs.json")
+        legacy = cfg.with_suffix(".api-homes.json")
+        legacy_home = self.root / "original api"
+        legacy.write_text(json.dumps([str(legacy_home)]))
+        unusual = self.root / "任意 '账号' $(touch injected) \\ 目录"
+        cc = self.root / "Claude B"
+        gemini = self.root / "Gemini B"
+        missing = self.root / "not installed"
+        original = {"type": "command", "command": "printf original"}
+        for home in (cc, gemini):
+            home.mkdir()
+            (home / "settings.json").write_text(json.dumps({"statusLine": original}))
+        entries = [dict(provider="codex", path=str(unusual), isAPIOnly=True),
+                   dict(provider="codex", path=str(self.root / "ordinary")),
+                   dict(provider="claude", path=str(cc)), dict(provider="claude", path=str(missing)),
+                   dict(provider="gemini", path=str(gemini))]
+        args = ["/bin/sh", "-s", "--", "--hub", hub, "--node", "test", "--providers", "codex,claude,gemini",
+                "--config", str(cfg), "--codex-home", str(self.codex), "--claude-home", str(self.claude),
+                "--gemini-home", str(self.gemini), "--no-service"]
+        env = dict(os.environ, CODEXBAR_TOKEN="cbw_" + "a"*40, HOME=str(self.root))
+        def install(*extra, ok=True):
+            result = subprocess.run(args + list(extra), input=script, env=env, cwd=self.root, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode == 0, ok, result.stderr.decode()[-700:])
+            return result.stdout
+        install()
+        self.assertEqual(json.loads(sidecar.read_bytes()), [dict(provider="codex", path=str(legacy_home.resolve()), isAPIOnly=True)])
+        output = install("--additional-dirs", json.dumps(entries, ensure_ascii=False))
+        self.assertNotIn(str(unusual).encode(), output)
+        self.assertFalse((self.root / "injected").exists())
+        self.assertEqual(json.loads(legacy.read_bytes()), [str(unusual)])
+        for home in (cc, gemini):
+            self.assertTrue((home / "codexbar-usage/installation.json").is_file())
+        self.assertFalse(missing.exists())
+        self.assertEqual(sidecar.stat().st_mode & 0o777, 0o600)
+        installed = self.root / "share/codexbar-probe/probe.py"
+        store.upsert_node(dict(id="test", name="test", signingKey=hub_mod.derive_signing_key(env["CODEXBAR_TOKEN"]),
+                               enabled=True, enabledProviders=list(probe_mod.VALID_PROVIDERS), bridgeStatusLine=True))
+        stamp = self.now.isoformat()
+        def write_rows(path, rows):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        write_rows(unusual / "sessions/request.jsonl", [
+            dict(timestamp=stamp, type="session_meta", payload={"id": "new-codex"}),
+            dict(timestamp=stamp, type="token_usage_record", payload={"response_id": "request", "usage": {"input_tokens": 12}})
+        ])
+        write_rows(cc / "projects/demo/msg.jsonl", [
+            dict(timestamp=stamp, type="assistant", sessionId="new-claude", message={
+                "id": "msg", "model": "claude-test", "content": [], "usage": {"input_tokens": 13}
+            })
+        ])
+        write_rows(gemini / "brain/11111111-bbbb-cccc-dddd-eeeeeeeeeeee/.system_generated/logs/transcript.jsonl", [
+            dict(step_index=1, type="PLANNER_RESPONSE", model="gemini-test", input_tokens=14, created_at=stamp)
+        ])
+        subprocess.run([sys.executable, "-B", str(installed), "once", "--config", str(cfg)], env=env, check=True, capture_output=True)
+        pushed = store.pull("", 0, 100)
+        rows = [r for r in pushed["records"] if r["kind"] == "usage"]
+        self.assertCountEqual([(r["provider"], r["input"]) for r in rows], [("codex", 12), ("claude", 13), ("gemini", 14)])
+        self.assertTrue(all(r["subscriptionEligible"] is False for r in rows))
+        self.assertEqual(next(r["auth"] for r in rows if r["provider"] == "codex"), "api")
+        self.assertEqual(pushed["geminiValuation"]["records"], [])
+        for path in (cc, unusual, gemini):
+            self.assertNotIn(str(path), json.dumps(pushed, ensure_ascii=False))
+        before = {p: p.read_bytes() for p in (cfg, sidecar, legacy, installed)}
+        install("--additional-dirs", '[{"provider":"claude","path":"relative"}]', ok=False)
+        self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
+        install()
+        self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
+        install("--additional-dirs", "[]")
+        self.assertEqual(json.loads(sidecar.read_bytes()), [])
+        self.assertEqual(json.loads(legacy.read_bytes()), [])
+        self.assertTrue((self.claude / "codexbar-usage/installation.json").is_file())
+        for home in (cc, gemini):
+            self.assertFalse((home / "codexbar-usage/installation.json").exists())
+            self.assertEqual(json.loads((home / "settings.json").read_bytes())["statusLine"], original)
+
+    def test_read_local_and_probe_tasks_with_per_home_state_and_primary_quota(self):
+        primary = dict(codex=self.codex, claude=self.claude, gemini=self.gemini)
+        entries = [dict(provider=p, path=str(self.root / (p + " other"))) for p in primary]
+        extra = {p: (self.root / (p + " other")).resolve() for p in primary}
+        reader = probe_mod.LiveTaskReader(collector, primary, entries, self.root / "usage")
+        self.addCleanup(reader.close)
+        now = time.time()
+        duplicate, cc_id, gem_id, code_id = (s * 64 for s in "abcd")
+        def row(key, provider, state, updated):
+            return dict(id=key, provider=provider, state=state, project="fixture", startedAt=now-40, updatedAt=updated)
+        def claude(home, col, at, clock):
+            clock["read"] = clock.get("read", 0) + 1
+            return ([row(duplicate, "claude", "unknown", now)] if home == self.claude
+                    else [row(duplicate, "claude", "running", now-1), row(cc_id, "claude", "waiting", now)])
+        def gem(home, col, at):
+            if home == self.gemini:
+                raise OSError("temporarily unavailable")
+            return [row(gem_id, "gemini", "running", now)]
+        def codex(_, home, col, at, claude_home):
+            self.assertEqual(home, extra["codex"])
+            return [row(code_id, "codex", "waiting", now-10)]
+        extra_state = extra["gemini"] / "codexbar-usage"
+        extra_state.mkdir(parents=True)
+        (extra_state / "live-state.json").write_text(json.dumps({"activeAccount": "e"*64, "latestQuota": {
+            "provider": "gemini", "accountKey": "e"*64, "observedAt": now, "windows": [{"name": "7d", "usedPercent": 80}]
+        }}))
+        with patch.object(probe_mod, "read_claude_live_tasks", side_effect=claude), \
+             patch.object(probe_mod, "read_gemini_live_tasks", side_effect=gem), \
+             patch.object(probe_mod.CodexProbeSession, "read", autospec=True, side_effect=codex):
+            snapshot = reader.read_local_snapshot(["codex", "claude", "gemini"])
+            self.assertIsNone(snapshot["geminiAccountKey"])
+            self.assertEqual(snapshot["quotas"], [])
+            states = {item["id"]: item["state"] for item in snapshot["tasks"]}
+            self.assertEqual(states, {duplicate: "running", cc_id: "waiting", gem_id: "running", code_id: "waiting"})
+            self.assertEqual(len(snapshot["tasks"]), len(states))
+            self.assertEqual(reader.claude_clocks, {str(self.claude): {"read": 1}, str(extra["claude"]): {"read": 1}})
+            single = reader.read(["gemini"], now=now)
+            self.assertEqual([item["id"] for item in single], [gem_id])
+            self.assertEqual(reader.codex_sessions, {})
+
+    def test_hub_preserves_extra_role_from_old_writers_and_replaces_it_from_primary_evidence(self):
+        store = hub_mod.HubStore(self.root / "hub", read_token_hash=hub_mod.hash_read_token("cbr_" + "a"*40))
+        self.addCleanup(store.close)
+        node = dict(id="mine", name="machine", signingKey="a"*64, enabled=True, enabledProviders=["gemini"])
+        store.upsert_node(node)
+        at = time.time()
+        acc = "b"*64
+        base = dict.fromkeys(collector.COUNTERS, 0)
+        base.update(id="c"*64, provider="gemini", kind="usage", state="", auth="oauth", day=self.now.date().isoformat(),
+                    session="d"*64, model="gemini-4-carbon", project="fixture", observedAt=at, accountKey=acc)
+        self.assertFalse(hub_mod.valid_record(dict(base, subscriptionEligible=1)))
+        self.assertFalse(hub_mod.valid_record(dict(base, subscriptionEligible="false")))
+        def emit(count, **role):
+            store.ingest_push(node, dict(records=[dict(base, input=count, **role)], quotas=[], liveTasks=[], geminiAccountKey=acc))
+            result = store.pull("", 0, 10)
+            records = result["records"]
+            self.assertEqual(len(records), 1)
+            return records[0], result["geminiValuation"]["records"]
+        old, evidence = emit(120)
+        self.assertEqual(len(evidence), 1)
+        extra, evidence = emit(100, subscriptionEligible=False)
+        self.assertIs(extra["subscriptionEligible"], False)
+        self.assertNotIn("accountKey", extra)
+        self.assertEqual(evidence, [])
+        extra, evidence = emit(150)
+        self.assertIs(extra["subscriptionEligible"], False)
+        self.assertEqual(evidence, [])
+        primary, evidence = emit(15, subscriptionEligible=True)
+        self.assertTrue(primary["subscriptionEligible"])
+        self.assertEqual(primary["input"], 15)
+        self.assertEqual(evidence[0]["tokens"]["input"], 15)
+
+    def test_probe_can_remove_a_directory_api_fallback_without_changing_its_role(self):
+        store = hub_mod.HubStore(self.root / "scope", read_token_hash=hub_mod.hash_read_token("cbr_" + "a"*40))
+        self.addCleanup(store.close)
+        node = dict(id="mine", name="machine", signingKey="a"*64, enabled=True, enabledProviders=["codex"])
+        store.upsert_node(node)
+        base = dict.fromkeys(collector.COUNTERS, 0)
+        base.update(id="c"*64, provider="codex", kind="usage", state="", day=self.now.date().isoformat(),
+                    session="d"*64, model="gpt", project="fixture", observedAt=time.time())
+        def auth(mode, **flags):
+            store.ingest_push(node, dict(records=[dict(base, auth=mode, **flags)], quotas=[], liveTasks=[]))
+            return store.pull("", 0, 10)["records"][0]["auth"]
+        self.assertEqual(auth("api", subscriptionEligible=False), "api")
+        self.assertEqual(auth("unknown"), "api")
+        self.assertEqual(auth("unknown", subscriptionEligible=False), "unknown")
+
     def test_direct_codex_events_survive_disconnect_and_retry_per_home(self):
         cfg = self.root / "events.json"
         cfg.write_text(json.dumps(dict(hubURL="http://local.invalid", nodeID="test", signingKey="a" * 64,
@@ -324,7 +500,7 @@ class GeminiAndHubTests(unittest.TestCase):
         api_home = self.root / "api"
         cfg.with_suffix(".api-homes.json").write_text(json.dumps([str(api_home)]))
         agent = probe_mod.ProbeAgent(cfg, self.root / "probe-state")
-        self.addCleanup(agent.close_codex_sessions)
+        self.addCleanup(agent.live.close)
         shared = probe_mod.probe_module("SharedCodexCollector", None)
         now = time.time() - 5
         streams = {"codex": [], "api": []}
@@ -360,17 +536,17 @@ class GeminiAndHubTests(unittest.TestCase):
              patch.object(pathlib.Path, "is_socket", return_value=True), \
              patch.object(shared, "RPC", side_effect=connect), patch.object(shared.Observer, "reconcile"):
             with patch.object(agent.collector_mod, "Database", side_effect=AssertionError("没有事件时不打开用量库")):
-                agent.collect_live_snapshot()
+                agent.live.read(agent.config["enabledProviders"])
             for name in streams:
                 streams[name].extend(messages(name))
             streams["api"].append(OSError("socket disconnected"))
             with patch.object(agent.collector_mod.Database, "put", autospec=True, side_effect=fail_api):
-                agent.collect_live_snapshot()
+                agent.live.read(agent.config["enabledProviders"])
                 self.assertEqual([r["auth"] for r in usage()["records"]], ["unknown", "unknown"])
                 agent._save_config_updates([], False)
-                self.assertFalse(agent.collect_live_snapshot())
-            self.assertFalse(agent.collect_live_snapshot())
-            self.assertFalse(agent.codex_sessions)
+                self.assertFalse(agent.live.read(agent.config["enabledProviders"]))
+            self.assertFalse(agent.live.read(agent.config["enabledProviders"]))
+            self.assertFalse(agent.live.codex_sessions)
             result = usage()
             self.assertCountEqual([(r["auth"], r["kind"]) for r in result["records"]],
                                   [(auth, kind) for auth in ("unknown", "api") for kind in ("sharedPermission", "sharedInterrupt")])
@@ -381,7 +557,7 @@ class GeminiAndHubTests(unittest.TestCase):
             agent._save_config_updates(["codex"], False)
             for name in streams:
                 streams[name].extend(messages(name))
-            agent.collect_live_snapshot()
+            agent.live.read(agent.config["enabledProviders"])
             self.assertEqual(usage()["cursor"], result["cursor"])
 
     def test_hub_security_replay_isolation_and_end_to_end_probe_push(self):

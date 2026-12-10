@@ -287,6 +287,136 @@ class CollectorTests(unittest.TestCase):
         col.collect()
         self.assertEqual((self.db.get("epoch"), self.db.get("revision")), (epoch, revision))
 
+    def test_additional_directory_options_validate_and_resolve_on_the_target(self):
+        defaults = dict(codex=self.codex, claude=self.claude, gemini=self.root / "default-gemini")
+        extra = self.root / "API or OAuth ' arbitrary"
+        extra.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(extra, target_is_directory=True)
+        with mock.patch.dict("os.environ", {"HOME": str(self.root)}):
+            entries = collector.parse_additional_dirs(json.dumps([
+                {"provider": "codex", "path": str(self.codex), "isAPIOnly": True},
+                {"provider": "codex", "path": "~/alias"},
+                {"provider": "codex", "path": str(extra)},
+                {"provider": "claude", "path": str(extra)},
+                {"provider": "gemini", "path": "~/future directory"},
+            ]))
+            paths = collector.additional_home_paths(defaults, entries)
+            self.assertEqual(paths, {"codex": [(extra.resolve(), False)], "claude": [(extra.resolve(), False)],
+                                     "gemini": [((self.root / "future directory").resolve(), False)]})
+            with self.assertRaises(ValueError):
+                collector.additional_home_paths(defaults, entries + [dict(provider="codex", path="~/alias", isAPIOnly=True)])
+        for invalid in ("null", "{}", "[42]", "[", json.dumps([{"provider": "unknown", "path": "/ok"}]),
+                        json.dumps([{"provider": "codex", "path": "relative"}]),
+                        json.dumps([{"provider": "codex", "path": "~/a\nb"}]),
+                        json.dumps([{"provider": "codex", "path": "/ok", "isAPIOnly": 1}]),
+                        json.dumps([{"provider": "claude", "path": "/ok", "isAPIOnly": True}]),
+                        json.dumps([{"provider": "gemini", "path": "/ok", "other": 1}]),
+                        json.dumps([{"provider": "gemini", "path": "/ok"}] * 65)):
+            with self.subTest(invalid=invalid[:50]), self.assertRaises(ValueError):
+                collector.parse_additional_dirs(invalid)
+
+    def test_custom_directories_collect_all_tools_with_primary_only_subscription_evidence(self):
+        primary_gemini = self.root / "primary-gemini"
+        extra_codex = self.root / "arbitrary OAuth directory"
+        extra_claude = self.root / "additional Claude"
+        extra_gemini = self.root / "additional Gemini"
+        primary_id, extra_id = "main-thread", "secondary-thread"
+        self.write([row("session_meta", dict(id=primary_id, model_provider="openai")),
+                    row("turn_context", dict(turn_id=primary_id, model="primary")), codex_request("shared", 60, turn_id=primary_id),
+                    codex_receipt(12)])
+        self.write([row("session_meta", dict(id=extra_id, model_provider="openai")),
+                    row("turn_context", dict(turn_id=extra_id, model="secondary")), codex_request("extra", 50, turn_id=extra_id),
+                    codex_receipt(92), codex_request("shared", 700, turn_id=extra_id)], extra_codex / "archived_sessions/a.jsonl")
+        self.write([claude_message(7)], self.claude / "projects/a.jsonl")
+        claude_rows = [claude_message(500)]
+        for mode in ("api", "oauth", "unknown"):
+            item = claude_message(12)
+            item["message"]["id"] = "other-" + mode
+            if mode != "unknown":
+                item["auth"] = mode
+            claude_rows.append(item)
+        self.write(claude_rows, extra_claude / "projects/other.jsonl")
+
+        def signal(home, cid, plan, percent):
+            account = collector.digest("gemini-account", plan)
+            self.write([dict(type="codexbar_signal", event="statusline", timestamp=NOW, auth="oauth", planTier=plan,
+                             account=account, session=collector.digest("gemini-session", cid),
+                             rateLimits={"seven_day": {"used_percentage": percent, "resets_at": int(dt.datetime.now().timestamp()) + 86400}})],
+                       home / "codexbar-usage/signals" / (NOW[:10] + ".jsonl"))
+
+        def transcript(home, cid, count, explicit=True):
+            item = dict(type="PLANNER_RESPONSE", step_index=4, created_at=NOW, model="gemini-model", input_tokens=count)
+            if explicit:
+                item["auth"] = "oauth"
+            self.write([item], home / "brain" / cid / ".system_generated/logs/transcript.jsonl")
+
+        signal(primary_gemini, primary_id, "primary-plan", 18)
+        signal(extra_gemini, extra_id, "other-plan", 96)
+        transcript(primary_gemini, primary_id, 40)
+        transcript(extra_gemini, primary_id, 900)
+        owners = extra_gemini / "cache/statusline_v2_cache.json"
+        owners.parent.mkdir()
+        owners.write_text(json.dumps({"owners": {extra_id: "other@example.invalid"}}))
+        transcript(extra_gemini, extra_id, 80, explicit=False)
+        transcript(extra_gemini, "no-evidence", 9, explicit=False)
+        dirs = [dict(provider=provider, path=str(path)) for provider, path in
+                (("codex", extra_codex), ("claude", extra_claude), ("gemini", extra_gemini))]
+        command = [sys.executable, "-B", collector.__file__, "collect", "--state-dir", str(self.db.directory),
+                   "--codex-home", str(self.codex), "--claude-home", str(self.claude), "--gemini-home", str(primary_gemini),
+                   "--providers", "codex,claude,gemini", "--additional-dirs", json.dumps(dirs)]
+        result = json.loads(subprocess.check_output(command))
+        usage = [r for r in result["records"] if r["kind"] == "usage"]
+        self.assertCountEqual([(r["auth"], r["input"], r["subscriptionEligible"]) for r in usage if r["provider"] == "codex"],
+                              [("oauth", 60, True), ("oauth", 50, False)])
+        self.assertCountEqual([(r["auth"], r["output"], r["subscriptionEligible"]) for r in usage if r["provider"] == "claude"],
+                              [("oauth", 7, True), ("api", 12, False), ("oauth", 12, False), ("unknown", 12, False)])
+        self.assertCountEqual([(r["input"], r["auth"], r["subscriptionEligible"], r.get("accountKey"))
+                               for r in usage if r["provider"] == "gemini"],
+                              [(40, "oauth", True, collector.digest("gemini-account", "primary-plan")),
+                               (80, "oauth", False, None), (9, "unknown", False, None)])
+        self.assertEqual(result["geminiPlan"], "primary-plan")
+        self.assertEqual({q["provider"]: q["windows"][0]["usedPercent"] for q in result["quotas"]}, {"codex": 12, "gemini": 18})
+        self.assertNotIn(str(self.root), json.dumps(result))
+        previous = (result["epoch"], result["cursor"])
+        second = json.loads(subprocess.check_output(command))
+        self.assertEqual((second["epoch"], second["cursor"]), previous)
+
+    def test_directory_role_replay_preserves_ids_and_prefers_primary_in_both_orders(self):
+        extra = self.root / "other-home"
+        self.write([row("session_meta", dict(id="secondary")), codex_request("promoted", 190), codex_request("changes", 10)],
+                   extra / "sessions/secondary.jsonl")
+        def collect(role):
+            dirs = [] if role is None else [dict(provider="codex", path=str(extra), isAPIOnly=role)]
+            collector.Collector(self.db, self.codex, self.claude, ["codex"], additional_dirs=dirs).collect()
+            return {r["id"]: (r["input"], r["auth"], r["subscriptionEligible"]) for r in self.records()}
+        promoted = collector.digest("codex", "usage", "promoted")
+        changes = collector.digest("codex", "usage", "changes")
+        self.assertEqual(collect(True), {promoted: (190, "api", False), changes: (10, "api", False)})
+        epoch = self.db.get("epoch")
+        self.write([row("session_meta", dict(id="primary", auth_mode="chatgpt")), codex_request("promoted", 18)])
+        self.assertEqual(collect(False), {promoted: (18, "oauth", True), changes: (10, "unknown", False)})
+        self.assertEqual(collect(True), {promoted: (18, "oauth", True), changes: (10, "api", False)})
+        self.write([codex_request("after-removal", 99)], extra / "sessions/secondary.jsonl", append=True)
+        self.assertEqual(collect(None), {promoted: (18, "oauth", True), changes: (10, "api", False)})
+        self.assertEqual(self.db.get("epoch"), epoch)
+
+    def test_legacy_api_directory_checkpoint_replays_with_explicit_extra_role(self):
+        extra = self.root / "legacy-home"
+        path = self.write([row("session_meta", dict(id="old")), codex_request("old-api", 88)], extra / "sessions/old.jsonl")
+        col = collector.Collector(self.db, self.codex, self.claude, ["codex"])
+        col.scan_file(path, "codex", api_home=True)
+        old = self.records()[0]
+        old.pop("subscriptionEligible")
+        self.db.connection.execute("UPDATE records SET payload=? WHERE id=?", (collector.encode(old), old["id"]))
+        self.db.connection.commit()
+        epoch, cursor = self.db.get("epoch"), int(self.db.get("revision"))
+        dirs = [dict(provider="codex", path=str(extra), isAPIOnly=True)]
+        collector.Collector(self.db, self.codex, self.claude, ["codex"], additional_dirs=dirs).collect()
+        delta = self.db.export(epoch, cursor, 100)
+        self.assertFalse(delta["reset"])
+        self.assertEqual(delta["records"], [dict(old, subscriptionEligible=False)])
+
     def test_delayed_codex_responses_keep_turn_identity_and_model(self):
         self.write([
             row("session_meta", {"id": "s", "model_provider": "openai"}),

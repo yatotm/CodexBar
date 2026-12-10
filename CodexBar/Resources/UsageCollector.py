@@ -42,6 +42,56 @@ def parse_providers(raw):
     return seen
 
 
+def parse_additional_dirs(raw):
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > 128 * 1024:
+        raise ValueError("附加数据目录配置过大或格式无效")
+    try:
+        entries = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError("附加数据目录需要 JSON 数组") from None
+    return validate_additional_dirs(entries)
+
+
+def validate_additional_dirs(entries):
+    if not isinstance(entries, (tuple, list)) or len(entries) > 64:
+        raise ValueError("附加数据目录需要最多 64 项的列表")
+    checked = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.keys() - {"provider", "path", "isAPIOnly"}:
+            raise ValueError("附加数据目录字段无效")
+        provider, path = entry.get("provider"), entry.get("path")
+        api_only = entry.get("isAPIOnly", False)
+        if provider not in VALID_PROVIDERS or type(api_only) is not bool or (api_only and provider != "codex"):
+            raise ValueError("附加数据目录的渠道或身份无效")
+        if (not isinstance(path, str) or not path.startswith(("/", "~/")) or len(path) > 1024
+                or any(ord(c) < 32 or ord(c) == 127 for c in path)):
+            raise ValueError("附加数据目录需要使用绝对路径或 ~/ 开头的路径")
+        checked.append(dict(provider=provider, path=path, isAPIOnly=api_only))
+    return checked
+
+
+def additional_home_paths(primaries, entries):
+    result = {provider: [] for provider in VALID_PROVIDERS}
+    seen = {provider: {} for provider in VALID_PROVIDERS}
+    for entry in validate_additional_dirs(entries):
+        provider = entry["provider"]
+        try:
+            path = pathlib.Path(entry["path"]).expanduser().resolve()
+            primary = pathlib.Path(primaries[provider]).expanduser().resolve()
+        except (RuntimeError, ValueError, OSError):
+            raise ValueError("附加数据目录无法解析") from None
+        if path == primary:
+            continue
+        api_only = entry["isAPIOnly"]
+        if path in seen[provider]:
+            if seen[provider][path] != api_only:
+                raise ValueError("同一 Codex 目录设置了冲突的登录方式")
+            continue
+        seen[provider][path] = api_only
+        result[provider].append((path, api_only))
+    return result
+
+
 def digest(*parts):
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
@@ -127,7 +177,7 @@ def codex_authentication_type(home):
     return "unknown"
 
 
-def gemini_authentication_type(home):
+def gemini_authentication_type(home, legacy_default=True):
     path = home / "settings.json"
     if path.is_symlink():
         return "unknown"
@@ -139,10 +189,35 @@ def gemini_authentication_type(home):
                 value = json.loads(data)
                 if isinstance(value, dict) and value.get("modelProvider") == "gemini":
                     return "api"
-        if (home / "brain").is_dir() or (home / "installation_id").is_file() or path.is_file():
+        if legacy_default and ((home / "brain").is_dir() or (home / "installation_id").is_file() or path.is_file()):
             return "oauth"
     except (OSError, ValueError, AttributeError):
         pass
+    return "unknown"
+
+
+def logged_auth(value):
+    if value in ("api", "apikey", "apiKey", "api_key"):
+        return "api"
+    if value in ("oauth", "claude.ai"):
+        return "oauth"
+    return None
+
+
+def claude_record_auth(row, is_extra):
+    mode = logged_auth(row.get("auth")) or logged_auth(row.get("auth_mode")) or logged_auth(row.get("authMethod"))
+    if mode:
+        return mode
+    if not is_extra:
+        return "oauth"
+    limits = row.get("rateLimits", row.get("rate_limits"))
+    if isinstance(limits, dict):
+        for key in ("five_hour", "seven_day"):
+            window = limits.get(key)
+            if isinstance(window, dict):
+                used = window.get("used_percentage", window.get("used_percent", window.get("utilization")))
+                if type(used) in (float, int) and 0 <= used <= 100:
+                    return "oauth"
     return "unknown"
 
 
@@ -225,7 +300,7 @@ def load_gemini_metadata(home):
     return result
 
 
-def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None, spans_out=None):
+def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None, spans_out=None, session_evidence_only=False):
     home = gemini_home.expanduser()
     cid_owners = {}
     session_owners = {}
@@ -263,9 +338,11 @@ def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None, sp
                 conn.close()
 
     cache_path = home / "cache/statusline_v2_cache.json"
-    if cache_path.is_file() and not cache_path.is_symlink():
+    if cache_path.is_file() and not cache_path.is_symlink() and not cache_path.parent.is_symlink():
         try:
-            raw_cache = json.loads(cache_path.read_bytes()[:8 * 1024 * 1024])
+            with cache_path.open("rb") as stream:
+                raw = stream.read(8 * 1024 * 1024 + 1)
+            raw_cache = json.loads(raw) if len(raw) <= 8 * 1024 * 1024 else {}
             owners = raw_cache.get("owners") if isinstance(raw_cache, dict) else None
             if isinstance(owners, dict):
                 for cid, raw_email in owners.items():
@@ -278,9 +355,11 @@ def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None, sp
             pass
 
     live_path = home / "codexbar-usage/live-state.json"
-    if live_path.is_file() and not live_path.is_symlink():
+    if live_path.is_file() and not live_path.is_symlink() and not live_path.parent.is_symlink():
         try:
-            live_data = json.loads(live_path.read_text())
+            with live_path.open("rb") as stream:
+                raw = stream.read(8 * 1024 * 1024 + 1)
+            live_data = json.loads(raw) if len(raw) <= 8 * 1024 * 1024 else {}
             if isinstance(live_data, dict):
                 live_acc = live_data.get("activeAccount")
                 if isinstance(live_acc, str) and re.fullmatch(r"[0-9a-f]{64}", live_acc):
@@ -299,7 +378,7 @@ def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None, sp
     signals_dir = home / "codexbar-usage/signals"
     latest_sig_ts = 0.0
     latest_sig_acc = None
-    if signals_dir.is_dir() and not signals_dir.is_symlink():
+    if not session_evidence_only and signals_dir.is_dir() and not signals_dir.is_symlink() and not signals_dir.parent.is_symlink():
         for sig_path in sorted(signals_dir.glob("*.jsonl"), reverse=True)[:75]:
             if sig_path.is_symlink():
                 continue
@@ -344,7 +423,7 @@ def load_gemini_account_context(gemini_home, meta_map=None, ledger_path=None, sp
     if not active_account and latest_sig_acc:
         active_account = latest_sig_acc
 
-    if not active_account and cid_owners:
+    if not session_evidence_only and not active_account and cid_owners:
         best_mtime = 0.0
         brain_dir = home / "brain"
         for cid, acc in cid_owners.items():
@@ -533,6 +612,7 @@ class Database:
                 payload TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS records_revision ON records(revision);
             CREATE INDEX IF NOT EXISTS records_day ON records(day);
+            CREATE TABLE IF NOT EXISTS record_homes(id TEXT PRIMARY KEY, home TEXT NOT NULL, auth_fallback INTEGER NOT NULL) WITHOUT ROWID;
         """)
         self.connection.execute("INSERT OR IGNORE INTO meta VALUES ('epoch', ?)", (str(uuid.uuid4()),))
         self.connection.execute("INSERT OR IGNORE INTO meta VALUES ('revision', '0')")
@@ -546,25 +626,38 @@ class Database:
     def set(self, key, value):
         self.connection.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, str(value)))
 
-    def put(self, record, fallback_auth=False):
-        old = self.connection.execute("SELECT payload FROM records WHERE id=?", (record["id"],)).fetchone()
-        if old:
-            previous = json.loads(old[0])
-            if record["provider"] == "codex":
-                activity = record["kind"] == "activity"
-                if activity and record["observedAt"] < previous["observedAt"]:
-                    return
-                same_event = not activity or record["observedAt"] == previous["observedAt"]
-                if same_event:
-                    for key in ("model", "project"):
-                        if record[key] in ("", "unknown", "未知") and previous[key] not in ("", "unknown", "未知"):
-                            record[key] = previous[key]
-                if same_event and previous["auth"] != "unknown" and (fallback_auth or record["auth"] == "unknown"):
-                    if fallback_auth and record["auth"] != previous["auth"]:
-                        for key in ("session", "model", "project"):
-                            record[key] = previous[key]
-                    record["auth"] = previous["auth"]
-            # 流式响应可能多次落盘, 同一请求的各计数只保留最大值
+    def put(self, record, fallback_auth=False, home_key=None):
+        old = self.connection.execute("SELECT r.payload,h.home,h.auth_fallback FROM records r "
+                                      "LEFT JOIN record_homes h ON h.id=r.id WHERE r.id=?", (record["id"],)).fetchone()
+        previous = json.loads(old[0]) if old else None
+        eligible = record.get("subscriptionEligible")
+        if previous and record["kind"] == "activity" and previous["observedAt"] > record["observedAt"]:
+            return
+        same_event = previous and (record["kind"] != "activity" or record["observedAt"] == previous["observedAt"])
+        prior_eligible = previous.get("subscriptionEligible") if previous else None
+        if same_event and eligible is None and prior_eligible is not None:
+            eligible = record["subscriptionEligible"] = prior_eligible
+        if eligible is False:
+            record.pop("accountKey", None)
+        # 跨目录副本由主目录定价, 使用同一份观察的身份与计数. 同一目录显式更换角色后重新归属
+        if same_event and eligible is False and prior_eligible is True and (not home_key or home_key != old[1]):
+            return
+        if same_event and (eligible == prior_eligible or (prior_eligible is None and eligible is True)):
+            prior_fallback = bool(old[2])
+            same_home = home_key and home_key == old[1]
+            # 移除本目录 API 专用标记后旧推断失效, 其他目录的无凭据副本不能消除已有证据
+            keep_auth = (fallback_auth and not prior_fallback) or (record["auth"] == "unknown" and not (prior_fallback and same_home))
+            if previous["auth"] != "unknown" and keep_auth:
+                if record["auth"] != previous["auth"] and (fallback_auth or not same_home):
+                    for key in ("session", "model", "project"):
+                        record[key] = previous[key]
+                record["auth"] = previous["auth"]
+                fallback_auth = prior_fallback
+                home_key = old[1] or home_key
+            for key in ("model", "project"):
+                if record[key] in ("", "unknown", "未知") and previous[key] not in ("", "unknown", "未知"):
+                    record[key] = previous[key]
+            # 同一目录的流式响应可能多次落盘, 各计数只保留最大值
             for key in COUNTERS:
                 record[key] = max(record[key], previous.get(key, 0))
             merged_cw1h = min(max(record.get("cacheWrite1h", 0), previous.get("cacheWrite1h", 0)), record["cacheWrite"])
@@ -575,8 +668,10 @@ class Database:
             if record["kind"] != "activity":
                 record["observedAt"] = min(record["observedAt"], previous["observedAt"])
                 record["day"] = previous["day"]
-            if record == previous:
-                return
+        if home_key and (not old or old[1:] != (home_key, int(fallback_auth))):
+            self.connection.execute("INSERT OR REPLACE INTO record_homes VALUES(?,?,?)", (record["id"], home_key, int(fallback_auth)))
+        if record == previous:
+            return
         revision = int(self.get("revision")) + 1
         self.set("revision", revision)
         self.connection.execute("INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)",
@@ -616,7 +711,7 @@ class Database:
 
 
 class Collector:
-    def __init__(self, database, codex_home, claude_home, providers, budget=20, gemini_home=None, codex_api_homes=()):
+    def __init__(self, database, codex_home, claude_home, providers, budget=20, gemini_home=None, codex_api_homes=(), additional_dirs=()):
         self.db = database
         self.codex_home = codex_home
         self.claude_home = claude_home
@@ -627,18 +722,14 @@ class Collector:
         self.deadline = time.monotonic() + budget
         self.cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=RETENTION_DAYS)
         self.warnings = set()
-        self.codex_api_homes = []
-        seen_homes = {codex_home.absolute()}
-        for home in (codex_home, *codex_api_homes):
-            try:
-                normalized = home.expanduser().resolve()
-            except (OSError, RuntimeError, ValueError):
-                self.warnings.add("部分 Codex 会话目录无法访问")
-                continue
-            if home != codex_home and normalized not in seen_homes:
-                self.codex_api_homes.append(normalized)
-            seen_homes.add(normalized)
+        self.primary_homes = dict(codex=codex_home, claude=claude_home, gemini=self.gemini_home)
+        legacy = [dict(provider="codex", path=str(home.expanduser().absolute()), isAPIOnly=True) for home in codex_api_homes]
+        self.extra_homes = additional_home_paths(self.primary_homes, [*additional_dirs, *legacy])
+        self.codex_api_homes = [path for path, api_only in self.extra_homes["codex"] if api_only]
         self.scan_complete = True
+        self.is_extra = False
+        self.home_key = None
+        self.track_home_role = False
         self.quotas = {q["provider"]: q for q in json.loads(database.get("quotas", "[]"))}
         self.gemini_session_owners = {}
         self.gemini_account_spans = []
@@ -656,7 +747,8 @@ class Collector:
                        "model": context.get("model", "未知"), "project": context.get("project", "未知"),
                        "kind": kind, "state": "", "observedAt": date.timestamp()})
         record.update(values)
-        if context["provider"] == "gemini" and kind == "usage":
+        record["subscriptionEligible"] = not self.is_extra
+        if context["provider"] == "gemini" and kind == "usage" and not self.is_extra:
             account = resolve_gemini_record_account(
                 record["session"],
                 record["observedAt"],
@@ -668,13 +760,15 @@ class Collector:
             )
             if account and record["auth"] == "oauth":
                 record["accountKey"] = account
-        self.db.put(record, fallback_auth=context.get("apiFallback", False))
+        self.db.put(record, fallback_auth=context.get("apiFallback", False), home_key=self.home_key)
         pending = context.get("pending")
         if pending is not None and record["auth"] == "unknown":
             pending.append([record["id"], record["observedAt"], kind])
             del pending[:-64]
 
     def observe_quota(self, provider, windows, observed_at):
+        if self.is_extra:
+            return
         sanitized = []
         for name, window in windows.items():
             if not isinstance(window, dict):
@@ -720,9 +814,10 @@ class Collector:
                     row = self.db.connection.execute("SELECT payload FROM records WHERE id=?", (identity,)).fetchone()
                     if row:
                         record = json.loads(row[0])
-                        if record["auth"] == "unknown" and record["observedAt"] == at:
+                        if (record["auth"] == "unknown" and record["observedAt"] == at
+                                and record.get("subscriptionEligible", True) == (not self.is_extra)):
                             record["auth"] = "oauth"
-                            self.db.put(record)
+                            self.db.put(record, home_key=self.home_key)
                 actual["auth"] = "oauth"
                 if key and scope.get("origin") == actual.get("origin") and scope.get("auth") != "api":
                     scope["auth"] = "oauth"
@@ -811,11 +906,11 @@ class Collector:
         session = row.get("sessionId", row.get("session_id"))
         if session:
             state["session"] = digest("claude-session", session)
-        state["auth"] = "oauth"
+        state["auth"] = claude_record_auth(row, self.is_extra)
         if isinstance(row.get("cwd"), str):
             state["project"] = text(pathlib.PurePath(row["cwd"]).name)
         typ = row.get("type")
-        if date and isinstance(row.get("rate_limits"), dict):
+        if date and state["auth"] == "oauth" and isinstance(row.get("rate_limits"), dict):
             self.observe_quota("claude", row["rate_limits"], date.timestamp())
         message = row.get("message")
         identity = row.get("uuid")
@@ -851,7 +946,7 @@ class Collector:
         session = row.get("session", "")
         if not isinstance(session, str) or len(session) != 64 or not date:
             return
-        state.update(session=session, auth="oauth", project=text(row.get("project")) or "未知",
+        state.update(session=session, auth=claude_record_auth(row, self.is_extra), project=text(row.get("project")) or "未知",
                      model=text(row.get("model")) or "未知")
         event = row.get("event")
         states = {"UserPromptSubmit": "running", "PreToolUse": "running", "PostToolUse": "running",
@@ -860,7 +955,7 @@ class Collector:
             self.emit(state, "activity", session, date, state=states[event])
         if event == "PermissionRequest" and isinstance(row.get("id"), str):
             self.emit(state, "permission", row["id"], date, permissions=1)
-        if event == "statusline" and isinstance(row.get("rateLimits"), dict):
+        if event == "statusline" and state["auth"] == "oauth" and isinstance(row.get("rateLimits"), dict):
             self.observe_quota("claude", row["rateLimits"], date.timestamp())
 
     def gemini(self, row, state, date):
@@ -871,7 +966,10 @@ class Collector:
         meta = self.gemini_meta.get(cid, {})
         if cid:
             state["session"] = digest("gemini-session", cid)
-        state["auth"] = state.get("auth") or self.gemini_auth
+        recorded_auth = logged_auth(row.get("auth")) or logged_auth(row.get("auth_mode"))
+        state["auth"] = recorded_auth or self.gemini_auth
+        if state["auth"] == "unknown" and self.gemini_session_owners.get(state["session"]):
+            state["auth"] = "oauth"
         if meta.get("project"):
             state["project"] = meta["project"]
         if meta.get("subagent") and not state.get("subagentEmitted") and date:
@@ -935,18 +1033,21 @@ class Collector:
             and sig_account != active_acc
         )
         plan = text(row.get("planTier"), 40)
-        if plan and not is_foreign_account:
+        if plan and auth == "oauth" and not self.is_extra and not is_foreign_account:
             self.db.set("geminiPlan", plan)
         activity_state = row.get("activityState")
         if activity_state in ("running", "waiting", "completed", "ended"):
             self.emit(state, "activity", session, date, state=activity_state)
-        if not is_foreign_account and (not active_acc or sig_account == active_acc) and row.get("event") == "statusline" and isinstance(row.get("rateLimits"), dict):
+        if auth == "oauth" and not is_foreign_account and (not active_acc or sig_account == active_acc) and row.get("event") == "statusline" and isinstance(row.get("rateLimits"), dict):
             self.observe_quota("gemini", row["rateLimits"], date.timestamp())
 
     def scan_file(self, path, provider, cid="", api_home=False):
         identity = digest(str(path))
         # 新采集器回读保留期内的原始证据, 文件匿名会话仍使用原路径摘要
         checkpoint = digest("codex-usage-auth-v1", str(path), api_home) if provider == "codex" else identity
+        if self.track_home_role:
+            checkpoint = digest("usage-home-role-v1", provider, str(path))
+        role = "api" if api_home else "extra" if self.is_extra else "primary"
         stat = None
         inode = ""
         try:
@@ -956,6 +1057,9 @@ class Collector:
             saved = self.db.connection.execute("SELECT inode, offset, prefix, state FROM files WHERE id=?", (checkpoint,)).fetchone()
             inode = str(stat.st_dev) + ":" + str(stat.st_ino)
             previous_state = json.loads(saved[3]) if saved else {}
+            if self.track_home_role and previous_state.get("homeRole") != role:
+                saved = None
+                previous_state = {}
             needs_cw1h = (
                 provider == "claude" and not cid and path.parent.name != "signals"
                 and not previous_state.get("cw1hScanned") and stat.st_mtime >= time.time() - 75 * 86400
@@ -967,6 +1071,8 @@ class Collector:
                 continuing = not needs_cw1h and saved and saved[0] == inode and saved[1] < stat.st_size and saved[2] == prefix
                 offset = saved[1] if continuing else 0
                 state = previous_state if continuing else {"provider": provider, "session": identity, "file": digest(provider, path.stem), "model": "未知"}
+                if self.track_home_role:
+                    state["homeRole"] = role
                 if api_home:
                     state["apiHome"] = True
                 if cid:
@@ -986,25 +1092,10 @@ class Collector:
                         break
                     if not line:
                         break
-                    if provider == "codex" and (state.get("discardOversize") or len(line) > MAX_LINE):
+                    if state.get("discardOversize") or len(line) > MAX_LINE:
                         if len(line) > MAX_LINE:
                             self.warnings.add("部分超大日志行已跳过")
                         state["discardOversize"] = not line.endswith(b"\n")
-                        continue
-                    if len(line) > MAX_LINE:
-                        try:
-                            while line and not line.endswith(b"\n"):
-                                line = stream.readline(MAX_LINE + 1)
-                        except OSError:
-                            hit_stale_io_error = time.time() - stat.st_mtime >= 600
-                            if not hit_stale_io_error:
-                                stream.seek(position)
-                                self.warnings.add("部分日志文件无法读取, 下次刷新重试")
-                            break
-                        if not line:
-                            stream.seek(position)
-                            break
-                        self.warnings.add("部分超大日志行已跳过")
                         continue
                     if not line.endswith(b"\n"):
                         stream.seek(position)
@@ -1025,7 +1116,7 @@ class Collector:
                 offset = stat.st_size if hit_stale_io_error else stream.tell()
                 if time.monotonic() >= self.deadline and offset < stat.st_size:
                     self.scan_complete = False
-                if provider == "claude" and offset >= stat.st_size:
+                if provider == "claude":
                     state["cw1hScanned"] = True
                 state["mtimeNs"] = stat.st_mtime_ns
                 try:
@@ -1039,6 +1130,8 @@ class Collector:
             if stat is not None and isinstance(exc, OSError) and time.time() - stat.st_mtime >= 600:
                 fallback_state = {"provider": provider, "session": identity, "file": digest(provider, path.stem),
                                   "model": "未知", "mtimeNs": stat.st_mtime_ns}
+                if self.track_home_role:
+                    fallback_state["homeRole"] = role
                 self.db.connection.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?)",
                                            (checkpoint, inode, stat.st_size, "", encode(fallback_state)))
             else:
@@ -1047,115 +1140,142 @@ class Collector:
     def scan_root(self, root, provider, api_home=False):
         if not root.is_dir() or root.is_symlink():
             return
-        cursor_key = "codexAuthWalk." + digest(str(root), api_home)
-        start = int(self.db.get(cursor_key, "0")) if provider == "codex" else 0
+        if self.track_home_role:
+            cursor_key = "usageHomeWalk." + digest(provider, str(root), self.is_extra, api_home)
+        else:
+            cursor_key = "codexAuthWalk." + digest(str(root), api_home) if provider == "codex" else None
+        start = int(self.db.get(cursor_key, "0")) if cursor_key else 0
         index = 0
 
         def directory_error(error):
             self.warnings.add("部分日志目录无法访问, 统计可能不完整")
 
+        def pause():
+            if cursor_key and index >= start:
+                self.db.set(cursor_key, index)
+            self.scan_complete = False
+            self.warnings.add("首次或增量扫描尚未完成, 下次刷新继续")
+
         for directory, directories, files in os.walk(root, followlinks=False, onerror=directory_error):
-            if time.monotonic() >= self.deadline:
-                if provider == "codex" and index >= start:
-                    self.db.set(cursor_key, index)
-                self.scan_complete = False
+            if index >= start and time.monotonic() >= self.deadline:
+                pause()
                 return
             directories[:] = sorted((d for d in directories if not pathlib.Path(directory, d).is_symlink()), reverse=True)
             for name in sorted(files, reverse=True):
                 if not name.endswith(".jsonl"):
                     continue
-                if index >= start and time.monotonic() >= self.deadline:
-                    if provider == "codex":
-                        self.db.set(cursor_key, index)
-                    self.scan_complete = False
-                    self.warnings.add("首次或增量扫描尚未完成, 下次刷新继续")
-                    return
                 if index >= start:
+                    if time.monotonic() >= self.deadline:
+                        pause()
+                        return
                     self.scan_file(pathlib.Path(directory, name), provider, api_home=api_home)
-                    if provider == "codex" and time.monotonic() >= self.deadline:
-                        self.db.set(cursor_key, index)
-                        self.scan_complete = False
+                    if time.monotonic() >= self.deadline:
+                        pause()
                         return
                 index += 1
-        if provider == "codex" and start:
+        if start:
             self.db.set(cursor_key, 0)
 
-    def collect(self):
-        signal_roots = []
-        roots = []
-        if "codex" in self.providers:
-            for home in (self.codex_home, *self.codex_api_homes):
-                roots.extend((home / subdir, "codex", home != self.codex_home) for subdir in ("sessions", "archived_sessions"))
-        if "claude" in self.providers:
-            signal_roots.append((self.claude_home / "codexbar-usage/signals", "claude", False))
-            roots.append((self.claude_home / "projects", "claude", False))
-            if not (self.claude_home / "projects").exists():
-                self.warnings.add("未找到 Claude 会话目录, 请检查来源路径")
-        if "gemini" in self.providers:
-            self.gemini_meta = load_gemini_metadata(self.gemini_home)
-            spans = []
-            self.gemini_active_account, _, self.gemini_session_owners, self.gemini_known_accounts = load_gemini_account_context(
-                self.gemini_home, self.gemini_meta, self.db.directory / GeminiValuationLedger.filename, spans_out=spans
-            )
-            self.gemini_account_spans = spans
-
-            auth = gemini_authentication_type(self.gemini_home)
-            self.gemini_auth = auth if auth != "unknown" else "oauth"
-            signal_roots.append((self.gemini_home / "codexbar-usage/signals", "gemini", False))
-            if not (self.gemini_home / "brain").exists() and not (self.gemini_home / "codexbar-usage/signals").exists():
-                self.warnings.add("未找到 Gemini (agy) 会话目录, 请检查来源路径")
-        existing = []
-        for root, provider, api_home in signal_roots + roots:
-            try:
-                if root.is_dir() and not root.is_symlink():
-                    existing.append((root, provider, api_home))
-            except (OSError, ValueError, RuntimeError):
-                self.scan_complete = False
-                self.warnings.add("部分日志目录无法访问, 统计可能不完整")
-        roots = existing
-        if "codex" in self.providers:
-            found = {root.parent for root, provider, _ in roots if provider == "codex"}
-            if not found:
-                self.warnings.add("未找到 Codex 会话目录, 请检查来源路径")
-            elif any(home not in found for home in (self.codex_home, *self.codex_api_homes)):
-                self.warnings.add("部分 Codex 会话目录未找到, 请检查来源路径")
-        try:
-            self.db.connection.execute("BEGIN IMMEDIATE")
-            if "gemini" in self.providers:
+    def collect_home(self, provider, home, api_only):
+        if not self.is_extra:
+            key = "primaryHome." + provider
+            previous = self.db.get(key)
+            if previous != self.home_key:
+                if previous is not None:
+                    self.quotas.pop(provider, None)
+                    if provider == "gemini":
+                        self.db.set("geminiPlan", "")
+                self.db.set(key, self.home_key)
+        if provider == "codex":
+            directories = (home / "sessions", home / "archived_sessions")
+        elif provider == "claude":
+            directories = (home / "codexbar-usage/signals", home / "projects")
+            if not self.is_extra:
+                self.read_claude_quota_cache()
+        else:
+            self.gemini_meta = load_gemini_metadata(home)
+            self.gemini_auth = gemini_authentication_type(home, legacy_default=not self.is_extra)
+            if self.is_extra:
+                # 附加目录只核对会话自己的账号线索, 不使用主目录的套餐时间线推断归属
+                _, _, self.gemini_session_owners, _ = load_gemini_account_context(home, self.gemini_meta, session_evidence_only=True)
+            else:
+                if self.gemini_auth == "unknown":
+                    self.gemini_auth = "oauth"
+                self.gemini_account_spans = []
+                self.gemini_active_account, _, self.gemini_session_owners, self.gemini_known_accounts = load_gemini_account_context(
+                    home, self.gemini_meta, self.db.directory / GeminiValuationLedger.filename, spans_out=self.gemini_account_spans
+                )
                 if self.db.get("geminiActiveAccount") != (self.gemini_active_account or ""):
                     self.quotas.pop("gemini", None)
                     self.db.set("geminiPlan", "")
                 self.db.set("geminiActiveAccount", self.gemini_active_account or "")
                 self.backfill_gemini_owners()
-            if "claude" in self.providers:
-                self.read_claude_quota_cache()
-            deadline = self.deadline
-            scan_end = deadline - (min(0.25, max(0, deadline - time.monotonic()) / 10) if "codex" in self.providers else 0)
-            for index, (root, provider, api_home) in enumerate(roots):
-                # 每个目录都有扫描机会, 尚未用完的预算留给后面的目录
+            directories = (home / "codexbar-usage/signals", home / "brain")
+        roots = [root for root in directories if root.is_dir() and not root.is_symlink() and (root.parent == home or not root.parent.is_symlink())]
+        if not roots:
+            name = {"codex": "Codex", "claude": "Claude", "gemini": "Gemini (agy)"}[provider]
+            self.warnings.add(f"未找到 {name} 会话目录, 请检查来源路径")
+            return
+        deadline = self.deadline
+        try:
+            for index, root in enumerate(roots):
                 now = time.monotonic()
-                remaining = len(roots) - index + int("gemini" in self.providers)
-                self.deadline = now + max(0, scan_end - now) / remaining
+                self.deadline = now + max(0, deadline - now) / (len(roots) - index)
+                if provider == "gemini" and root.name == "brain":
+                    self.collect_gemini_brains(root)
+                else:
+                    self.scan_root(root, provider, api_home=api_only)
+        finally:
+            self.deadline = deadline
+
+    def collect(self):
+        profiles = []
+        for provider in self.providers:
+            profiles.append((provider, self.primary_homes[provider], False, False))
+            profiles.extend((provider, path, api_only, True) for path, api_only in self.extra_homes[provider])
+        deadline = self.deadline
+        try:
+            self.db.connection.execute("BEGIN IMMEDIATE")
+            tracked = set()
+            for provider in self.providers:
+                key = "additionalHomeTracking." + provider
+                if self.extra_homes[provider] and not self.db.get(key):
+                    self.db.set(key, "1")
+                if self.db.get(key):
+                    tracked.add(provider)
+            scan_end = deadline - (min(0.25, max(0, deadline - time.monotonic()) / 10) if "codex" in self.providers else 0)
+            for index, (provider, home, api_only, extra) in enumerate(profiles):
+                now = time.monotonic()
+                if now >= scan_end:
+                    self.scan_complete = False
+                    break
+                self.deadline = now + (scan_end - now) / (len(profiles) - index)
+                self.is_extra = extra
+                self.track_home_role = provider in tracked
                 try:
-                    self.scan_root(root, provider, api_home)
+                    self.home_key = digest("usage-home", provider, str(home.resolve()))
+                    self.collect_home(provider, home, api_only)
                 except (OSError, ValueError, RuntimeError):
                     self.scan_complete = False
                     self.warnings.add("部分日志目录无法访问, 统计可能不完整")
                 finally:
+                    self.home_key = None
+                    self.is_extra = False
+                    self.track_home_role = False
                     self.deadline = deadline
-            if "gemini" in self.providers:
-                self.collect_gemini_brains()
             if "codex" in self.providers:
                 self.read_shared_codex_events()
-            self.db.connection.execute("DELETE FROM records WHERE day<?", (self.cutoff.strftime("%Y-%m-%d"),))
+            expired = self.db.connection.execute("DELETE FROM records WHERE day<?", (self.cutoff.strftime("%Y-%m-%d"),))
+            if expired.rowcount:
+                self.db.connection.execute("DELETE FROM record_homes WHERE id NOT IN (SELECT id FROM records)")
             self.db.set("warnings", encode(sorted(self.warnings)))
             self.db.set("quotas", encode(list(self.quotas.values())))
             self.db.set("scanComplete", "true" if self.scan_complete else "false")
             self.db.set("collectedAt", time.time())
             self.db.connection.commit()
-            for provider_name, home in (("claude", self.claude_home), ("gemini", self.gemini_home)):
-                signals = home / "codexbar-usage/signals"
-                if provider_name in self.providers and signals.is_dir() and not signals.is_symlink():
+            for provider in self.providers:
+                signals = self.primary_homes[provider] / "codexbar-usage/signals"
+                if provider in ("claude", "gemini") and signals.is_dir() and not signals.is_symlink() and not signals.parent.is_symlink():
                     for path in signals.glob("????-??-??.jsonl"):
                         if path.stem < self.cutoff.strftime("%Y-%m-%d") and not path.is_symlink():
                             path.unlink(missing_ok=True)
@@ -1184,12 +1304,13 @@ class Collector:
         cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=70)).date().isoformat()
         deadline = min(self.deadline, time.monotonic() + 1)
         while time.monotonic() < deadline:
-            rows = self.db.connection.execute("SELECT id,payload FROM records WHERE id>? AND day>=? "
-                                              "AND payload LIKE ? ORDER BY id LIMIT 256",
-                                              (cursor, cutoff, '%"provider":"gemini"%')).fetchall()
+            rows = self.db.connection.execute("SELECT r.id,r.payload FROM records r LEFT JOIN record_homes h ON h.id=r.id "
+                                              "WHERE r.id>? AND r.day>=? AND r.payload LIKE ? AND (h.home IS NULL OR h.home=?) "
+                                              "ORDER BY r.id LIMIT 256",
+                                              (cursor, cutoff, '%"provider":"gemini"%', self.home_key)).fetchall()
             for cursor, raw in rows:
                 record = json.loads(raw)
-                if record["kind"] != "usage" or record["auth"] != "oauth":
+                if record["kind"] != "usage" or record["auth"] != "oauth" or record.get("subscriptionEligible") is False:
                     continue
                 account = resolve_gemini_record_account(
                     record["session"],
@@ -1204,7 +1325,7 @@ class Collector:
                     record.pop("accountKey", None)
                     if account:
                         record["accountKey"] = account
-                    self.db.put(record)
+                    self.db.put(record, home_key=self.home_key)
             if len(rows) < 256:
                 cursor = None
                 break
@@ -1212,8 +1333,7 @@ class Collector:
         if cursor is not None:
             self.scan_complete = False
 
-    def collect_gemini_brains(self):
-        brain_root = self.gemini_home / "brain"
+    def collect_gemini_brains(self, brain_root):
         if not brain_root.is_dir() or brain_root.is_symlink():
             return
         try:
@@ -1222,17 +1342,28 @@ class Collector:
             self.warnings.add("部分日志目录无法访问, 统计可能不完整")
             return
         entries.sort(key=lambda e: e.name, reverse=True)
-        for entry in entries:
+        cursor_key = "geminiBrainWalk." + self.home_key if self.track_home_role else None
+        start = int(self.db.get(cursor_key, "0")) if cursor_key else 0
+        for index in range(start, len(entries)):
             if time.monotonic() >= self.deadline:
+                if cursor_key:
+                    self.db.set(cursor_key, index)
                 self.scan_complete = False
                 self.warnings.add("首次或增量扫描尚未完成, 下次刷新继续")
-                break
+                return
+            entry = entries[index]
             sys_dir = pathlib.Path(entry.path) / ".system_generated"
             logs_dir = sys_dir / "logs"
             transcript = logs_dir / "transcript.jsonl"
             if sys_dir.is_symlink() or logs_dir.is_symlink() or not transcript.exists() or transcript.is_symlink():
                 continue
             self.scan_file(transcript, "gemini", cid=entry.name)
+            if cursor_key and time.monotonic() >= self.deadline:
+                self.db.set(cursor_key, index)
+                self.scan_complete = False
+                return
+        if start:
+            self.db.set(cursor_key, 0)
 
     def read_shared_codex_events(self, directory=None):
         root = directory or pathlib.Path.home() / ".local/state/codexbar-shared-codex"
@@ -1250,15 +1381,22 @@ class Collector:
                 return
             metadata = dict(connection.execute("SELECT key,value FROM history_meta"))
             home_key = metadata.get("codexHomeKey")
-            api_home = any(home_key == digest("codex-home", str(home)) for home in self.codex_api_homes)
-            if not api_home and home_key != digest("codex-home", str(self.codex_home.resolve())):
+            homes = {digest("codex-home", str(home)): (home, False, api_only) for home, api_only in self.extra_homes["codex"]}
+            primary = self.codex_home.resolve()
+            homes[digest("codex-home", str(primary))] = (primary, True, False)
+            if home_key not in homes:
                 return
+            home, eligible, api_home = homes[home_key]
             epoch = metadata.get("epoch")
             if not isinstance(epoch, str) or not re.fullmatch("[0-9a-f]{32}", epoch):
                 raise ValueError("共享事件来源标识无效")
-            key = "sharedCodexEvents.api." + home_key if api_home else "sharedCodexEvents.cursor"
+            if not eligible or self.db.get("additionalHomeTracking.codex"):
+                key = "sharedCodexEvents.scoped." + home_key
+            else:
+                key = "sharedCodexEvents.cursor"
             previous = json.loads(self.db.get(key, "{}"))
-            cursor = previous.get("cursor", 0) if previous.get("epoch") == epoch else 0
+            role = "api" if api_home else "primary" if eligible else "extra"
+            cursor = previous.get("cursor", 0) if previous.get("epoch") == epoch and previous.get("role", "primary") == role else 0
             if type(cursor) is not int or cursor < 0:
                 cursor = 0
             # 事件只补日志缺少的审批和中断, 不重复导入 Token 工具或轮次
@@ -1274,13 +1412,14 @@ class Collector:
                 record = self.shared_codex_record(value)
                 if record is None:
                     raise ValueError("共享事件记录无效")
+                record["subscriptionEligible"] = eligible
                 if api_home:
                     record["auth"] = "api"
-                self.db.put(record, fallback_auth=api_home)
+                self.db.put(record, fallback_auth=api_home, home_key=digest("usage-home", "codex", str(home)))
                 cursor = sequence
             if len(rows) > 1000:
                 self.scan_complete = False
-            self.db.set(key, encode(dict(epoch=epoch, cursor=cursor)))
+            self.db.set(key, encode(dict(epoch=epoch, cursor=cursor, role=role)))
         except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
             self.scan_complete = False
             self.warnings.add("共享 Codex 事件暂时无法读取, 原有日志统计已保留")
@@ -2765,7 +2904,7 @@ class GeminiValuationLedger:
                 for (raw,) in rows:
                     rec = json.loads(raw)
                     if (rec["provider"] == "gemini" and rec["kind"] == "usage" and rec["auth"] == "oauth"
-                            and rec.get("accountKey") == active and rec["observedAt"] >= self.cutoff):
+                            and rec.get("subscriptionEligible", True) and rec.get("accountKey") == active and rec["observedAt"] >= self.cutoff):
                         records.append(gemini_value_record(rec))
             finally:
                 db.close()
@@ -2937,6 +3076,7 @@ def parser():
     result.add_argument("--state-dir", type=pathlib.Path)
     result.add_argument("--codex-home", type=pathlib.Path, default=pathlib.Path(os.environ.get("CODEX_HOME", str(pathlib.Path.home() / ".codex"))))
     result.add_argument("--codex-api-home", type=pathlib.Path, action="append", default=[], help="额外采集的 API 专用目录, 可重复指定")
+    result.add_argument("--additional-dirs", default="[]", help="按渠道指定的附加数据目录 JSON 数组")
     result.add_argument("--claude-home", type=pathlib.Path, default=pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR", str(pathlib.Path.home() / ".claude"))))
     result.add_argument("--gemini-home", type=pathlib.Path, default=pathlib.Path(os.environ.get("GEMINI_CLI_HOME", str(pathlib.Path.home() / ".gemini/antigravity-cli"))))
     result.add_argument("--providers", default="codex,claude")
@@ -3054,17 +3194,19 @@ def main():
         finally:
             ledger.connection.close()
         return
+    additional_dirs = parse_additional_dirs(args.additional_dirs)
     started = time.monotonic()
     database = Database(directory, writable=not args.skip_scan)
     try:
         collector = Collector(database, args.codex_home.expanduser(), args.claude_home.expanduser(), providers, args.budget,
-                              gemini_home=args.gemini_home.expanduser(), codex_api_homes=args.codex_api_home)
+                              gemini_home=args.gemini_home.expanduser(), codex_api_homes=args.codex_api_home,
+                              additional_dirs=additional_dirs)
         if not args.skip_scan:
             collector.collect()
         if not args.quiet:
             output = database.export(args.epoch, args.cursor, args.limit, providers)
             if args.include_auth_type and "codex" in providers:
-                output["currentCodexAuthentication"] = "unknown" if collector.codex_api_homes else codex_authentication_type(args.codex_home.expanduser())
+                output["currentCodexAuthentication"] = "unknown" if collector.extra_homes["codex"] else codex_authentication_type(args.codex_home.expanduser())
             print(encode(output))
     finally:
         database.connection.close()

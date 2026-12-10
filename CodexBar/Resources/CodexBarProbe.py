@@ -3,6 +3,7 @@
 """CodexBar 通用无 Hook 探针客户端, 自动探测本机工具并单向签名上报"""
 
 import argparse
+import fcntl
 import hashlib
 import hmac
 import json
@@ -27,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROBE_VERSION = "2.1.10"
+PROBE_VERSION = "2.2.0"
 VALID_PROVIDERS = ("codex", "claude", "gemini")
 
 
@@ -118,24 +119,91 @@ def configured_codex_api_homes(config_path, primary):
     return tuple(homes)
 
 
-def detect_installed_providers(homes, codex_api_homes=()):
-    found = []
-    for codex in (homes["codex"], *codex_api_homes):
+def primary_homes(config):
+    homes = default_homes()
+    for provider in VALID_PROVIDERS:
+        custom = config.get(provider + "Home")
+        if isinstance(custom, str) and custom.strip():
+            homes[provider] = pathlib.Path(custom).expanduser()
+    return homes
+
+
+def read_additional_dirs(config_path, homes, collector):
+    try:
+        path = config_path.with_suffix(".dirs.json")
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("附加数据目录配置需要普通文件")
+        with path.open("rb") as stream:
+            raw = stream.read(128 * 1024 + 1)
+        if len(raw) > 128 * 1024:
+            raise ValueError("附加数据目录配置过大")
+        return collector.parse_additional_dirs(raw.decode("utf-8"))
+    except FileNotFoundError:
+        # 旧探针仅支持 Codex API 专用目录, 未显式配置新列表时继承旧设置
+        return [dict(provider="codex", path=str(path), isAPIOnly=True)
+                for path in configured_codex_api_homes(config_path, homes["codex"])]
+
+
+def directory_config_stamp(config_path):
+    stamps = []
+    for suffix in (".dirs.json", ".api-homes.json"):
         try:
-            if ((codex / "sessions").is_dir() or (codex / "archived_sessions").is_dir()
-                    or (codex / "auth.json").is_file() or (codex / "config.toml").is_file()
-                    or (codex / "app-server-control/app-server-control.sock").is_socket()):
-                found.append("codex")
-                break
-        except OSError:
-            continue
-    claude = homes["claude"]
-    if (claude / "projects").is_dir() or (claude / "settings.json").is_file():
-        found.append("claude")
-    gemini = homes["gemini"]
-    if (gemini / "brain").is_dir() or (gemini / "settings.json").is_file() or (gemini / "installation_id").is_file():
-        found.append("gemini")
+            stat = config_path.with_suffix(suffix).stat()
+            stamps.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+        except FileNotFoundError:
+            stamps.append(None)
+    return tuple(stamps)
+
+
+def provider_home_exists(provider, home):
+    if provider == "codex":
+        return ((home / "sessions").is_dir() or (home / "archived_sessions").is_dir()
+                or (home / "auth.json").is_file() or (home / "config.toml").is_file()
+                or (home / "app-server-control/app-server-control.sock").is_socket())
+    if provider == "claude":
+        return (home / "projects").is_dir() or (home / "settings.json").is_file() or (home / "sessions").is_dir()
+    return ((home / "brain").is_dir() or (home / "settings.json").is_file()
+            or (home / "installation_id").is_file() or (home / "conversation_summaries.db").is_file())
+
+
+def detect_installed_providers(roots):
+    found = []
+    for provider, paths in roots.items():
+        for path in paths:
+            try:
+                if provider_home_exists(provider, path):
+                    found.append(provider)
+                    break
+            except OSError:
+                continue
     return found
+
+
+def directory_roots(homes, extra_homes):
+    return {provider: (homes[provider], *(path for path, _ in extra_homes[provider])) for provider in VALID_PROVIDERS}
+
+
+def reconcile_directory_bridges(collector, homes, additional_dirs, enabled, bridge, previous_homes=None, previous_dirs=None):
+    roots = directory_roots(homes, collector.additional_home_paths(homes, additional_dirs))
+    old_roots = {}
+    if previous_homes is not None:
+        old_roots = directory_roots(previous_homes, collector.additional_home_paths(previous_homes, previous_dirs or []))
+    failed = set()
+    for provider in ("claude", "gemini"):
+        current = {path.resolve() for path in roots[provider]}
+        for path in dict.fromkeys((*roots[provider], *old_roots.get(provider, ()))):
+            try:
+                should_install = bridge and provider in enabled and path.resolve() in current and provider_home_exists(provider, path)
+                if not should_install and not (path / "codexbar-usage/installation.json").is_file():
+                    continue
+                if provider == "claude":
+                    collector.configure_claude(path, uninstall=not should_install, include_hooks=False)
+                else:
+                    collector.configure_gemini(path, uninstall=not should_install)
+            except (OSError, ValueError, RuntimeError):
+                failed.add(provider)
+    if failed:
+        raise collector.BridgeConfigurationError("请检查 " + ", ".join(sorted(failed)) + " 数据目录的状态栏配置和权限")
 
 
 def pid_alive(pid):
@@ -298,16 +366,20 @@ def mac_exec_files(pids):
         return []
 
 
-def owned_exec_rollouts(codex_home, claude_home, proc_root=None):
-    pids = claude_worker_pids(claude_home)
-    if not pids:
-        return set()
-    if proc_root is not None or sys.platform.startswith("linux"):
-        names = linux_exec_files(pids, proc_root or pathlib.Path("/proc"))
-    elif sys.platform == "darwin":
-        names = mac_exec_files(pids)
-    else:
-        return set()
+def claude_exec_files(claude_homes, proc_root=None):
+    pids = set()
+    for home in claude_homes:
+        pids.update(claude_worker_pids(home))
+    if pids and (proc_root is not None or sys.platform.startswith("linux")):
+        return linux_exec_files(pids, proc_root or pathlib.Path("/proc"))
+    if pids and sys.platform == "darwin":
+        return mac_exec_files(pids)
+    return ()
+
+
+def owned_exec_rollouts(codex_home, claude_home, proc_root=None, names=None):
+    if names is None:
+        names = claude_exec_files((claude_home,), proc_root)
     folder = codex_home.resolve() / "sessions"
     result = set()
     for name in names:
@@ -368,9 +440,10 @@ def native_exec_turns(home, owned, previous):
 class ClaudeCodexExecTracker:
     def __init__(self):
         self.tasks = {}
+        self.lookup = None
 
     def read(self, codex_home, claude_home, collector, now):
-        owned = owned_exec_rollouts(codex_home, claude_home)
+        owned = (self.lookup or owned_exec_rollouts)(codex_home, claude_home)
         result = {}
         for path, thread, meta, record, held in native_exec_turns(codex_home, owned, self.tasks):
             turn, status, started, ended = record
@@ -1186,23 +1259,133 @@ def wire_windows(windows):
     return result
 
 
-class ProbeAgent:
-    def __init__(self, config_path=None, state_dir=None):
-        self.collector_mod = load_collector_module()
+class LiveTaskReader:
+    def __init__(self, collector, homes, additional_dirs, usage_dir):
+        self.collector = collector
+        self.homes = homes
+        self.usage_dir = usage_dir
+        extra = collector.additional_home_paths(homes, additional_dirs)
+        self.roots = directory_roots(homes, extra)
+        self.api_homes = {path for path, api_only in extra["codex"] if api_only}
         self.codex_sessions = {}
         self.codex_event_batches = {}
         self.claude_clocks = {}
+        self.multiple_worker_homes = bool(extra["codex"] or extra["claude"])
+        self.next_worker_scan = 0
+        self.worker_files = ()
+
+    def close(self):
+        for session in self.codex_sessions.values():
+            session.close()
+        self.codex_sessions.clear()
+        self.persist_codex_events()
+
+    def persist_codex_events(self):
+        if not any(self.codex_event_batches.values()):
+            return
+        try:
+            db = self.collector.Database(self.usage_dir)
+        except (OSError, ValueError, sqlite3.Error):
+            return
+        try:
+            for home, events in self.codex_event_batches.items():
+                if not events:
+                    continue
+                try:
+                    with db.connection:
+                        db.connection.execute("BEGIN IMMEDIATE")
+                        api_home = home in self.api_homes
+                        eligible = home == self.homes["codex"]
+                        home_key = self.collector.digest("usage-home", "codex", str(home.resolve()))
+                        for record in events.values():
+                            scoped = dict(record, auth="api" if api_home else "unknown", subscriptionEligible=eligible)
+                            db.put(scoped, fallback_auth=api_home, home_key=home_key)
+                except (OSError, ValueError, sqlite3.Error):
+                    continue
+                events.clear()
+        finally:
+            db.connection.close()
+
+    def read(self, enabled, now=None, *, include_primary_codex=True):
+        now = time.time() if now is None else now
+        tasks = []
+        if "codex" in enabled:
+            codex_homes = self.roots["codex"] if include_primary_codex else self.roots["codex"][1:]
+            claude_home = self.homes["claude"] if "claude" in enabled else None
+            for home in codex_homes:
+                if home not in self.codex_sessions:
+                    session = CodexProbeSession(self.codex_event_batches.setdefault(home, {}))
+                    if self.multiple_worker_homes:
+                        session.exec_tracker.lookup = self.owned_exec_rollouts
+                    self.codex_sessions[home] = session
+                tasks.extend(self.codex_sessions[home].read(home, self.collector, now, claude_home))
+        elif self.codex_sessions:
+            self.close()
+        self.persist_codex_events()
+        for provider in ("claude", "gemini"):
+            if provider not in enabled:
+                continue
+            for home in self.roots[provider]:
+                try:
+                    if provider == "claude":
+                        clocks = self.claude_clocks.setdefault(str(home), {})
+                        tasks.extend(read_claude_live_tasks(home, self.collector, now, clocks))
+                    else:
+                        tasks.extend(read_gemini_live_tasks(home, self.collector, now))
+                except (OSError, ValueError, TypeError, sqlite3.Error):
+                    continue
+        unique = {}
+        for task in tasks:
+            if task["state"] in ("completed", "ended") and now - task["updatedAt"] >= 600:
+                continue
+            # 日志副本和重复订阅沿用同一任务 ID, 优先采用可确认的最新状态
+            previous = unique.get(task["id"])
+            if previous is None or (task["state"] != "unknown", task["updatedAt"]) > (
+                    previous["state"] != "unknown", previous["updatedAt"]):
+                unique[task["id"]] = task
+        ordered = sorted(unique.values(), key=lambda t: (t["state"] in ("running", "waiting"), t["updatedAt"]), reverse=True)
+        result, size = [], 0
+        for task in ordered[:200]:
+            size += len(self.collector.encode(task).encode()) + 1
+            if size > 128 * 1024:
+                break
+            result.append(task)
+        return result
+
+    def owned_exec_rollouts(self, codex_home, _):
+        clock = time.monotonic()
+        if clock >= self.next_worker_scan:
+            files = set()
+            for name in claude_exec_files(self.roots["claude"]):
+                if name.endswith(".jsonl"):
+                    files.add(name)
+                    if len(files) >= 128 * len(self.roots["codex"]):
+                        break
+            self.worker_files = tuple(sorted(files))
+            self.next_worker_scan = clock + 5
+        return owned_exec_rollouts(codex_home, None, names=self.worker_files)
+
+    def read_local_snapshot(self, enabled):
+        now = time.time()
+        gemini = read_live_state(self.homes["gemini"]) if "gemini" in enabled else {}
+        quotas = merge_quotas_with_live([], self.homes, enabled, self.collector, now, gemini)
+        return {"tasks": self.read(enabled, now, include_primary_codex=False), "quotas": quotas,
+                "geminiAccountKey": gemini.get("activeAccount")}
+
+
+class ProbeAgent:
+    def __init__(self, config_path=None, state_dir=None):
+        self.collector_mod = load_collector_module()
         self.config_path = config_path or (config_directory() / "config.json")
         self.state_dir = state_dir or probe_state_directory()
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.config = self._load_config()
-        homes = default_homes()
-        for key in VALID_PROVIDERS:
-            custom = self.config.get(f"{key}Home")
-            if isinstance(custom, str) and custom.strip():
-                homes[key] = pathlib.Path(custom).expanduser()
-        self.homes = homes
-        self.codex_api_homes = configured_codex_api_homes(self.config_path, homes["codex"])
+        with self.config_path.with_suffix(".install.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.config = self._load_config()
+            self.homes = primary_homes(self.config)
+            self.additional_dirs = read_additional_dirs(self.config_path, self.homes, self.collector_mod)
+            self.directory_stamp = directory_config_stamp(self.config_path)
+        self.live = LiveTaskReader(self.collector_mod, self.homes, self.additional_dirs, self.state_dir / "usage")
         self.last_scan_mono = 0.0
         self.last_push_mono = 0.0
         self.last_live_fingerprint = ""
@@ -1210,8 +1393,9 @@ class ProbeAgent:
         self.gemini_account = None
         self.gemini_scope = None
 
-    def _load_config(self):
-        data = json.loads(self.config_path.read_text())
+    def _load_config(self, data=None):
+        if data is None:
+            data = json.loads(self.config_path.read_text())
         if not isinstance(data, dict):
             raise ValueError("探针配置格式无效")
         hub = str(data.get("hubURL") or "").rstrip("/")
@@ -1235,111 +1419,46 @@ class ProbeAgent:
         }
 
     def _save_config_updates(self, enabled_providers, bridge_statusline):
-        changed = False
         valid = [p for p in enabled_providers if p in VALID_PROVIDERS]
-        if valid != self.config["enabledProviders"]:
-            if set(valid) - set(self.config["enabledProviders"]):
+        bridge = bridge_statusline if isinstance(bridge_statusline, bool) else self.config["bridgeStatusLine"]
+        old = self.config["enabledProviders"]
+        if valid == old and bridge == self.config["bridgeStatusLine"]:
+            return
+        with self.config_path.with_suffix(".install.lock").open("a") as lock:
+            try:
+                # 安装器持锁时可能正在等待本进程退出, 下一次心跳再接收中枢设置
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            current = json.loads(self.config_path.read_text())
+            normalized = self._load_config(current)
+            keys = ("nodeID", "hubURL", "signingKey", "codexHome", "claudeHome", "geminiHome")
+            if any(normalized[k] != self.config[k] for k in keys):
+                return
+            if directory_config_stamp(self.config_path) != self.directory_stamp:
+                return
+            if set(valid) - set(old):
                 sync = self.read_sync_cursor()
                 sync["cursor"] = 0
                 self.write_sync_cursor(sync)
-            if "codex" not in valid:
-                self.close_codex_sessions()
-            self.last_scan_mono = 0
-            self.config["enabledProviders"] = valid
-            changed = True
-        if isinstance(bridge_statusline, bool) and bridge_statusline != self.config["bridgeStatusLine"]:
-            self.config["bridgeStatusLine"] = bridge_statusline
-            changed = True
-        if changed:
-            self.collector_mod.atomic_write(self.config_path, (json.dumps(self.config, indent=2) + "\n").encode())
-            os.chmod(self.config_path, 0o600)
+            if valid != old:
+                if "codex" not in valid:
+                    self.live.close()
+                self.last_scan_mono = 0
+            current.update(enabledProviders=valid, bridgeStatusLine=bridge)
+            self.collector_mod.atomic_write(self.config_path, (json.dumps(current, indent=2) + "\n").encode())
+            self.config.update(enabledProviders=valid, bridgeStatusLine=bridge)
             self.reconcile_bridges()
 
     def detected_providers(self):
-        return detect_installed_providers(self.homes, self.codex_api_homes)
+        return detect_installed_providers(self.live.roots)
 
     def reconcile_bridges(self):
-        enabled = set(self.config["enabledProviders"])
-        bridge = self.config["bridgeStatusLine"]
-        detected = set(self.detected_providers()) if enabled and bridge else set()
-        if "claude" in detected or (self.homes["claude"] / "codexbar-usage/installation.json").exists():
-            try:
-                should_install = bridge and ("claude" in enabled) and ("claude" in detected)
-                self.collector_mod.configure_claude(self.homes["claude"], uninstall=not should_install, include_hooks=False)
-            except ValueError:
-                pass
-        if "gemini" in detected or (self.homes["gemini"] / "codexbar-usage/installation.json").exists():
-            try:
-                should_install = bridge and ("gemini" in enabled) and ("gemini" in detected)
-                self.collector_mod.configure_gemini(self.homes["gemini"], uninstall=not should_install)
-            except ValueError:
-                pass
-
-    def close_codex_sessions(self):
-        for session in self.codex_sessions.values():
-            session.close()
-        self.codex_sessions.clear()
-        self.persist_codex_events()
-
-    def persist_codex_events(self):
-        if not any(self.codex_event_batches.values()):
-            return
         try:
-            db = self.collector_mod.Database(self.state_dir / "usage")
-        except (OSError, ValueError, sqlite3.Error):
-            return
-        try:
-            for home, events in self.codex_event_batches.items():
-                if not events:
-                    continue
-                try:
-                    with db.connection:
-                        db.connection.execute("BEGIN IMMEDIATE")
-                        api_home = home in self.codex_api_homes
-                        for record in events.values():
-                            db.put(dict(record, auth="api" if api_home else "unknown"), fallback_auth=api_home)
-                except (OSError, ValueError, sqlite3.Error):
-                    continue
-                events.clear()
-        finally:
-            db.connection.close()
-
-    def collect_codex_live_tasks(self, now, claude_home):
-        tasks = {}
-        for home in (self.homes["codex"], *self.codex_api_homes):
-            if home not in self.codex_sessions:
-                self.codex_sessions[home] = CodexProbeSession(self.codex_event_batches.setdefault(home, {}))
-            rows = self.codex_sessions[home].read(home, self.collector_mod, now, claude_home)
-            for row in rows:
-                # 复制的会话仍使用原任务 ID, 优先保留能确认状态的最新快照
-                previous = tasks.get(row["id"])
-                if previous and (previous["state"] != "unknown", previous["updatedAt"]) >= (
-                        row["state"] != "unknown", row["updatedAt"]):
-                    continue
-                tasks[row["id"]] = row
-        return list(tasks.values())
-
-    def collect_live_snapshot(self):
-        now_ts = time.time()
-        enabled = set(self.config["enabledProviders"])
-        tasks = []
-        if "codex" in enabled:
-            tasks.extend(self.collect_codex_live_tasks(now_ts, self.homes["claude"] if "claude" in enabled else None))
-        # 停用后仅重试此前已接收的事件, 不重开连接
-        self.persist_codex_events()
-        if "claude" in enabled:
-            tasks.extend(read_claude_live_tasks(self.homes["claude"], self.collector_mod, now_ts, self.claude_clocks))
-        if "gemini" in enabled:
-            tasks.extend(read_gemini_live_tasks(self.homes["gemini"], self.collector_mod, now_ts))
-        recent = [t for t in tasks if t["state"] not in ("completed", "ended") or now_ts - t["updatedAt"] < 600]
-        ordered = sorted(recent, key=lambda t: (t["state"] in ("running", "waiting"), t["updatedAt"]), reverse=True)
-        result, size = [], 0
-        for task in ordered[:200]:
-            size += len(self.collector_mod.encode(task).encode()) + 1
-            if size > 128 * 1024:
-                break
-            result.append(task)
-        return result
+            reconcile_directory_bridges(self.collector_mod, self.homes, self.additional_dirs,
+                                       self.config["enabledProviders"], self.config["bridgeStatusLine"])
+        except self.collector_mod.BridgeConfigurationError as error:
+            print("CodexBarProbe: " + str(error), file=sys.stderr)
 
     def run_usage_scan(self):
         enabled = self.config["enabledProviders"]
@@ -1349,7 +1468,7 @@ class ProbeAgent:
         try:
             collector = self.collector_mod.Collector(
                 db, self.homes["codex"], self.homes["claude"], enabled, budget=15, gemini_home=self.homes["gemini"],
-                codex_api_homes=self.codex_api_homes
+                additional_dirs=self.additional_dirs
             )
             collector.collect()
         finally:
@@ -1380,7 +1499,7 @@ class ProbeAgent:
 
     def push_once(self, force_scan=False):
         now_mono = time.monotonic()
-        live_tasks = self.collect_live_snapshot()
+        live_tasks = self.live.read(self.config["enabledProviders"])
         currently_active = any(t.get("state") in ("running", "waiting") for t in live_tasks)
         just_finished = self.was_active and not currently_active
         self.was_active = currently_active
@@ -1394,7 +1513,7 @@ class ProbeAgent:
         usage_dir = self.state_dir / "usage"
         detected = self.detected_providers() if enabled else []
         codex_auth = "unknown"
-        if "codex" in enabled and "codex" in detected and not self.codex_api_homes:
+        if "codex" in enabled and "codex" in detected and len(self.live.roots["codex"]) == 1:
             codex_auth = self.collector_mod.codex_authentication_type(self.homes["codex"])
 
         for page_idx in range(6):
@@ -1541,11 +1660,14 @@ class ProbeAgent:
             except (OSError, urllib.error.URLError, ValueError, sqlite3.Error) as err:
                 failures = min(failures + 1, 6)
                 delay = min(60.0, 3.0 * (2 ** (failures - 1)))
-                print(f"CodexBarProbe: 推送暂缓 ({err}), 本地缓存已保留", file=sys.stderr)
+                print(f"CodexBarProbe: 推送暂缓 ({type(err).__name__}), 本地缓存已保留", file=sys.stderr)
             stopped.wait(delay)
 
 
-def install_service_files(probe_script_path, config_path):
+def install_service_files(probe_script_path, config_path, state_dir=None):
+    arguments = [sys.executable, str(probe_script_path.resolve()), "run", "--config", str(config_path.resolve())]
+    if state_dir is not None:
+        arguments.extend(("--state-dir", str(state_dir.resolve())))
     if sys.platform == "darwin":
         agents_dir = pathlib.Path.home() / "Library/LaunchAgents"
         agents_dir.mkdir(parents=True, exist_ok=True)
@@ -1553,17 +1675,17 @@ def install_service_files(probe_script_path, config_path):
         plist_path = agents_dir / f"{label}.plist"
         plist_data = {
             "Label": label,
-            "ProgramArguments": [sys.executable, str(probe_script_path), "run", "--config", str(config_path)],
+            "ProgramArguments": arguments,
             "RunAtLoad": True,
             "KeepAlive": True,
             "ProcessType": "Background",
-            "StandardErrorPath": str(probe_state_directory() / "probe.err.log"),
+            "StandardErrorPath": str((state_dir or probe_state_directory()).resolve() / "probe.err.log"),
             "StandardOutPath": "/dev/null"
         }
         plist_path.write_bytes(plistlib.dumps(plist_data))
         uid = str(os.getuid())
         subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}", str(plist_path)], capture_output=True)
-        subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=False, capture_output=True)
+        subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=True, capture_output=True)
         return f"launchd:{label}"
 
     if shutil.which("systemctl"):
@@ -1575,7 +1697,7 @@ def install_service_files(probe_script_path, config_path):
             "",
             "[Service]",
             "Type=simple",
-            f"ExecStart={shlex.quote(sys.executable)} {shlex.quote(str(probe_script_path))} run --config {shlex.quote(str(config_path))}",
+            "ExecStart=" + shlex.join(arguments).replace("%", "%%").replace("$", "$$"),
             "Restart=always",
             "RestartSec=5",
             "Nice=10",
@@ -1590,9 +1712,9 @@ def install_service_files(probe_script_path, config_path):
             unit_path = pathlib.Path("/etc/systemd/system/codexbar-probe.service")
             unit_body = unit_body.replace("WantedBy=default.target", "WantedBy=multi-user.target")
             unit_path.write_text(unit_body)
-            subprocess.run([systemctl, "daemon-reload"], check=False, capture_output=True)
-            subprocess.run([systemctl, "enable", "--now", "codexbar-probe.service"], check=False, capture_output=True)
-            subprocess.run([systemctl, "restart", "codexbar-probe.service"], check=False, capture_output=True)
+            subprocess.run([systemctl, "daemon-reload"], check=True, capture_output=True)
+            subprocess.run([systemctl, "enable", "codexbar-probe.service"], check=True, capture_output=True)
+            subprocess.run([systemctl, "restart", "codexbar-probe.service"], check=True, capture_output=True)
             return "systemd:system:codexbar-probe.service"
         user_units = pathlib.Path.home() / ".config/systemd/user"
         user_units.mkdir(parents=True, exist_ok=True)
@@ -1600,8 +1722,8 @@ def install_service_files(probe_script_path, config_path):
         unit_path.write_text(unit_body)
         res = subprocess.run([systemctl, "--user", "daemon-reload"], capture_output=True)
         if res.returncode == 0:
-            subprocess.run([systemctl, "--user", "enable", "--now", "codexbar-probe.service"], check=False, capture_output=True)
-            subprocess.run([systemctl, "--user", "restart", "codexbar-probe.service"], check=False, capture_output=True)
+            subprocess.run([systemctl, "--user", "enable", "codexbar-probe.service"], check=True, capture_output=True)
+            subprocess.run([systemctl, "--user", "restart", "codexbar-probe.service"], check=True, capture_output=True)
             return "systemd:user:codexbar-probe.service"
     return "manual"
 
@@ -1633,6 +1755,12 @@ def install_probe(args):
     cfg_dir = args.config.parent if args.config else config_directory()
     cfg_path = args.config or (cfg_dir / "config.json")
     cfg_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with cfg_path.with_suffix(".install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        install_probe_configuration(args, collector_mod, cfg_path, raw_token)
+
+
+def install_probe_configuration(args, collector_mod, cfg_path, raw_token):
     existing = json.loads(cfg_path.read_text()) if cfg_path.is_file() else {}
     signing_key = derive_signing_key(raw_token) if raw_token else existing.get("signingKey", "")
     if not re.fullmatch(r"[0-9a-f]{64}", signing_key):
@@ -1640,10 +1768,12 @@ def install_probe(args):
     hub = args.hub.rstrip("/")
     if not (hub.startswith("https://") or hub.startswith("http://")):
         raise ValueError("中枢地址必须以 https:// 或 http:// 开头")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", args.node):
+        raise ValueError("探针节点标识无效")
     providers = existing.get("enabledProviders", list(VALID_PROVIDERS))
     if args.providers is not None:
         providers = collector_mod.parse_providers(args.providers) if args.providers else []
-    config = {
+    config = {**existing,
         "hubURL": hub,
         "nodeID": args.node,
         "signingKey": signing_key,
@@ -1653,23 +1783,64 @@ def install_probe(args):
         "claudeHome": args.claude_home or existing.get("claudeHome", ""),
         "geminiHome": args.gemini_home or existing.get("geminiHome", "")
     }
+    previous_homes = primary_homes(existing)
+    previous_dirs = read_additional_dirs(cfg_path, previous_homes, collector_mod)
+    homes = primary_homes(config)
+    entries = previous_dirs if args.additional_dirs is None else collector_mod.parse_additional_dirs(args.additional_dirs)
+    extra_homes = collector_mod.additional_home_paths(homes, entries)
+    roots = directory_roots(homes, extra_homes)
+    dirs_path = cfg_path.with_suffix(".dirs.json")
+    legacy_path = cfg_path.with_suffix(".api-homes.json")
+    explicit = args.additional_dirs is not None
+    writes = {}
+    if explicit or (previous_dirs and not dirs_path.exists()):
+        compact = [e if e.get("isAPIOnly") else {"provider": e["provider"], "path": e["path"]} for e in entries]
+        writes[dirs_path] = collector_mod.encode(compact).encode()
+    if explicit:
+        # 旧探针仅能读取明确标注为 API 的 Codex 目录, 清空时也要同步
+        api_paths = list(dict.fromkeys(e["path"] for e in entries if e.get("isAPIOnly")))
+        if api_paths or legacy_path.exists():
+            writes[legacy_path] = collector_mod.encode(api_paths).encode()
     share_dir = probe_share_directory()
     share_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     installed_script = share_dir / "probe.py"
-    current_source = pathlib.Path(__file__).read_bytes()
     if pathlib.Path(__file__).resolve() != installed_script.resolve():
-        collector_mod.atomic_write(installed_script, current_source)
-        os.chmod(installed_script, 0o700)
-    collector_mod.atomic_write(cfg_path, (json.dumps(config, indent=2) + "\n").encode())
-    os.chmod(cfg_path, 0o600)
-    agent = ProbeAgent(config_path=cfg_path, state_dir=args.state_dir)
-    agent.reconcile_bridges()
-    service_mode = "skipped" if args.no_service else install_service_files(installed_script, cfg_path)
+        writes[installed_script] = pathlib.Path(__file__).read_bytes()
+    writes[cfg_path] = (json.dumps(config, indent=2) + "\n").encode()
+    state_dir = args.state_dir or probe_state_directory()
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    original = {path: (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else None for path in writes}
+    written = []
+    try:
+        reconcile_directory_bridges(collector_mod, homes, entries, providers, config["bridgeStatusLine"],
+                                   previous_homes, previous_dirs)
+        for path, data in writes.items():
+            mode = 0o700 if path == installed_script else 0o600
+            if original[path] == (data, mode):
+                continue
+            collector_mod.atomic_write(path, data)
+            written.append(path)
+            os.chmod(path, mode)
+    except Exception:
+        for path in reversed(written):
+            if original[path] is None:
+                path.unlink(missing_ok=True)
+            else:
+                collector_mod.atomic_write(path, original[path][0])
+                os.chmod(path, original[path][1])
+        # 只恢复由安装器持有的桥接, 保留外部程序对同一配置的修改
+        try:
+            reconcile_directory_bridges(collector_mod, previous_homes, previous_dirs, existing.get("enabledProviders", []),
+                                       existing.get("bridgeStatusLine", False), homes, entries)
+        except collector_mod.BridgeConfigurationError:
+            pass
+        raise
+    service_mode = "skipped" if args.no_service else install_service_files(installed_script, cfg_path, args.state_dir)
     print(collector_mod.encode({
         "ok": True,
         "nodeID": args.node,
         "hubURL": hub,
-        "detectedProviders": agent.detected_providers(),
+        "detectedProviders": detect_installed_providers(roots),
         "service": service_mode
     }))
 
@@ -1688,9 +1859,39 @@ def uninstall_probe(args):
     print(json.dumps({"ok": True, "uninstalled": True}))
 
 
+def local_directory_action(args):
+    collector = load_collector_module()
+    homes = primary_homes({p + "Home": getattr(args, p + "_home") for p in VALID_PROVIDERS})
+    entries = collector.parse_additional_dirs(args.additional_dirs) if args.additional_dirs is not None else []
+    enabled = collector.parse_providers(args.providers) if args.providers else []
+    if args.command == "local-bridges":
+        # 仅使用上次保存的目录定位旧桥接, 避免遍历用户主目录
+        raw = sys.stdin.buffer.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError("目录配置过大")
+        previous = json.loads(raw or b"{}")
+        old_homes = primary_homes(previous) if previous else None
+        old_dirs = collector.validate_additional_dirs(previous.get("additionalDirectories", []))
+        reconcile_directory_bridges(collector, homes, entries, enabled, not args.pure_readonly, old_homes, old_dirs)
+        return
+    usage_dir = (args.state_dir.expanduser() if args.state_dir else
+                 collector.default_source_state_dir(homes["codex"], homes["claude"], homes["gemini"]))
+    reader = LiveTaskReader(collector, homes, entries, usage_dir)
+    try:
+        while True:
+            request = sys.stdin.buffer.readline(32)
+            if not request:
+                return
+            if request != b"snapshot\n":
+                raise ValueError("无效的本机快照请求")
+            print(collector.encode(reader.read_local_snapshot(enabled)), flush=True)
+    finally:
+        reader.close()
+
+
 def build_arg_parser():
     p = argparse.ArgumentParser(description="CodexBar 通用单向探针客户端")
-    p.add_argument("command", choices=("install", "uninstall", "run", "once", "status"))
+    p.add_argument("command", choices=("install", "uninstall", "run", "once", "status", "local-live", "local-bridges"))
     p.add_argument("--hub", default="")
     p.add_argument("--node", default="")
     p.add_argument("--providers")
@@ -1701,12 +1902,21 @@ def build_arg_parser():
     p.add_argument("--codex-home", default="")
     p.add_argument("--claude-home", default="")
     p.add_argument("--gemini-home", default="")
+    p.add_argument("--additional-dirs", help="替换附加目录列表(JSON), 省略时沿用现有配置")
     return p
 
 
 def main():
     os.umask(0o077)
     args = build_arg_parser().parse_args()
+    if args.command in ("local-live", "local-bridges"):
+        try:
+            local_directory_action(args)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            message = str(error) if isinstance(error, ValueError) else "本机数据目录暂时不可用"
+            print("CodexBar: " + message, file=sys.stderr)
+            sys.exit(1)
+        return
     if args.command == "install":
         install_probe(args)
         return
@@ -1732,7 +1942,7 @@ def main():
         else:
             agent.serve_forever()
     finally:
-        agent.close_codex_sessions()
+        agent.live.close()
 
 
 if __name__ == "__main__":

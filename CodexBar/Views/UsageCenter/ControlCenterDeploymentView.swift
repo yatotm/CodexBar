@@ -11,6 +11,7 @@ struct ControlCenterDeploymentView: View {
     @State private var lanPortDraft = "18765"
     @State private var hasSavedToken = false
     @State private var isSavingHub = false
+    @State private var editingProbe: UsageSource?
     @State private var previewCommandTitle = ""
     @State private var previewCommandText: String?
     @State private var copiedBadgeID: String?
@@ -35,10 +36,10 @@ struct ControlCenterDeploymentView: View {
             Task { await syncDraftsFromModel() }
         }
         .sheet(isPresented: $showAddProbeSheet) {
-            AddProbeNodeSheet(viewModel: viewModel) { title, cmd in
-                previewCommandTitle = title
-                previewCommandText = cmd
-            }
+            ProbeInstallationSheet(viewModel: viewModel)
+        }
+        .sheet(item: $editingProbe) { source in
+            ProbeInstallationSheet(viewModel: viewModel, source: source)
         }
         .sheet(isPresented: Binding(
             get: { previewCommandText != nil },
@@ -295,7 +296,13 @@ struct ControlCenterDeploymentView: View {
                         onCopyCommand: { copyInstallCommand(for: source) },
                         onPreviewCommand: { previewInstallCommand(for: source, rotate: false) },
                         onRotateKey: { previewInstallCommand(for: source, rotate: true) },
-                        onEditLegacy: { editingSource = source },
+                        onEditDirectories: {
+                            if source.transport == .probe {
+                                editingProbe = source
+                            } else {
+                                editingSource = source
+                            }
+                        },
                         onDelete: { deletingSource = source }
                     )
                 }
@@ -307,10 +314,11 @@ struct ControlCenterDeploymentView: View {
 
     private func copyInstallCommand(for source: UsageSource) {
         Task {
-            if let cmd = await viewModel.installCommand(for: source) {
-                copyText(cmd, badgeID: "cmd:" + source.id)
-            } else {
-                previewInstallCommand(for: source, rotate: true)
+            do {
+                let command = try await viewModel.installCommand(for: source)
+                copyText(command, badgeID: "cmd:" + source.id)
+            } catch {
+                viewModel.error = error.localizedDescription
             }
         }
     }
@@ -319,27 +327,9 @@ struct ControlCenterDeploymentView: View {
         Task {
             do {
                 let cmd: String = if rotate {
-                    try await viewModel.upsertProbeNode(
-                        nodeID: source.id,
-                        name: source.name,
-                        includesCodex: source.includesCodex,
-                        includesClaude: source.includesClaude,
-                        includesGemini: source.includesGemini,
-                        bridgeStatusLine: source.bridgeStatusLine,
-                        rotateToken: true
-                    )
-                } else if let existing = await viewModel.installCommand(for: source) {
-                    existing
+                    try await viewModel.upsertProbeNode(source, rotateToken: true)
                 } else {
-                    try await viewModel.upsertProbeNode(
-                        nodeID: source.id,
-                        name: source.name,
-                        includesCodex: source.includesCodex,
-                        includesClaude: source.includesClaude,
-                        includesGemini: source.includesGemini,
-                        bridgeStatusLine: source.bridgeStatusLine,
-                        rotateToken: true
-                    )
+                    try await viewModel.installCommand(for: source)
                 }
                 previewCommandTitle = rotate ? "\(source.name) · 新密钥部署命令" : "\(source.name) · 探针安装与覆盖配置命令"
                 previewCommandText = cmd
@@ -370,7 +360,7 @@ private struct NodeConsoleRowView: View {
     let onCopyCommand: () -> Void
     let onPreviewCommand: () -> Void
     let onRotateKey: () -> Void
-    let onEditLegacy: () -> Void
+    let onEditDirectories: () -> Void
     let onDelete: () -> Void
 
     private var status: UsageSourceStatus? {
@@ -489,6 +479,7 @@ private struct NodeConsoleRowView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 Menu {
+                    Button("采集目录与安装命令…", action: onEditDirectories)
                     Button("查看完整部署命令…", action: onPreviewCommand)
                     Button("轮换节点写入密钥…", action: onRotateKey)
                     Divider()
@@ -503,7 +494,7 @@ private struct NodeConsoleRowView: View {
                 .menuIndicator(.hidden)
                 .frame(width: 26)
             } else {
-                Button(action: onEditLegacy) {
+                Button(action: onEditDirectories) {
                     Label("目录设置", systemImage: "slider.horizontal.3")
                         .font(.system(size: 11.5, weight: .medium))
                 }
@@ -686,60 +677,73 @@ private struct HubBootstrapGuideView: View {
     }
 }
 
-private struct AddProbeNodeSheet: View {
+private struct ProbeInstallationSheet: View {
     @ObservedObject var viewModel: UsageCenterViewModel
-    let onCreated: (String, String) -> Void
     @Environment(\.dismiss) private var dismiss
-
-    @State private var name = ""
-    @State private var nodeID = ""
-    @State private var includesCodex = true
-    @State private var includesClaude = true
-    @State private var includesGemini = true
-    @State private var bridgeStatusLine = true
+    @State private var source: UsageSource
+    @State private var directoryDraft: UsageDirectoryDraft
     @State private var isSubmitting = false
     @State private var localError: String?
+    @State private var command: String?
+    private let isNew: Bool
+
+    init(viewModel: UsageCenterViewModel, source: UsageSource? = nil) {
+        self.viewModel = viewModel
+        _source = State(initialValue: source ?? UsageSource(id: "", transport: .probe, includesClaude: true, includesGemini: true))
+        _directoryDraft = State(initialValue: UsageDirectoryDraft(source?.additionalDirectories))
+        isNew = source == nil
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        if let command {
+            ProbeCommandPreviewSheet(title: source.name + " · 探针安装与覆盖配置命令", command: command)
+        } else {
+            form
+        }
+    }
+
+    private var form: some View {
+        let directoryError = UsageDataDirectory.validationError(for: directoryDraft.directories)
+        return VStack(alignment: .leading, spacing: 16) {
             ControlCenterSectionHeader(
-                title: "添加外部探针节点",
-                subtitle: "生成独立单写密钥与一键安装命令, 无需配置 SSH 入站权限",
+                title: isNew ? "添加外部探针节点" : source.name + " · 采集目录",
+                subtitle: isNew ? "生成独立单写密钥与一键安装命令, 无需配置 SSH 入站权限" : "路径在目标机器解析",
                 symbol: "antenna.radiowaves.left.and.right",
                 tint: .accentColor
             )
             Form {
-                TextField("显示名称", text: $name, prompt: Text("例如 sk_203 或 局域网主机"))
-                    .onChange(of: name) { _, newValue in
-                        if nodeID.isEmpty || nodeID == sanitizedID(from: String(newValue.dropLast())) {
-                            nodeID = sanitizedID(from: newValue)
+                if isNew {
+                    TextField("显示名称", text: $source.name, prompt: Text("节点名称"))
+                        .onChange(of: source.name) { previous, name in
+                            if source.id.isEmpty || source.id == sanitizedID(from: previous) {
+                                source.id = sanitizedID(from: name)
+                            }
                         }
+                    TextField("节点唯一标识", text: $source.id, prompt: Text("字母, 数字, 点, - 或 _"))
+                    Section("初始监控渠道 (后续可在控制台随时远程切换)") {
+                        Toggle("采集 Codex", isOn: $source.includesCodex)
+                        Toggle("采集 Claude Code", isOn: $source.includesClaude)
+                        Toggle("采集 Gemini (agy)", isOn: $source.includesGemini)
+                        Toggle("启用状态栏无感桥接 (采集 5h/7d 额度与实时状态, 零 Hooks)", isOn: $source.bridgeStatusLine)
                     }
-                TextField("节点唯一标识", text: $nodeID, prompt: Text("仅限字母, 数字, - 和 _, 例如 sk_203"))
-                Section("初始监控渠道 (后续可在控制台随时远程切换)") {
-                    Toggle("采集 Codex", isOn: $includesCodex)
-                    Toggle("采集 Claude Code", isOn: $includesClaude)
-                    Toggle("采集 Gemini (agy)", isOn: $includesGemini)
-                    Toggle("启用状态栏无感桥接 (采集 5h/7d 额度与实时状态, 零 Hooks)", isOn: $bridgeStatusLine)
                 }
+                UsageDirectorySection(draft: $directoryDraft, isProbe: true)
             }
             .formStyle(.grouped)
-            if let localError {
-                Text(localError).font(.caption).foregroundStyle(.orange)
+            if let message = directoryError ?? localError {
+                Text(message).font(.caption).foregroundStyle(.orange)
             }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("注册并生成安装命令") {
-                    submit()
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(isSubmitting || name.trimmingCharacters(in: .whitespaces).isEmpty || nodeID.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button(isNew ? "注册并生成安装命令" : "保存并生成安装命令") { submit() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isSubmitting || directoryError != nil || source.name.trimmingCharacters(in: .whitespaces).isEmpty || source.id.isEmpty)
             }
         }
         .padding(22)
-        .frame(width: 510, height: 440)
+        .frame(width: 560, height: isNew ? 535 : 420)
     }
 
     private func sanitizedID(from raw: String) -> String {
@@ -759,18 +763,12 @@ private struct AddProbeNodeSheet: View {
         Task {
             defer { isSubmitting = false }
             do {
-                let cmd = try await viewModel.upsertProbeNode(
-                    nodeID: nodeID,
-                    name: name,
-                    includesCodex: includesCodex,
-                    includesClaude: includesClaude,
-                    includesGemini: includesGemini,
-                    bridgeStatusLine: bridgeStatusLine,
-                    rotateToken: true
-                )
-                let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                dismiss()
-                onCreated("\(displayName) · 探针一键部署命令", cmd)
+                if isNew {
+                    source.additionalDirectories = directoryDraft.directories
+                    command = try await viewModel.upsertProbeNode(source, rotateToken: false)
+                } else {
+                    command = try await viewModel.updateProbeDirectories(directoryDraft.directories, nodeID: source.id)
+                }
             } catch {
                 localError = error.localizedDescription
             }
@@ -792,12 +790,15 @@ private struct ProbeCommandPreviewSheet: View {
                 symbol: "terminal.fill",
                 tint: .accentColor
             )
-            Text(command)
-                .font(.system(size: 11.5, design: .monospaced))
-                .textSelection(.enabled)
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .usageCenterInset(cornerRadius: 10)
+            ScrollView {
+                Text(command)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 260)
+            .usageCenterInset(cornerRadius: 10)
             Text("安全说明: CODEXBAR_TOKEN 通过环境变量传给安装脚本并写入 0600 权限配置文件, 不会出现在 URL 查询参数或常驻进程命令行中")
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)

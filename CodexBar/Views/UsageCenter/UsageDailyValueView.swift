@@ -12,7 +12,6 @@ struct UsageDailyValueView: View {
     @State private var report = DailyValueReport(days: [], model: "")
     @State private var expandedDays = Set<String>()
     @State private var error: String?
-    @Environment(\.colorScheme) private var colorScheme
 
     private struct Query: Equatable {
         let filter: UsageFilter
@@ -123,13 +122,6 @@ struct UsageDailyValueView: View {
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(LinearGradient(
-                    colors: [Color.teal.opacity(colorScheme == .dark ? 0.14 : 0.09), .clear],
-                    startPoint: .topLeading, endPoint: .bottomTrailing
-                ))
-        }
         .usageCenterCard()
         .help("按标准 API 价格折算, 实际扣款以服务商账单为准. 缺少长上下文或缓存时长证据时显示区间")
     }

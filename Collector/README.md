@@ -15,13 +15,28 @@
 
 手动部署中枢时，将 `CodexBarHub.py`、`CodexBarProbe.py`、`UsageCollector.py` 和 `SharedCodexCollector.py` 放在同一目录。中枢用它们生成单文件探针。已有共享监听器的机器优先读取快照，其余机器通过本机 Unix socket 完成 WebSocket 握手并核实活动轮次。
 
-同一节点有额外的 API 专用 `CODEX_HOME` 时，在探针的 `config.json` 旁创建 `config.api-homes.json`，填入这些目录后重启探针服务。例如，`codex_api` 使用 `~/.codex-api-test` 时，文件内容为：
+### 设置额外数据目录
+
+在控制中心的“节点与部署”中配置各工具的目录：
+
+- 本机选择“目录设置”，在“额外数据目录”中添加 Codex、Claude 或 Gemini 的数据目录，保存后生效
+- 新探针在添加节点时填写目录。已有探针从节点菜单选择“采集目录与安装命令”，编辑目录后在对应机器上重新执行生成的安装命令
+
+主目录继续使用该工具的默认目录或现有自定义主目录。额外目录可任意命名，支持绝对路径或以 `~/` 开头的路径，安装时在目标机器上解析。目录清单保存在配置它的 Mac 和目标探针上。同一工具的重复目录或指向同一位置的别名只采集一次。
+
+安装命令通过 `--additional-dirs` 传入完整 JSON 数组。例如：
 
 ```json
-["~/.codex-api-test"]
+[
+  {"provider": "codex", "path": "~/AI/客户 A/Codex", "isAPIOnly": true},
+  {"provider": "claude", "path": "~/AI/项目组/Claude"},
+  {"provider": "gemini", "path": "/data/团队/Gemini"}
+]
 ```
 
-默认配置目录是 `~/.config/codexbar-probe`，遵循 `XDG_CONFIG_HOME`。使用自定义 `--config` 时，将配置文件的扩展名替换为 `.api-homes.json`。每项填写绝对路径或以 `~/` 开头的路径，只填 API 专用目录。探针按目录订阅实时任务，沿同一节点上传用量。旧探针忽略这个文件，重新安装探针会保留它。
+Codex 目录默认按日志证据区分登录方式。仅在确认为 API 专用目录时勾选“API 专用”，为缺少登录证据的记录补充标签。三个工具的额外目录都计入用量、实时任务和每日价值。账户额度与订阅区间估值只使用主目录的数据。
+
+重新安装时，显式传入的列表替换该节点的额外目录。传入 `[]` 清空列表，省略参数沿用已有配置。移除目录后停止采集该目录，历史记录按原保留期展示。使用过旧版 Codex API 目录配置的探针会继承 `config.api-homes.json` 中的设置。
 
 Gemini 周限估值使用普通用量账本的请求 ID，只合并已确认属于同一账号的请求。升级探针后，能确定归属的历史请求会沿原同步通道回补。旧探针和未确认账号的记录仍计入普通 Token 统计。
 

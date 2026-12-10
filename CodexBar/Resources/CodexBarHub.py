@@ -78,6 +78,8 @@ def valid_record(rec):
         return False
     if rec.get("provider") not in VALID_PROVIDERS or rec.get("auth") not in ("unknown", "oauth", "api"):
         return False
+    if "subscriptionEligible" in rec and type(rec["subscriptionEligible"]) is not bool:
+        return False
     if not isinstance(rec.get("day"), str) or not re.fullmatch(r"20[0-9]{2}-[01][0-9]-[0-3][0-9]", rec["day"]):
         return False
     if any(not isinstance(rec.get(k), str) or len(rec[k]) > lim for k, lim in (("model", 120), ("project", 120), ("kind", 30), ("state", 30))):
@@ -154,26 +156,24 @@ def build_bundled_probe_script():
 
 
 INSTALL_SH_TEMPLATE = """#!/bin/sh
+# codexbar-installer-feature: additional-dirs
 set -eu
 
 HUB_URL=""
-NODE_ID=""
-PROVIDERS="codex,claude,gemini"
-EXTRA_ARGS=""
+read_hub_url() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --hub) HUB_URL="$2"; shift 2 ;;
+            --node|--providers|--additional-dirs|--config|--state-dir|--codex-home|--claude-home|--gemini-home) shift 2 ;;
+            --pure-readonly|--no-service) shift ;;
+            *) echo "CodexBar: 安装选项无效" >&2; return 1 ;;
+        esac
+    done
+}
+read_hub_url "$@"
 
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --hub) HUB_URL="$2"; shift 2 ;;
-        --node) NODE_ID="$2"; shift 2 ;;
-        --providers) PROVIDERS="$2"; shift 2 ;;
-        --pure-readonly) EXTRA_ARGS="$EXTRA_ARGS --pure-readonly"; shift 1 ;;
-        --no-service) EXTRA_ARGS="$EXTRA_ARGS --no-service"; shift 1 ;;
-        *) shift 1 ;;
-    esac
-done
-
-if [ -z "$HUB_URL" ] || [ -z "$NODE_ID" ]; then
-    echo "CodexBar: 缺少 --hub 或 --node 参数" >&2
+if [ -z "$HUB_URL" ]; then
+    echo "CodexBar: 缺少 --hub 参数" >&2
     exit 1
 fi
 
@@ -198,12 +198,10 @@ fi
 SHARE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/codexbar-probe"
 mkdir -p "$SHARE_DIR"
 chmod 700 "$SHARE_DIR"
-TMP_SCRIPT="$SHARE_DIR/probe.py.tmp.$$"
+TMP_SCRIPT="$(mktemp "$SHARE_DIR/.probe-install.XXXXXXXX")"
+trap 'rm -f "$TMP_SCRIPT"' EXIT
 curl --noproxy '*' -fsSL "${HUB_URL%/}/probe.py" -o "$TMP_SCRIPT" 2>/dev/null || curl -fsSL "${HUB_URL%/}/probe.py" -o "$TMP_SCRIPT"
-chmod 700 "$TMP_SCRIPT"
-mv "$TMP_SCRIPT" "$SHARE_DIR/probe.py"
-
-CODEXBAR_TOKEN="$CODEXBAR_TOKEN" "$PYTHON_BIN" "$SHARE_DIR/probe.py" install --hub "$HUB_URL" --node "$NODE_ID" --providers "$PROVIDERS" $EXTRA_ARGS
+"$PYTHON_BIN" "$TMP_SCRIPT" install "$@"
 """
 
 
@@ -478,14 +476,24 @@ class HubStore:
                     rev += 1
                 for rec in records:
                     existing = self.conn.execute("SELECT payload FROM records WHERE node=? AND id=?", (node_id, rec["id"])).fetchone()
-                    if existing:
-                        prev = json.loads(existing[0])
-                        if rec["provider"] == "codex":
-                            if rec["kind"] == "activity" and rec["observedAt"] < prev["observedAt"]:
-                                continue
+                    prev = json.loads(existing[0]) if existing else None
+                    if prev and rec["kind"] == "activity" and rec["observedAt"] < prev["observedAt"]:
+                        continue
+                    has_role = "subscriptionEligible" in rec
+                    if prev and has_role:
+                        # 来源端已按请求 ID 对账, 改正目录归属时不沿用另一目录的金额依据
+                        if rec["subscriptionEligible"] != prev.get("subscriptionEligible", True):
+                            prev = None
+                    elif prev and "subscriptionEligible" in prev:
+                        rec["subscriptionEligible"] = prev["subscriptionEligible"]
+                    if rec.get("subscriptionEligible") is False:
+                        rec.pop("accountKey", None)
+                    if prev:
+                        if rec["provider"] == "codex" and not has_role:
                             if rec["auth"] == "unknown" and (rec["kind"] != "activity" or rec["observedAt"] == prev["observedAt"]):
                                 rec["auth"] = prev["auth"]
-                        if "geminiAccountKey" not in payload and rec["provider"] == "gemini" and account_key(prev.get("accountKey")):
+                        if ("geminiAccountKey" not in payload and rec["provider"] == "gemini"
+                                and rec.get("subscriptionEligible", True) and account_key(prev.get("accountKey"))):
                             rec.setdefault("accountKey", prev["accountKey"])
                         for k in COUNTERS:
                             rec[k] = max(rec[k], prev.get(k, 0))
@@ -505,7 +513,8 @@ class HubStore:
                         (node_id, rec["id"], rec["day"], rev, encode_json(rec))
                     )
                     acc = account_key(rec.get("accountKey"))
-                    if acc and rec["provider"] == "gemini" and rec["kind"] == "usage" and rec["auth"] == "oauth":
+                    if (acc and rec["provider"] == "gemini" and rec["kind"] == "usage"
+                            and rec["auth"] == "oauth" and rec.get("subscriptionEligible", True)):
                         self.conn.execute("INSERT OR REPLACE INTO gemini_usage_accounts VALUES(?,?,?,?)", (node_id, rec["id"], acc, rec["observedAt"]))
                     elif rec["provider"] == "gemini" and rec["kind"] == "usage":
                         self.conn.execute("DELETE FROM gemini_usage_accounts WHERE node=? AND id=?", (node_id, rec["id"]))
@@ -634,7 +643,7 @@ class HubStore:
         unique = {}
         for (raw,) in rows:
             r = json.loads(raw)
-            if r["id"] not in unique:
+            if r.get("subscriptionEligible", True) and r["id"] not in unique:
                 unique[r["id"]] = {"id": r["id"], "at": r["observedAt"], "model": r["model"],
                                    "tokens": {"input": r["input"], "cached": r["cacheRead"],
                                               "cacheWrite": r["cacheWrite"], "output": r["output"]}}

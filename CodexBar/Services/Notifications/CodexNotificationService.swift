@@ -247,7 +247,7 @@ final class CodexNotificationService: NSObject {
     func reconcileRemoteActivity(tasks: [String: [RemoteActivityTask]], states: [String: String]) {
         remoteWaitingTaskIDs = Set(tasks.flatMap { sourceID, values in
             values.compactMap { task -> UUID? in
-                let health = states[RemoteActivityController.connectionKey(sourceID, provider: task.provider)] ?? states[sourceID]
+                let health = RemoteActivityController.taskConnectionState(sourceID: sourceID, provider: task.provider, states: states)
                 guard health == "实时连接", task.state == "waiting", task.hasBlockingInputRequest != false else { return nil }
                 return ActivityPresentationModel.taskID(source: sourceID, task: task.id, startedAt: task.startedAt)
             }

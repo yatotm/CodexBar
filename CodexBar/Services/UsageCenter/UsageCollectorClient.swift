@@ -175,8 +175,6 @@ private final nonisolated class UsageHTTPDelegate: NSObject, URLSessionTaskDeleg
 
 actor UsageCollectorClient {
     private static let keychainService = "io.github.yatotm.codexbar.usage-center"
-    private var claudeClockHome: String?
-    private var claudeClockMemo = Data()
 
     func saveToken(_ token: String, for sourceID: String) throws {
         guard !token.isEmpty else { return }
@@ -257,7 +255,7 @@ actor UsageCollectorClient {
         if source.includesCodex {
             arguments.append("--include-auth-type")
         }
-        return try await runCollector(source: source, arguments: arguments + Self.sourcePaths(source))
+        return try await runCollector(source: source, arguments: arguments + Self.sourcePaths(source) + source.additionalDirectoryArguments)
     }
 
     private static func sourcePaths(_ source: UsageSource) -> [String] {
@@ -326,15 +324,29 @@ actor UsageCollectorClient {
         _ = try await runCollector(source: source, arguments: arguments)
     }
 
-    func configureGemini(source: UsageSource, install: Bool) async throws {
-        guard source.transport == .local || source.transport == .ssh, source.validationError == nil else {
-            throw UsageCenterError(message: "请通过本机或 SSH 在 Gemini 所在机器接入")
+    func reconcileLocalBridges(for source: UsageSource, previous: UsageSource?) async throws {
+        guard source.transport == .local,
+              let probe = Bundle.main.url(forResource: "CodexBarProbe", withExtension: "py") else {
+            throw UsageCenterError(message: "本机状态栏桥接工具不可用")
         }
-        var arguments = [install ? "install-gemini" : "uninstall-gemini"]
-        if !source.geminiHome.isEmpty {
-            arguments += ["--gemini-home", source.geminiHome]
+        var arguments = try ["local-bridges", "--providers", source.isEnabled ? source.enabledProviderNames.joined(separator: ",") : ""]
+            + Self.sourcePaths(source) + source.additionalDirectoryArguments
+        if !source.bridgeStatusLine {
+            arguments.append("--pure-readonly")
         }
-        _ = try await runCollector(source: source, arguments: arguments)
+        struct PreviousHomes: Encodable {
+            let claudeHome: String
+            let geminiHome: String
+            let additionalDirectories: [UsageDataDirectory]
+        }
+        let prior = try previous.map {
+            try JSONEncoder().encode(PreviousHomes(
+                claudeHome: $0.claudeHome,
+                geminiHome: $0.geminiHome,
+                additionalDirectories: $0.additionalDirectories ?? []
+            ))
+        } ?? Data()
+        _ = try await runLocalCollector(script: probe, arguments: arguments, input: prior, outputLimit: 4096)
     }
 
     func fetchLocalGeminiValuation(source: UsageSource, scan: Bool) async throws -> GeminiValuationEvidence {
@@ -372,68 +384,43 @@ actor UsageCollectorClient {
         return try JSONDecoder().decode(GeminiValuationEvidence.self, from: data)
     }
 
-    nonisolated struct LocalZeroHookSnapshot: Decodable {
+    nonisolated struct LocalActivitySnapshot: Decodable, Sendable {
         let tasks: [RemoteActivityTask]
         let quotas: [UsageQuotaObservation]
-        var geminiAccountKey: String?
-        var claudeClockMemo: String?
+        let geminiAccountKey: String?
+
+        var isValid: Bool {
+            let frame = RemoteActivityFrame(
+                schema: 1,
+                epoch: String(repeating: "0", count: 32),
+                revision: 0,
+                sentAt: Date().timeIntervalSince1970,
+                tasks: tasks
+            )
+            return frame.isValid && quotas.count <= 3 && quotas.allSatisfy(\.isValid)
+        }
     }
 
-    func fetchLocalZeroHookSnapshot(source: UsageSource, probeURL: URL? = Bundle.main.url(forResource: "CodexBarProbe", withExtension: "py")) async throws -> LocalZeroHookSnapshot {
+    func streamLocalActivity(
+        source: UsageSource, probeURL: URL? = Bundle.main.url(forResource: "CodexBarProbe", withExtension: "py"),
+        receive: @escaping @MainActor @Sendable (LocalActivitySnapshot) async throws -> Bool
+    ) async throws {
         guard source.transport == .local, let probeURL else {
-            return LocalZeroHookSnapshot(tasks: [], quotas: [])
+            throw UsageCenterError(message: "本机实时采集器不可用")
         }
-        let candidates = (CodexCLIResolver.environment["PATH"] ?? "").split(separator: ":").map { "\($0)/python3" }
-            + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
-        guard let python = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            return LocalZeroHookSnapshot(tasks: [], quotas: [])
+        let arguments = try ["-B", probeURL.path, "local-live", "--providers", source.enabledProviderNames.joined(separator: ",")]
+            + Self.sourcePaths(source) + source.additionalDirectoryArguments
+        let next = Data("snapshot\n".utf8)
+        try await ActivityStreamClient.runLines(
+            executable: ActivityStreamClient.python,
+            arguments: arguments,
+            initialState: (),
+            initialInput: next
+        ) { line, _ in
+            let snapshot = try JSONDecoder().decode(LocalActivitySnapshot.self, from: line)
+            guard snapshot.isValid else { throw UsageCenterError(message: "本机实时快照格式无效") }
+            return try await receive(snapshot) ? next : nil
         }
-        let snippet = """
-        import importlib.util, json, pathlib, sys, time
-        p = pathlib.Path(sys.argv[1])
-        spec = importlib.util.spec_from_file_location("probe", p)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        col = mod.load_collector_module()
-        homes = mod.default_homes()
-        if sys.argv[2]: homes["claude"] = pathlib.Path(sys.argv[2]).expanduser()
-        if sys.argv[3]: homes["gemini"] = pathlib.Path(sys.argv[3]).expanduser()
-        enabled = set(sys.argv[4].split(",")) if sys.argv[4] else set()
-        now = time.time()
-        tasks = []
-        quotas = []
-        account = None
-        clocks = {}
-        if "claude" in enabled:
-            clocks = json.loads(sys.stdin.buffer.read() or b"{}")
-            tasks.extend(mod.read_claude_live_tasks(homes["claude"], col, now, clocks))
-            q = mod.read_live_quota(homes["claude"], "claude")
-            if q: quotas.append(q)
-        if "gemini" in enabled:
-            tasks.extend(mod.read_gemini_live_tasks(homes["gemini"], col, now))
-            state = mod.read_live_state(homes["gemini"])
-            account = state.get("activeAccount")
-            q = mod.read_live_quota(homes["gemini"], "gemini", state)
-            if q: quotas.append(q)
-        memo = json.dumps(clocks, separators=(",", ":"))
-        print(json.dumps({"tasks": tasks, "quotas": quotas, "geminiAccountKey": account,
-                          "claudeClockMemo": memo if len(memo) <= 262144 else "{}"}))
-        """
-        let wanted = [source.includesClaude ? "claude" : nil, source.includesGemini ? "gemini" : nil].compactMap(\.self).joined(separator: ",")
-        guard !wanted.isEmpty else { return LocalZeroHookSnapshot(tasks: [], quotas: []) }
-        let data = try await UsageCommandRunner.run(
-            executable: python,
-            arguments: ["-B", "-c", snippet, probeURL.path, source.claudeHome, source.geminiHome, wanted],
-            input: source.includesClaude && source.claudeHome == claudeClockHome ? claudeClockMemo : Data(),
-            timeout: 8
-        )
-        try Task.checkCancellation()
-        var snapshot = try JSONDecoder().decode(LocalZeroHookSnapshot.self, from: data)
-        // 本机每次采集使用短进程, 游标只在内存中交接
-        claudeClockHome = source.claudeHome
-        claudeClockMemo = Data((snapshot.claudeClockMemo ?? "").utf8)
-        snapshot.claudeClockMemo = nil
-        return snapshot
     }
 
     func fetchTokenHistory(source: UsageSource, account: String, scan: Bool) async throws -> UsageSourceTokenEvidence {

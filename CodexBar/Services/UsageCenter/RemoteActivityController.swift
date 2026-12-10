@@ -197,12 +197,47 @@ nonisolated enum ActivityStreamClient {
     }
 
     static func run(source: UsageSource, backend: ActivityBackend = .claudeHooks, receive: @escaping @Sendable (RemoteActivityFrame) async -> Void) async throws {
+        let command = backend == .claudeHooks && !source.claudeHome.isEmpty ? ["stream", "--claude-home", source.claudeHome] : ["stream"]
+        let executable = source.transport == .local ? python : "/usr/bin/ssh"
+        let arguments = source.transport == .local
+            ? [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(backend.installedScript).path] + command
+            : sshArguments(source, command: "exec python3 \"$HOME/\(backend.installedScript)\" " + command.map(quote).joined(separator: " "))
+        try await runLines(executable: executable, arguments: arguments, initialState: RemoteActivityFrame?.none) { line, lastFrame in
+            let frame = try JSONDecoder().decode(RemoteActivityFrame.self, from: line)
+            guard frame.isValid,
+                  lastFrame == nil || (lastFrame?.epoch == frame.epoch && frame.revision >= lastFrame!.revision) else {
+                throw UsageCenterError(message: "实时状态协议无效")
+            }
+            // 同一版本的保活帧只确认连接健康, 不反复刷新整个菜单
+            if backend == .sharedCodex || lastFrame?.revision != frame.revision || lastFrame?.tasks != frame.tasks {
+                await receive(frame)
+            }
+            lastFrame = frame
+            return try JSONSerialization.data(withJSONObject: ["epoch": frame.epoch, "ack": frame.revision]) + Data([10])
+        }
+    }
+
+    static func runLines<State: Sendable>(
+        executable: String, arguments: [String], initialState: State, initialInput: Data = Data(),
+        consume: @escaping @Sendable (Data, inout State) async throws -> Data?
+    ) async throws {
         let cancellation = ActivityStreamCancellation()
+        let reader = Task.detached(priority: .utility) {
+            try await stream(
+                executable: executable,
+                arguments: arguments,
+                cancellation: cancellation,
+                initialState: initialState,
+                initialInput: initialInput,
+                consume: consume
+            )
+        }
         try await withTaskCancellationHandler {
-            try await Task.detached(priority: .utility) {
-                try await stream(source: source, backend: backend, cancellation: cancellation, receive: receive)
-            }.value
-        } onCancel: { cancellation.cancel() }
+            try await reader.value
+        } onCancel: {
+            reader.cancel()
+            cancellation.cancel()
+        }
     }
 
     private static func waitForRead(output: Int32, cancellation: Int32) async -> (result: Int32, cancelled: Bool) {
@@ -226,19 +261,15 @@ nonisolated enum ActivityStreamClient {
         return Data(bytes.prefix(count))
     }
 
-    private static func stream(
-        source: UsageSource,
-        backend: ActivityBackend,
-        cancellation: ActivityStreamCancellation,
-        receive: @escaping @Sendable (RemoteActivityFrame) async -> Void
+    private static func stream<State: Sendable>(
+        executable: String, arguments: [String], cancellation: ActivityStreamCancellation,
+        initialState: State, initialInput: Data, consume: @Sendable (Data, inout State) async throws -> Data?
     ) async throws {
+        try Task.checkCancellation()
         let process = Process()
         let input = Pipe(), output = Pipe()
-        process.executableURL = URL(fileURLWithPath: source.transport == .local ? python : "/usr/bin/ssh")
-        let arguments = backend == .claudeHooks && !source.claudeHome.isEmpty ? ["stream", "--claude-home", source.claudeHome] : ["stream"]
-        process.arguments = source.transport == .local
-            ? [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(backend.installedScript).path] + arguments
-            : sshArguments(source, command: "exec python3 \"$HOME/\(backend.installedScript)\" " + arguments.map(quote).joined(separator: " "))
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
         process.environment = CodexCLIResolver.environment
         process.standardInput = input
         process.standardOutput = output
@@ -253,7 +284,10 @@ nonisolated enum ActivityStreamClient {
             }
         }
         var buffer = Data()
-        var lastFrame: RemoteActivityFrame?
+        var state = initialState
+        if !initialInput.isEmpty {
+            try input.fileHandleForWriting.write(contentsOf: initialInput)
+        }
         while true {
             let result = await waitForRead(output: output.fileHandleForReading.fileDescriptor, cancellation: cancellation.pipe.fileHandleForReading.fileDescriptor)
             if result.cancelled {
@@ -268,19 +302,12 @@ nonisolated enum ActivityStreamClient {
             buffer.append(data)
             guard buffer.count <= 512 * 1024 else { throw UsageCenterError(message: "实时数据超出大小限制") }
             while let newline = buffer.firstIndex(of: 10) {
-                let frame = try JSONDecoder().decode(RemoteActivityFrame.self, from: buffer[..<newline])
+                let line = Data(buffer[..<newline])
                 buffer.removeSubrange(...newline)
-                guard frame.isValid,
-                      lastFrame == nil || (lastFrame?.epoch == frame.epoch && frame.revision >= lastFrame!.revision) else {
-                    throw UsageCenterError(message: "实时状态协议无效")
-                }
-                // 同一版本的保活帧只确认连接健康, 不反复刷新整个菜单
-                if backend == .sharedCodex || lastFrame?.revision != frame.revision || lastFrame?.tasks != frame.tasks {
-                    await receive(frame)
-                }
-                lastFrame = frame
-                let ack = try JSONSerialization.data(withJSONObject: ["epoch": frame.epoch, "ack": frame.revision])
-                try input.fileHandleForWriting.write(contentsOf: ack + Data([10]))
+                try Task.checkCancellation()
+                guard let reply = try await consume(line, &state) else { return }
+                try Task.checkCancellation()
+                try input.fileHandleForWriting.write(contentsOf: reply)
             }
         }
     }
@@ -316,7 +343,13 @@ final class RemoteActivityController: ObservableObject {
         enabledSourceIDs = Set(defaults.stringArray(forKey: Self.settingsKey) ?? [])
     }
 
-    func setSources(_ sources: [UsageSource]) {
+    func setSources(_ supplied: [UsageSource]) {
+        // 附加目录由本机读取进程或远端探针订阅, 编辑目录不重连主监听器
+        let sources = supplied.map { supplied in
+            var source = supplied
+            source.additionalDirectories = nil
+            return source
+        }
         for source in self.sources where !sources.contains(source) {
             for backend in ActivityBackend.allCases {
                 let key = Self.connectionKey(source.id, provider: backend.provider)
@@ -361,30 +394,33 @@ final class RemoteActivityController: ObservableObject {
         }
     }
 
+    func invalidateLocalProbe(clearTasks: Bool) {
+        applyProbeSnapshot(
+            sourceID: "local",
+            tasks: clearTasks ? [] : probeTasks["local"] ?? [],
+            isOnline: false,
+            emitLiveNotifications: false
+        )
+    }
+
     func applyProbeSnapshot(
         sourceID: String,
         tasks incoming: [RemoteActivityTask],
         isOnline: Bool,
         emitLiveNotifications: Bool
     ) {
+        let primaryIDs = sourceID == "local" ? Set((backendTasks[Self.connectionKey(sourceID, provider: "codex")] ?? []).map(\.id)) : []
+        let liveTasks = incoming.filter { !primaryIDs.contains($0.id) }
         let now = Date().timeIntervalSince1970
         let frame = RemoteActivityFrame(
             schema: 1,
             epoch: String(repeating: "0", count: 32),
             revision: 1,
             sentAt: now,
-            tasks: incoming
+            tasks: liveTasks
         )
         let previous = probeTasks[sourceID] ?? []
         let canNotify = emitLiveNotifications && isOnline && probeConnected.contains(sourceID)
-        if canNotify {
-            for task in Self.liveTransitions(previous: previous, frame: frame, wasConnected: true) {
-                onTransition?(sourceID, task)
-            }
-            for task in Self.liveTerminals(previous: previous, frame: frame, wasConnected: true) {
-                terminalSubject.send((sourceID, task))
-            }
-        }
         probeTasks[sourceID] = incoming
         if isOnline {
             probeConnected.insert(sourceID)
@@ -393,7 +429,7 @@ final class RemoteActivityController: ObservableObject {
         }
         if sourceID == "local" {
             backendTasks[Self.connectionKey("local", provider: "claude")] = nil
-            for provider in ["claude", "gemini"] {
+            for provider in ["claude", "gemini", "additionalCodex"] {
                 states[Self.connectionKey("local", provider: provider)] = isOnline ? "实时连接" : "已暂停"
             }
         } else {
@@ -407,16 +443,31 @@ final class RemoteActivityController: ObservableObject {
             states[sourceID] = statusText
         }
         publishMergedTasks(for: sourceID)
+        if canNotify {
+            for task in Self.liveTransitions(previous: previous, frame: frame, wasConnected: true) {
+                onTransition?(sourceID, task)
+            }
+            for task in Self.liveTerminals(previous: previous, frame: frame, wasConnected: true) {
+                terminalSubject.send((sourceID, task))
+            }
+        }
     }
 
     private func publishMergedTasks(for sourceID: String) {
         let streamItems = ActivityBackend.allCases.flatMap { backendTasks[Self.connectionKey(sourceID, provider: $0.provider)] ?? [] }
         let streamIDs = Set(streamItems.map(\.id))
         let probeItems = (probeTasks[sourceID] ?? []).filter { !streamIDs.contains($0.id) }
-        let merged = streamItems + probeItems
+        // 主目录的 Codex 任务由本机活动监控器发布, 在这里仅用其 ID 排除重复观察
+        let displayedStreams = sourceID == "local" ? streamItems.filter { $0.provider != "codex" } : streamItems
+        let merged = displayedStreams + probeItems
         if tasks[sourceID] != merged {
             tasks[sourceID] = merged
         }
+    }
+
+    nonisolated static func taskConnectionState(sourceID: String, provider: String, states: [String: String]) -> String? {
+        let key = sourceID == "local" && provider == "codex" ? "additionalCodex" : provider
+        return states[connectionKey(sourceID, provider: key)] ?? states[sourceID]
     }
 
     nonisolated static func connectionKey(_ sourceID: String, provider: String) -> String {

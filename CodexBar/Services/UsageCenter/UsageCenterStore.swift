@@ -9,6 +9,7 @@ nonisolated struct UsageCenterError: LocalizedError {
 }
 
 private nonisolated enum UsageSQLValue {
+    case null
     case text(String)
     case integer(Int64)
     case real(Double)
@@ -57,6 +58,13 @@ actor UsageCenterStore {
             throw UsageCenterError(message: "用量数据库版本不受支持, 已保留原文件")
         }
         database = connection
+        var ready = false
+        defer {
+            if !ready {
+                sqlite3_close(connection)
+                database = nil
+            }
+        }
         sqlite3_busy_timeout(connection, 2000)
         try migrateSourcesTableIfNeeded(connection: connection, dbPath: path)
         try migrateRecordsTableIfNeeded(connection: connection)
@@ -67,7 +75,7 @@ actor UsageCenterStore {
         CREATE TABLE IF NOT EXISTS sources (
             id TEXT PRIMARY KEY, payload TEXT NOT NULL, name TEXT NOT NULL, auth TEXT NOT NULL,
             enabled INTEGER NOT NULL, codex INTEGER NOT NULL, claude INTEGER NOT NULL,
-            gemini INTEGER NOT NULL DEFAULT 0, gemini_plan TEXT NOT NULL DEFAULT '',
+            gemini INTEGER NOT NULL DEFAULT 0, gemini_plan TEXT NOT NULL DEFAULT '', additional_dirs TEXT,
             epoch TEXT NOT NULL DEFAULT '', cursor INTEGER NOT NULL DEFAULT 0,
             collected REAL NOT NULL DEFAULT 0, warnings TEXT NOT NULL DEFAULT '[]', quotas TEXT NOT NULL DEFAULT '[]');
         CREATE TABLE IF NOT EXISTS hub_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -79,48 +87,39 @@ actor UsageCenterStore {
             cacheWrite INTEGER NOT NULL, reasoning INTEGER NOT NULL, turns INTEGER NOT NULL,
             tools INTEGER NOT NULL, permissions INTEGER NOT NULL, compactions INTEGER NOT NULL,
             subagents INTEGER NOT NULL, durationMs INTEGER NOT NULL,
-            cacheWrite1h INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source, id));
+            cacheWrite1h INTEGER NOT NULL DEFAULT 0, subscriptionEligible INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(source, id));
         CREATE INDEX IF NOT EXISTS usage_day ON records(day);
         CREATE INDEX IF NOT EXISTS usage_identity ON records(id);
         """
         guard sqlite3_exec(connection, schema, nil, nil, nil) == SQLITE_OK else {
-            sqlite3_close(connection)
-            database = nil
             throw UsageCenterError(message: "用量数据库结构不可用, 已保留原文件")
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        ready = true
         return connection
     }
 
     private func migrateSourcesTableIfNeeded(connection: OpaquePointer, dbPath: String) throws {
-        var tableCheck: OpaquePointer?
-        defer { sqlite3_finalize(tableCheck) }
-        guard sqlite3_prepare_v2(
-            connection,
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'",
-            -1,
-            &tableCheck,
-            nil
-        ) == SQLITE_OK, sqlite3_step(tableCheck) == SQLITE_ROW else {
-            return
-        }
-        var infoQuery: OpaquePointer?
-        defer { sqlite3_finalize(infoQuery) }
-        guard sqlite3_prepare_v2(connection, "PRAGMA table_info(sources)", -1, &infoQuery, nil) == SQLITE_OK else {
-            return
-        }
         var columns = Set<String>()
-        while sqlite3_step(infoQuery) == SQLITE_ROW {
-            if let raw = sqlite3_column_text(infoQuery, 1) {
-                columns.insert(String(cString: raw))
+        do {
+            let info = try statement("PRAGMA table_info(sources)")
+            defer { sqlite3_finalize(info) }
+            while try nextRow(info) {
+                columns.insert(string(info, 1))
             }
         }
+        guard !columns.isEmpty else { return }
         if !columns.contains("gemini") {
             let backupPath = directory.appendingPathComponent("center-v1.backup.sqlite").path
             if FileManager.default.fileExists(atPath: dbPath), !FileManager.default.fileExists(atPath: backupPath) {
                 try? FileManager.default.copyItem(atPath: dbPath, toPath: backupPath)
             }
             _ = sqlite3_exec(connection, "ALTER TABLE sources ADD COLUMN gemini INTEGER NOT NULL DEFAULT 0;", nil, nil, nil)
+        }
+        if !columns.contains("additional_dirs"), sqlite3_exec(connection, "ALTER TABLE sources ADD COLUMN additional_dirs TEXT", nil, nil, nil) != SQLITE_OK {
+            // 另一个进程可在读取表结构之后先完成升级
+            let verify = try statement("SELECT additional_dirs FROM sources LIMIT 0")
+            sqlite3_finalize(verify)
         }
         if !columns.contains("gemini_plan") {
             _ = sqlite3_exec(connection, "ALTER TABLE sources ADD COLUMN gemini_plan TEXT NOT NULL DEFAULT '';", nil, nil, nil)
@@ -150,6 +149,11 @@ actor UsageCenterStore {
                 columns.insert(String(cString: raw))
             }
         }
+        if !columns.contains("subscriptionEligible"),
+           sqlite3_exec(connection, "ALTER TABLE records ADD COLUMN subscriptionEligible INTEGER NOT NULL DEFAULT 1", nil, nil, nil) != SQLITE_OK {
+            let verify = try statement("SELECT subscriptionEligible FROM records LIMIT 0")
+            sqlite3_finalize(verify)
+        }
         if !columns.contains("cacheWrite1h") {
             _ = sqlite3_exec(connection, "ALTER TABLE records ADD COLUMN cacheWrite1h INTEGER NOT NULL DEFAULT 0;", nil, nil, nil)
         }
@@ -165,6 +169,7 @@ actor UsageCenterStore {
         for (index, value) in values.enumerated() {
             let position = Int32(index + 1)
             let result: Int32 = switch value {
+            case .null: sqlite3_bind_null(statement, position)
             case let .text(string): sqlite3_bind_text(statement, position, string, -1, transient)
             case let .integer(integer): sqlite3_bind_int64(statement, position, integer)
             case let .real(real): sqlite3_bind_double(statement, position, real)
@@ -199,29 +204,34 @@ actor UsageCenterStore {
     func sources() throws -> [UsageSource] {
         let query = try statement("""
         SELECT s.payload, CASE WHEN s.auth='api' AND s.codex=1 THEN EXISTS(
-          SELECT 1 FROM records r WHERE r.source=s.id AND r.provider='codex' AND r.kind='usage' AND r.auth='oauth'
-        ) ELSE 0 END FROM sources s ORDER BY CASE WHEN s.id='local' THEN 0 ELSE 1 END, s.name
+          SELECT 1 FROM records r WHERE r.source=s.id AND r.provider='codex' AND r.kind='usage' AND r.auth='oauth' AND r.subscriptionEligible=1
+        ) ELSE 0 END, s.additional_dirs FROM sources s ORDER BY CASE WHEN s.id='local' THEN 0 ELSE 1 END, s.name
         """)
         defer { sqlite3_finalize(query) }
         var result: [UsageSource] = []
         while try nextRow(query) {
             var source = try decoder.decode(UsageSource.self, from: Data(string(query, 0).utf8))
             source.hasRecordedCodexOAuth = sqlite3_column_int(query, 1) != 0
+            if sqlite3_column_type(query, 2) != SQLITE_NULL {
+                source.additionalDirectories = try decoder.decode([UsageDataDirectory].self, from: Data(string(query, 2).utf8))
+            }
             result.append(source)
         }
         return result
     }
 
-    func save(_ source: UsageSource) throws {
+    func save(_ source: UsageSource, updateDirectories: Bool = true) throws {
         clearDashboardCache()
         if let error = source.validationError {
             throw UsageCenterError(message: error)
         }
         let payload = try jsonString(source)
+        let directories = updateDirectories ? source.additionalDirectories : nil
         try execute("""
-        INSERT INTO sources(id,payload,name,auth,enabled,codex,claude,gemini) VALUES(?,?,?,?,?,?,?,?)
+        INSERT INTO sources(id,payload,name,auth,enabled,codex,claude,gemini,additional_dirs) VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,name=excluded.name,auth=excluded.auth,
-        enabled=excluded.enabled,codex=excluded.codex,claude=excluded.claude,gemini=excluded.gemini
+        enabled=excluded.enabled,codex=excluded.codex,claude=excluded.claude,gemini=excluded.gemini,
+        additional_dirs=COALESCE(excluded.additional_dirs,sources.additional_dirs)
         """, [
             .text(source.id),
             .text(payload),
@@ -230,8 +240,17 @@ actor UsageCenterStore {
             .integer(source.isEnabled ? 1 : 0),
             .integer(source.includesCodex ? 1 : 0),
             .integer(source.includesClaude ? 1 : 0),
-            .integer(source.includesGemini ? 1 : 0)
+            .integer(source.includesGemini ? 1 : 0),
+            directories.map { try .text(UsageDataDirectory.validatedJSON(for: $0)) } ?? .null
         ])
+    }
+
+    func setProbeDirectories(_ directories: [UsageDataDirectory]?, nodeID: String) throws {
+        try execute(
+            "UPDATE sources SET additional_dirs=? WHERE id=? AND json_extract(payload,'$.transport')='probe'",
+            [directories.map { try .text(UsageDataDirectory.validatedJSON(for: $0)) } ?? .null, .text(nodeID)]
+        )
+        guard try sqlite3_changes(connect()) == 1 else { throw UsageCenterError(message: "探针节点已移除") }
     }
 
     func remove(_ source: UsageSource) throws {
@@ -254,6 +273,23 @@ actor UsageCenterStore {
         return UsageCursor(epoch: string(query, 0), revision: sqlite3_column_int64(query, 1))
     }
 
+    private func save(_ record: UsageRecord, sourceID: String) throws {
+        try execute("""
+        INSERT OR REPLACE INTO records(
+            source,id,provider,auth,day,session,model,project,kind,state,observed,
+            input,output,cacheRead,cacheWrite,reasoning,turns,tools,permissions,compactions,subagents,durationMs,cacheWrite1h,subscriptionEligible
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+            COALESCE(?,(SELECT subscriptionEligible FROM records WHERE source=? AND id=?),1))
+        """, [
+            .text(sourceID), .text(record.id), .text(record.provider), .text(record.auth), .text(record.day),
+            .text(record.session), .text(record.model), .text(record.project), .text(record.kind), .text(record.state),
+            .real(record.observedAt), .integer(record.input), .integer(record.output), .integer(record.cacheRead),
+            .integer(record.cacheWrite), .integer(record.reasoning), .integer(record.turns), .integer(record.tools),
+            .integer(record.permissions), .integer(record.compactions), .integer(record.subagents), .integer(record.durationMs),
+            .integer(record.cacheWrite1h ?? 0), record.subscriptionEligible.map { .integer($0 ? 1 : 0) } ?? .null, .text(sourceID), .text(record.id)
+        ])
+    }
+
     func apply(_ envelope: UsageEnvelope, source: UsageSource) throws {
         guard envelope.isValid else { throw UsageCenterError(message: "统计端协议或数据无效, 未覆盖缓存") }
         if envelope.reset || !envelope.records.isEmpty {
@@ -269,19 +305,7 @@ actor UsageCenterStore {
                 try execute("DELETE FROM records WHERE source=?", [.text(source.id)])
             }
             for record in envelope.records {
-                try execute("""
-                INSERT OR REPLACE INTO records(
-                    source,id,provider,auth,day,session,model,project,kind,state,observed,
-                    input,output,cacheRead,cacheWrite,reasoning,turns,tools,permissions,compactions,subagents,durationMs,cacheWrite1h
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """, [
-                    .text(source.id), .text(record.id), .text(record.provider), .text(record.auth), .text(record.day),
-                    .text(record.session), .text(record.model), .text(record.project), .text(record.kind), .text(record.state),
-                    .real(record.observedAt), .integer(record.input), .integer(record.output), .integer(record.cacheRead),
-                    .integer(record.cacheWrite), .integer(record.reasoning), .integer(record.turns), .integer(record.tools),
-                    .integer(record.permissions), .integer(record.compactions), .integer(record.subagents), .integer(record.durationMs),
-                    .integer(record.cacheWrite1h ?? 0)
-                ])
+                try save(record, sourceID: source.id)
             }
             let planValue = envelope.geminiPlan ?? ""
             try execute("""
@@ -345,7 +369,7 @@ actor UsageCenterStore {
             ROW_NUMBER() OVER(PARTITION BY r.id ORDER BY (r.input+r.output+r.cacheRead+r.cacheWrite) DESC,r.cacheWrite1h DESC,r.observed DESC,r.source) AS pos
             FROM records r JOIN sources s ON s.id=r.source
             WHERE s.enabled=1 AND s.claude=1 AND (?=0 OR s.id='local') AND r.provider='claude'
-            AND r.kind='usage' AND r.auth!='api' AND r.observed>=?
+            AND r.kind='usage' AND r.auth!='api' AND r.subscriptionEligible=1 AND r.observed>=?
         )
         SELECT id,observed,model,input,cacheRead,cacheWrite,output,cacheWrite1h FROM ranked WHERE pos=1
         """
@@ -405,19 +429,7 @@ actor UsageCenterStore {
             }
             for record in records where record.isValid {
                 guard let nodeId = record.nodeId, !nodeId.isEmpty else { continue }
-                try execute("""
-                INSERT OR REPLACE INTO records(
-                    source,id,provider,auth,day,session,model,project,kind,state,observed,
-                    input,output,cacheRead,cacheWrite,reasoning,turns,tools,permissions,compactions,subagents,durationMs,cacheWrite1h
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """, [
-                    .text(nodeId), .text(record.id), .text(record.provider), .text(record.auth), .text(record.day),
-                    .text(record.session), .text(record.model), .text(record.project), .text(record.kind), .text(record.state),
-                    .real(record.observedAt), .integer(record.input), .integer(record.output), .integer(record.cacheRead),
-                    .integer(record.cacheWrite), .integer(record.reasoning), .integer(record.turns), .integer(record.tools),
-                    .integer(record.permissions), .integer(record.compactions), .integer(record.subagents), .integer(record.durationMs),
-                    .integer(record.cacheWrite1h ?? 0)
-                ])
+                try save(record, sourceID: nodeId)
             }
             try execute("INSERT OR REPLACE INTO hub_state VALUES('epoch', ?)", [.text(epoch)])
             try execute("INSERT OR REPLACE INTO hub_state VALUES('cursor', ?)", [.text(String(cursor))])
@@ -507,7 +519,7 @@ actor UsageCenterStore {
         let sql = """
         WITH available AS (
         SELECT r.*,s.name AS machine,
-        CASE WHEN r.provider='codex' AND s.auth!='unknown' AND json_extract(s.payload,'$.transport')!='probe' THEN s.auth END AS sourceAuth
+        CASE WHEN r.provider='codex' AND r.subscriptionEligible=1 AND s.auth!='unknown' AND json_extract(s.payload,'$.transport')!='probe' THEN s.auth END AS sourceAuth
         FROM records r JOIN sources s ON s.id=r.source WHERE s.enabled=1 AND (?=0 OR s.id='local')
         AND ((r.provider='codex' AND s.codex=1) OR (r.provider='claude' AND s.claude=1) OR (r.provider='gemini' AND s.gemini=1))
         AND r.day>=date('now',?) AND (?='' OR r.source=?) AND (?='' OR r.provider=?) \(onlyUsage ? "AND r.kind='usage'" : "")),
@@ -587,7 +599,7 @@ actor UsageCenterStore {
         var result = UsageDashboard()
         let total = try statement(
             cachedSelection + " SELECT " + Self.metricsSQL
-                + ", MAX(provider='codex' AND kind='usage' AND authGroup='oauth') FROM chosen",
+                + ", MAX(provider='codex' AND kind='usage' AND subscriptionEligible=1 AND authGroup='oauth') FROM chosen",
             values: []
         )
         defer { sqlite3_finalize(total) }

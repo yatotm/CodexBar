@@ -68,6 +68,96 @@ struct UsageDailyValueTests {
         #expect(remaining.count == 1 && remaining[0].rows.first { $0.auth == "oauth" }?.tokens == 276000)
     }
 
+    @Test func additionalDirectoriesContributeToDailyValueWithoutContributingToSubscription() async throws {
+        let directory = try TestDirectory()
+        defer { try? directory.remove() }
+        let store = UsageCenterStore(directory: directory.url)
+        var local = UsageSource.local
+        local.codexAuthentication = .oauth
+        local.additionalDirectories = [.init(provider: .codex, path: "~/alternate")]
+        let node = UsageSource(id: "probe", name: "Probe", transport: .probe, includesClaude: true)
+        try await store.save(local)
+        try await store.save(node)
+        let now = Date()
+        let main = roleRecord("a", provider: "claude", auth: "oauth", eligible: nil, now: now)
+        let extra = roleRecord("b", provider: "claude", auth: "oauth", eligible: false, now: now)
+        let codex = roleRecord("c", provider: "codex", auth: "unknown", eligible: false, now: now)
+        try await store.apply(.init(
+            protocol: 1,
+            epoch: UUID().uuidString,
+            cursor: 3,
+            reset: true,
+            hasMore: false,
+            generatedAt: now.timeIntervalSince1970,
+            records: [main, extra, codex],
+            warnings: [],
+            quotas: [],
+            retentionDays: 210,
+            scanComplete: true,
+            currentCodexAuthentication: nil,
+            geminiPlan: nil
+        ), source: local)
+        let remote = roleRecord("d", provider: "claude", auth: "oauth", eligible: false, now: now, nodeID: node.id)
+        let duplicate = roleRecord("a", provider: "claude", auth: "oauth", eligible: false, now: now, nodeID: node.id)
+        try await store.applyHubBatch(
+            epoch: UUID().uuidString,
+            cursor: 2,
+            reset: false,
+            generatedAt: now.timeIntervalSince1970,
+            nodes: [node],
+            nodeStatuses: [:],
+            records: [remote, duplicate]
+        )
+        var legacyCopy = remote
+        legacyCopy.subscriptionEligible = nil
+        try await store.applyHubBatch(
+            epoch: UUID().uuidString,
+            cursor: 3,
+            reset: false,
+            generatedAt: now.timeIntervalSince1970,
+            nodes: [],
+            nodeStatuses: [:],
+            records: [legacyCopy]
+        )
+        let days = try await store.dailyValues(filter: .init())
+        let rows = try #require(days.first?.rows)
+        #expect(rows.first { $0.provider == "claude" && $0.auth == "oauth" }?.tokens == 3300)
+        #expect(rows.first { $0.provider == "codex" && $0.auth == "unknown" }?.tokens == 1100)
+        #expect(rows.allSatisfy { $0.dollars != nil })
+        #expect(try await store.claudeSubscriptionIDs() == [main.id])
+        let dashboard = try await store.dashboard(filter: .init(sourceID: local.id))
+        #expect(!dashboard.hasCodexOAuthUsage)
+    }
+
+    private func roleRecord(_ id: String, provider: String, auth: String, eligible: Bool?, now: Date, nodeID: String? = nil) -> UsageRecord {
+        let day = String(ISO8601DateFormatter().string(from: now).prefix(10))
+        return UsageRecord(
+            id: String(repeating: id, count: 64),
+            provider: provider,
+            auth: auth,
+            day: day,
+            session: String(repeating: "a", count: 64),
+            model: provider == "codex" ? "gpt-6.2-sol" : "claude-sonnet-5.5",
+            project: "sample",
+            kind: "usage",
+            state: "",
+            observedAt: now.timeIntervalSince1970,
+            input: 1000,
+            output: 100,
+            cacheRead: 0,
+            cacheWrite: 0,
+            reasoning: 0,
+            turns: 0,
+            tools: 0,
+            permissions: 0,
+            compactions: 0,
+            subagents: 0,
+            durationMs: 0,
+            nodeId: nodeID,
+            subscriptionEligible: eligible
+        )
+    }
+
     @Test func partiallyPricedModelKeepsKnownAmountAndUnpricedTokens() throws {
         var valuation = UsageDailyValuation(prices: .init(bundle: Bundle(for: UsageCenterStore.self)))
         for cached: Int64 in [20000, 4000, 20000] {
@@ -103,5 +193,13 @@ struct UsageDailyValueTests {
         #expect(uncertain.tokens == 1000000 && uncertain.dollars == 2.5 ... 4)
         let known = try #require(days[0].rows.first { $0.provider == "claude" && $0.auth == "oauth" })
         #expect(known.dollars == 2.8 ... 2.8)
+    }
+}
+
+private extension UsageCenterStore {
+    func claudeSubscriptionIDs() throws -> [String] {
+        var ids: [String] = []
+        try forEachClaudeUsageRecord(since: 0, localOnly: false) { ids.append($0.id) }
+        return ids
     }
 }

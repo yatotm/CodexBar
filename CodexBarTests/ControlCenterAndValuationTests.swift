@@ -72,7 +72,8 @@ struct ControlCenterAndValuationTests {
         }
     }
 
-    @Test func localClaudeSnapshotUsesTaskTimeAcrossPolls() async throws {
+    @Test(arguments: [false, true])
+    func localClaudeSnapshotUsesTaskTimeAcrossPolls(inAdditionalDirectory: Bool) async throws {
         let temp = try TestDirectory()
         defer { try? temp.remove() }
         let home = temp.url
@@ -87,29 +88,77 @@ struct ControlCenterAndValuationTests {
         let registration: [String: Any] = ["pid": pid, "sessionId": session, "status": "busy", "startedAt": now - 54000, "statusUpdatedAt": now - 1]
         try JSONSerialization.data(withJSONObject: registration).write(to: worker)
         var source = UsageSource.local
-        source.claudeHome = home.path
+        source.claudeHome = inAdditionalDirectory ? home.appendingPathComponent("unused-primary").path : home.path
+        if inAdditionalDirectory {
+            source.additionalDirectories = [.init(provider: .claude, path: home.path)]
+        }
         let client = UsageCollectorClient()
         let probe = try #require(Bundle(for: AppUpdater.self).url(forResource: "CodexBarProbe", withExtension: "py"))
-        let unverified = try await client.fetchLocalZeroHookSnapshot(source: source, probeURL: probe)
-        let task = try #require(unverified.tasks.first)
-        #expect(task.lifecycleComplete == false)
-        let row = ActivityPresentationModel.taskSnapshot(task, id: UUID())
-        let stage = try #require(row.stageTitle)
-        #expect(CodexActivityTaskDetails.components(for: row, now: Date(), isWaiting: false) == [stage])
-        func prompt(_ at: Int) -> String {
-            #"{"type":"user","sessionId":"timing-test","timestamp":\#(at),"origin":{"kind":"human"},"message":{"content":"work"}}"#
+        var reads = 0
+        try await client.streamLocalActivity(source: source, probeURL: probe) { snapshot in
+            let task = try #require(snapshot.tasks.first)
+            func prompt(_ at: Int) -> String {
+                #"{"type":"user","sessionId":"timing-test","timestamp":\#(at),"origin":{"kind":"human"},"message":{"content":"work"}}"#
+            }
+            defer { reads += 1 }
+            switch reads {
+            case 0:
+                #expect(task.lifecycleComplete == false)
+                let row = ActivityPresentationModel.taskSnapshot(task, id: UUID())
+                let stage = try #require(row.stageTitle)
+                #expect(CodexActivityTaskDetails.components(for: row, now: Date(), isWaiting: false) == [stage])
+                try (prompt(now - 60) + "\n").write(to: transcript, atomically: false, encoding: .utf8)
+            case 1:
+                #expect(task.startedAt == Double(now - 60))
+                let stop = #"{"type":"system","sessionId":"timing-test","timestamp":\#(now - 30),"subtype":"turn_duration"}"#
+                let file = try FileHandle(forWritingTo: transcript)
+                defer { try? file.close() }
+                try file.seekToEnd()
+                try file.write(contentsOf: Data((stop + "\n" + prompt(now - 5) + "\n").utf8))
+            default:
+                #expect(task.startedAt == Double(now - 5))
+                #expect(task.lifecycleComplete == true)
+                return false
+            }
+            return true
         }
-        try (prompt(now - 60) + "\n").write(to: transcript, atomically: false, encoding: .utf8)
-        let first = try await client.fetchLocalZeroHookSnapshot(source: source, probeURL: probe)
-        #expect(first.tasks.first?.startedAt == Double(now - 60))
-        let stop = #"{"type":"system","sessionId":"timing-test","timestamp":\#(now - 30),"subtype":"turn_duration"}"#
-        let file = try FileHandle(forWritingTo: transcript)
-        defer { try? file.close() }
-        try file.seekToEnd()
-        try file.write(contentsOf: Data((stop + "\n" + prompt(now - 5) + "\n").utf8))
-        let second = try await client.fetchLocalZeroHookSnapshot(source: source, probeURL: probe)
-        #expect(second.tasks.first?.startedAt == Double(now - 5))
-        #expect(second.tasks.first?.lifecycleComplete == true)
+        #expect(reads == 3)
+    }
+
+    @Test func localAdditionalCodexUsesItsOwnHealthAndPresentation() throws {
+        let suite = "AdditionalLive." + UUID().uuidString
+        let prefs = try #require(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let controller = RemoteActivityController(defaults: prefs)
+        var primaryUpdates = 0
+        controller.onLocalCodexUpdate = { _, _, _, _ in primaryUpdates += 1 }
+        let now = Date()
+        let task = RemoteActivityTask(
+            id: String(repeating: "a", count: 64),
+            provider: "codex",
+            state: "running",
+            project: "extra",
+            updatedAt: now.timeIntervalSince1970,
+            startedAt: now.timeIntervalSince1970 - 3,
+            modelName: "example"
+        )
+        controller.applyProbeSnapshot(sourceID: "local", tasks: [task], isOnline: true, emitLiveNotifications: true)
+        func presentation() -> CodexActivitySnapshot {
+            ActivityPresentationModel.merge(
+                local: .empty,
+                tasks: controller.tasks,
+                states: controller.states,
+                enabled: [],
+                sources: [.local],
+                scope: .codex,
+                now: now
+            )
+        }
+        #expect(presentation().runningTasks.first?.projectName == "extra")
+        controller.invalidateLocalProbe(clearTasks: false)
+        #expect(presentation().runningTasks.isEmpty && presentation().unconfirmedTasks.count == 1)
+        controller.invalidateLocalProbe(clearTasks: true)
+        #expect(!presentation().hasTaskCenterContent && primaryUpdates == 0)
     }
 
     @Test func localSnapshotLeavesBundledResourcesUntouched() async throws {
@@ -123,7 +172,7 @@ struct ControlCenterAndValuationTests {
         var source = UsageSource.local
         source.claudeHome = temp.url.appendingPathComponent("claude").path
         let probe = temp.url.appendingPathComponent("CodexBarProbe.py")
-        _ = try await UsageCollectorClient().fetchLocalZeroHookSnapshot(source: source, probeURL: probe)
+        try await UsageCollectorClient().streamLocalActivity(source: source, probeURL: probe) { _ in false }
         #expect(!FileManager.default.fileExists(atPath: temp.url.appendingPathComponent("__pycache__").path))
     }
 
@@ -377,23 +426,117 @@ struct ControlCenterAndValuationTests {
         #expect(result.first?.unreliable == false)
     }
 
-    @Test
-    func hubCryptoCommandDoesNotEmbedTokenInURL() {
-        let rawToken = HubCrypto.randomToken(prefix: "cbw_")
-        let key = HubCrypto.deriveSigningKey(rawWriteToken: rawToken)
-        #expect(key.count == 64)
+    @Test func installCommandPreservesDirectoryArgumentsAcrossShells() async throws {
+        let temp = try TestDirectory()
+        defer { try? temp.remove() }
+        let fakeCurl = temp.url.appendingPathComponent("curl")
+        // 以输出 argv 的本地安装器替代下载, 覆盖两层 shell 传参且不联网
+        try Data("#!/bin/sh\nprintf '%s\\n' '# codexbar-installer-feature: additional-dirs' 'printf \"%s\\n\" \"$@\"'\n".utf8).write(to: fakeCurl)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCurl.path)
+        let token = HubCrypto.randomToken(prefix: "cbw_")
+        #expect(HubCrypto.deriveSigningKey(rawWriteToken: token).count == 64)
+        let hub = "https://hub.example.invalid:65120"
+        let directories = [
+            UsageDataDirectory(provider: .codex, path: #"~/API 项目/'"$HOME"\\one"#, isAPIOnly: true),
+            UsageDataDirectory(provider: .claude, path: #"/mnt/普通目录/A\B;C"#),
+            UsageDataDirectory(provider: .gemini, path: "/srv/Gemini 2")
+        ]
+        var probe = UsageSource(id: "lan_node", name: "Node", transport: .probe)
+        for config: [UsageDataDirectory]? in [nil, directories, []] {
+            probe.additionalDirectories = config
+            let arguments = try probe.additionalDirectoryArguments
+            let command = HubCrypto.probeInstallCommand(
+                hubURL: hub, nodeID: probe.id, rawWriteToken: token,
+                providers: ["codex", "claude", "gemini"], bridgeStatusLine: false, directoryArguments: arguments
+            )
+            #expect(command.hasPrefix("env CODEXBAR_TOKEN="))
+            #expect(command.contains(hub + "/install.sh"))
+            #expect(!command.contains("install.sh?token="))
+            if let config {
+                #expect(arguments.first == "--additional-dirs")
+                let data = try Data(#require(arguments.last).utf8)
+                #expect(try JSONDecoder().decode([UsageDataDirectory].self, from: data) == config)
+            } else {
+                #expect(arguments.isEmpty)
+            }
+            let expected = ["--hub", hub, "--node", probe.id, "--providers", "codex,claude,gemini", "--pure-readonly"] + arguments
+            for shell in ["/bin/sh", "/bin/zsh", "/opt/homebrew/bin/fish"] where FileManager.default.isExecutableFile(atPath: shell) {
+                let shellArgs = shell.hasSuffix("/fish") ? ["--no-config", "-c"] : ["-c"]
+                let output = try await UsageCommandRunner.run(
+                    executable: "/usr/bin/env",
+                    arguments: ["PATH=\(temp.url.path):/bin:/usr/bin", shell] + shellArgs + [command]
+                )
+                let captured = try #require(String(data: output, encoding: .utf8))
+                #expect(captured.split(separator: "\n").map(String.init) == expected)
+            }
+        }
+    }
 
-        let command = HubCrypto.probeInstallCommand(
-            hubURL: "https://cn.example.com:65120",
-            nodeID: "lan_node",
-            rawWriteToken: rawToken,
-            providers: ["codex", "claude", "gemini"],
-            bridgeStatusLine: true
+    @Test func olderHubInstallerOnlyRunsCommandsWithoutDirectoryOptions() async throws {
+        let temp = try TestDirectory()
+        defer { try? temp.remove() }
+        let fakeCurl = temp.url.appendingPathComponent("curl")
+        try Data("#!/bin/sh\nprintf '%s\\n' 'echo legacy-install'\n".utf8).write(to: fakeCurl)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCurl.path)
+        func install(_ directoryArgs: [String]) async throws -> String {
+            let command = HubCrypto.probeInstallCommand(
+                hubURL: "https://hub.example.invalid", nodeID: "node", rawWriteToken: "fixture",
+                providers: ["codex"], bridgeStatusLine: false, directoryArguments: directoryArgs
+            )
+            let data = try await UsageCommandRunner.run(executable: "/usr/bin/env", arguments: ["PATH=\(temp.url.path):/bin:/usr/bin", "/bin/sh", "-c", command])
+            return try #require(String(data: data, encoding: .utf8))
+        }
+        #expect(try await install([]) == "legacy-install\n")
+        await #expect(throws: UsageCenterError.self) { try await install(["--additional-dirs", "[]"]) }
+    }
+
+    @Test func sourceDirectoryConfigurationSurvivesSyncAndLegacyWrites() async throws {
+        let temp = try TestDirectory()
+        defer { try? temp.remove() }
+        let store = UsageCenterStore(directory: temp.url)
+        let original = UsageSource(id: "test-node", name: "Node", transport: .probe)
+        var configured = original
+        configured.additionalDirectories = [.init(provider: .codex, path: "~/subscribed"), .init(provider: .claude, path: "/data/claude")]
+        try await store.save(configured)
+        let payload = try JSONEncoder().encode(configured)
+        let serializedSource = try #require(String(data: payload, encoding: .utf8))
+        #expect(!serializedSource.contains("subscribed"))
+        try await store.applyHubBatch(
+            epoch: UUID().uuidString, cursor: 2, reset: true, generatedAt: Date().timeIntervalSince1970,
+            nodes: [original], nodeStatuses: [:], records: []
         )
-        #expect(command.hasPrefix("env CODEXBAR_TOKEN="))
-        #expect(command.contains("https://cn.example.com:65120/install.sh"))
-        #expect(!command.contains("install.sh?token="))
-        #expect(command.contains(#"--providers "codex,claude,gemini""#))
+        try await store.save(original)
+        let saved = try #require(try await store.sources().first)
+        #expect(saved.additionalDirectories == configured.additionalDirectories)
+        try await store.setProbeDirectories([], nodeID: original.id)
+        try await store.save(configured, updateDirectories: false)
+        let cleared = try #require(try await store.sources().first)
+        #expect(cleared.additionalDirectories == [])
+        #expect(try cleared.additionalDirectoryArguments == ["--additional-dirs", "[]"])
+        #expect(try await store.hubCursor().revision == 2)
+        try await store.remove(original)
+        try await store.save(original)
+        #expect(try await store.sources().first?.additionalDirectories == nil)
+    }
+
+    @Test func directoryConfigurationValidatesRoleAndDeduplicatesWithoutResolvingRemoteHome() throws {
+        let bare = try JSONDecoder().decode(UsageDataDirectory.self, from: Data(#"{"provider":"codex","path":"~/custom"}"#.utf8))
+        #expect(!bare.isAPIOnly)
+        var probe = UsageSource(id: "test", name: "Test", transport: .probe)
+        probe.additionalDirectories = [bare, .init(provider: .codex, path: "~//./custom/")]
+        let data = try Data(#require(try probe.additionalDirectoryArguments.last).utf8)
+        #expect(try JSONDecoder().decode([UsageDataDirectory].self, from: data) == [bare])
+        probe.additionalDirectories?.append(.init(provider: .codex, path: "~/custom/", isAPIOnly: true))
+        #expect(probe.validationError != nil)
+        for invalid in [
+            UsageDataDirectory(provider: .claude, path: "~/claude", isAPIOnly: true),
+            .init(provider: .all, path: "/any"),
+            .init(provider: .gemini, path: "relative"),
+            .init(provider: .codex, path: "/tmp/new\nline")
+        ] {
+            probe.additionalDirectories = [invalid]
+            #expect(probe.validationError != nil)
+        }
     }
 
     @MainActor
