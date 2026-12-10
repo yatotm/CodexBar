@@ -123,7 +123,6 @@ private struct ProviderPeriodCard<Content: View>: View {
     let estimateText: String
     @ViewBuilder let content: () -> Content
     @State private var isExpanded = false
-    @State private var isHovered = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var statusText: String {
@@ -150,8 +149,6 @@ private struct ProviderPeriodCard<Content: View>: View {
                 rowContent
             }
             .buttonStyle(.plain)
-            .onHover { isHovered = $0 }
-            .animation(.easeOut(duration: 0.12), value: isHovered)
             .accessibilityValue(isExpanded ? "已展开" : "已收起")
             if isExpanded {
                 content()
@@ -211,7 +208,7 @@ private struct ProviderPeriodCard<Content: View>: View {
         .padding(.horizontal, 12)
         .frame(minHeight: 50)
         .background(
-            isHovered || isExpanded ? ControlCenterPalette.pillTrack(colorScheme) : .clear,
+            isExpanded ? ControlCenterPalette.pillTrack(colorScheme) : .clear,
             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
         )
         .contentShape(Rectangle())

@@ -448,7 +448,7 @@ class HubStore:
         gemini_plan = sanitize_text(payload.get("geminiPlan") or "", 40)
         codex_auth = payload.get("currentCodexAuthentication")
         if codex_auth not in ("unknown", "oauth", "api"):
-            codex_auth = "unknown"
+            codex_auth = None
         now = time.time()
         cutoff_day = time.strftime("%Y-%m-%d", time.gmtime(now - RETENTION_DAYS * 86400))
 
@@ -456,7 +456,7 @@ class HubStore:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
                 # 验签与入库之间管理员可能已停用或移除节点, 写事务内以当前配置为准
-                prev_node = self.conn.execute("SELECT quotas,enabled,providers,bridge_statusline FROM nodes WHERE id=?", (node_id,)).fetchone()
+                prev_node = self.conn.execute("SELECT quotas,enabled,providers,bridge_statusline,codex_auth FROM nodes WHERE id=?", (node_id,)).fetchone()
                 if not prev_node:
                     raise ValueError("节点已移除")
                 allowed = [p for p in prev_node[2].split(",") if p in VALID_PROVIDERS] if prev_node[1] else []
@@ -480,6 +480,11 @@ class HubStore:
                     existing = self.conn.execute("SELECT payload FROM records WHERE node=? AND id=?", (node_id, rec["id"])).fetchone()
                     if existing:
                         prev = json.loads(existing[0])
+                        if rec["provider"] == "codex":
+                            if rec["kind"] == "activity" and rec["observedAt"] < prev["observedAt"]:
+                                continue
+                            if rec["auth"] == "unknown" and (rec["kind"] != "activity" or rec["observedAt"] == prev["observedAt"]):
+                                rec["auth"] = prev["auth"]
                         if "geminiAccountKey" not in payload and rec["provider"] == "gemini" and account_key(prev.get("accountKey")):
                             rec.setdefault("accountKey", prev["accountKey"])
                         for k in COUNTERS:
@@ -546,17 +551,18 @@ class HubStore:
                     UPDATE nodes SET
                         detected_providers=?, probe_version=?, platform=?, last_seen=?,
                         warnings=?, quotas=?, gemini_plan=CASE WHEN ? OR ?!='' THEN ? ELSE gemini_plan END,
-                        codex_auth=CASE WHEN ?!='unknown' THEN ? ELSE codex_auth END
+                        codex_auth=COALESCE(?,codex_auth)
                     WHERE id=?
                 """, (
                     encode_json(clean_detected), probe_ver, plat, now,
                     encode_json(clean_warnings), new_quotas_json,
-                    scope_changed, gemini_plan, gemini_plan, codex_auth, codex_auth, node_id
+                    scope_changed, gemini_plan, gemini_plan, codex_auth, node_id
                 ))
                 self.conn.execute("DELETE FROM records WHERE day<?", (cutoff_day,))
                 self.conn.execute("DELETE FROM gemini_val_usage WHERE at<?", (now - 70 * 86400,))
 
-                if scope_changed or old_quotas_json != new_quotas_json or old_tasks != new_tasks:
+                auth_changed = codex_auth is not None and codex_auth != prev_node[4]
+                if scope_changed or auth_changed or old_quotas_json != new_quotas_json or old_tasks != new_tasks:
                     live_rev = int(self.get_meta("liveRevision", "0")) + 1
                     self.set_meta("liveRevision", live_rev)
                     self.conn.commit()

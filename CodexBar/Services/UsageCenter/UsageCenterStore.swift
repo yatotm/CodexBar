@@ -21,6 +21,8 @@ actor UsageCenterStore {
     private let decoder = JSONDecoder()
     private var dashboards: [UsageFilter: UsageDashboard] = [:]
     private var dashboardOrder: [UsageFilter] = []
+    private var cachedDailyValues: (filter: UsageFilter, days: [UsageValueDay])?
+    private lazy var dailyPrices = UsageDailyPrices(bundle: Bundle(for: UsageCenterStore.self))
     private var cacheDay = ""
     private var externalVersion: Int32 = -1
 
@@ -195,11 +197,16 @@ actor UsageCenterStore {
     }
 
     func sources() throws -> [UsageSource] {
-        let query = try statement("SELECT payload FROM sources ORDER BY CASE WHEN id='local' THEN 0 ELSE 1 END, name")
+        let query = try statement("""
+        SELECT s.payload, CASE WHEN s.auth='api' AND s.codex=1 THEN EXISTS(
+          SELECT 1 FROM records r WHERE r.source=s.id AND r.provider='codex' AND r.kind='usage' AND r.auth='oauth'
+        ) ELSE 0 END FROM sources s ORDER BY CASE WHEN s.id='local' THEN 0 ELSE 1 END, s.name
+        """)
         defer { sqlite3_finalize(query) }
         var result: [UsageSource] = []
         while try nextRow(query) {
-            let source = try decoder.decode(UsageSource.self, from: Data(string(query, 0).utf8))
+            var source = try decoder.decode(UsageSource.self, from: Data(string(query, 0).utf8))
+            source.hasRecordedCodexOAuth = sqlite3_column_int(query, 1) != 0
             result.append(source)
         }
         return result
@@ -429,8 +436,9 @@ actor UsageCenterStore {
         return result
     }
 
+    private static let tokenCountSQL = "input+output+CASE WHEN provider IN ('claude','gemini') THEN cacheRead+cacheWrite ELSE 0 END"
     private static let metricsSQL = """
-    COALESCE(SUM(input+output+CASE WHEN provider IN ('claude','gemini') THEN cacheRead+cacheWrite ELSE 0 END),0),
+    COALESCE(SUM(\(tokenCountSQL)),0),
     COALESCE(SUM(input),0),COALESCE(SUM(output),0),COALESCE(SUM(cacheRead),0),COALESCE(SUM(cacheWrite),0),
     COUNT(DISTINCT CASE WHEN kind!='activity' THEN session END),COALESCE(SUM(turns),0),COALESCE(SUM(tools),0),
     COALESCE(SUM(permissions),0),COALESCE(SUM(compactions),0),COALESCE(SUM(subagents),0),COALESCE(SUM(durationMs),0),
@@ -452,6 +460,7 @@ actor UsageCenterStore {
     private func clearDashboardCache() {
         dashboards.removeAll()
         dashboardOrder.removeAll()
+        cachedDailyValues = nil
     }
 
     private func touchDashboard(_ key: UsageFilter) {
@@ -488,52 +497,107 @@ actor UsageCenterStore {
             sqlite3_progress_handler(connection, 0, nil, nil)
             try? execute("DROP TABLE IF EXISTS usage_selection")
         }
-        let selection = """
-        WITH candidates AS (
-        SELECT r.*,s.name AS machine,CASE WHEN r.auth='unknown' AND r.provider='codex' THEN s.auth ELSE r.auth END AS authGroup,
-        ROW_NUMBER() OVER(PARTITION BY r.id ORDER BY (r.input+r.output+r.cacheRead+r.cacheWrite) DESC,r.observed DESC,r.source) AS position
+        let selection = recordSelection(filter: filter, onlyUsage: false)
+        try execute("CREATE TEMP TABLE usage_selection AS " + selection.sql + " SELECT * FROM chosen", selection.values)
+        return try aggregateSelection(filter: filter)
+    }
+
+    private func recordSelection(filter: UsageFilter, onlyUsage: Bool) -> (sql: String, values: [UsageSQLValue]) {
+        // 最完整的计数和已确认的身份可能来自不同副本. 专用目录的手动标签只补缺失身份
+        let sql = """
+        WITH available AS (
+        SELECT r.*,s.name AS machine,
+        CASE WHEN r.provider='codex' AND s.auth!='unknown' AND json_extract(s.payload,'$.transport')!='probe' THEN s.auth END AS sourceAuth
         FROM records r JOIN sources s ON s.id=r.source WHERE s.enabled=1 AND (?=0 OR s.id='local')
         AND ((r.provider='codex' AND s.codex=1) OR (r.provider='claude' AND s.claude=1) OR (r.provider='gemini' AND s.gemini=1))
-        AND r.day>=date('now',?) AND (?='' OR r.source=?) AND (?='' OR r.provider=?)),
-        chosen AS (SELECT * FROM candidates WHERE position=1 AND (?='' OR authGroup=?))
+        AND r.day>=date('now',?) AND (?='' OR r.source=?) AND (?='' OR r.provider=?) \(onlyUsage ? "AND r.kind='usage'" : "")),
+        ranked AS (
+        SELECT *,ROW_NUMBER() OVER byRequest AS position,
+        MAX(CASE WHEN auth='oauth' THEN 2 WHEN sourceAuth='oauth' THEN 1 ELSE 0 END) OVER evidence AS oauthEvidence,
+        MAX(CASE WHEN auth='api' THEN 2 WHEN sourceAuth='api' THEN 1 ELSE 0 END) OVER evidence AS apiEvidence
+        FROM available
+        WINDOW byRequest AS (PARTITION BY id ORDER BY (\(Self.tokenCountSQL)) DESC,(cacheRead+cacheWrite) DESC,cacheWrite1h DESC,observed DESC,(auth!='unknown') DESC,source),
+        evidence AS (byRequest ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)),
+        attributed AS (SELECT *,CASE WHEN oauthEvidence>apiEvidence THEN 'oauth' WHEN apiEvidence>oauthEvidence THEN 'api' ELSE 'unknown' END AS authGroup
+        FROM ranked WHERE position=1),
+        chosen AS (SELECT * FROM attributed WHERE (?='' OR authGroup=?))
         """
         let bindings: [UsageSQLValue] = [
             .integer(filter.localOnly ? 1 : 0),
-            .text("-\(max(0, min(209, filter.days - 1))) days"), .text(filter.sourceID), .text(filter.sourceID),
+            .text("-\(max(1, min(210, filter.days)) - 1) days"), .text(filter.sourceID), .text(filter.sourceID),
             .text(filter.provider), .text(filter.provider), .text(filter.authentication), .text(filter.authentication)
         ]
-        try execute("CREATE TEMP TABLE usage_selection AS " + selection + " SELECT * FROM chosen", bindings)
-        return try aggregateSelection(filter: filter)
+        return (sql, bindings)
+    }
+
+    func dailyValues(filter: UsageFilter) throws -> [UsageValueDay] {
+        try Task.checkCancellation()
+        try validateDashboardCache()
+        if let cachedDailyValues, cachedDailyValues.filter == filter {
+            return cachedDailyValues.days
+        }
+        let connection = try connect()
+        sqlite3_progress_handler(connection, 10000, { _ in Task<Never, Never>.isCancelled ? 1 : 0 }, nil)
+        defer { sqlite3_progress_handler(connection, 0, nil, nil) }
+        let selection = recordSelection(filter: filter, onlyUsage: true)
+        let sql = selection.sql + """
+         SELECT day,provider,model,authGroup,observed,input,cacheRead,cacheWrite,cacheWrite1h,output FROM chosen
+        """
+        let query = try statement(sql, values: selection.values)
+        defer { sqlite3_finalize(query) }
+        var valuation = UsageDailyValuation(prices: dailyPrices)
+        while try nextRow(query) {
+            let cacheWrite1h = sqlite3_column_int64(query, 8)
+            let tokens = GeminiStepTokens(
+                input: sqlite3_column_int64(query, 5), cached: sqlite3_column_int64(query, 6),
+                cacheWrite: sqlite3_column_int64(query, 7), cacheWrite1h: cacheWrite1h > 0 ? cacheWrite1h : nil,
+                output: sqlite3_column_int64(query, 9)
+            )
+            valuation.add(
+                day: string(query, 0), provider: string(query, 1), model: string(query, 2), auth: string(query, 3),
+                at: sqlite3_column_double(query, 4), tokens: tokens
+            )
+        }
+        try Task.checkCancellation()
+        let days = valuation.days
+        cachedDailyValues = (filter, days)
+        return days
+    }
+
+    private func groups(in grouping: UsageGrouping) throws -> [UsageGroup] {
+        let column = switch grouping {
+        case .machine: "machine"
+        case .provider: "provider"
+        case .authentication: "authGroup"
+        case .model: "model"
+        case .project: "project"
+        }
+        let query = try statement("SELECT \(column)," + Self.metricsSQL
+            + " FROM usage_selection GROUP BY \(column) ORDER BY 2 DESC LIMIT 200")
+        defer { sqlite3_finalize(query) }
+        var rows: [UsageGroup] = []
+        while try nextRow(query) {
+            rows.append(UsageGroup(name: string(query, 0), metrics: metrics(query, start: 1)))
+        }
+        return rows
     }
 
     private func aggregateSelection(filter: UsageFilter) throws -> UsageDashboard {
         let cachedSelection = "WITH chosen AS (SELECT * FROM usage_selection) "
         var result = UsageDashboard()
-        let total = try statement(cachedSelection + " SELECT " + Self.metricsSQL + " FROM chosen", values: [])
+        let total = try statement(
+            cachedSelection + " SELECT " + Self.metricsSQL
+                + ", MAX(provider='codex' AND kind='usage' AND authGroup='oauth') FROM chosen",
+            values: []
+        )
         defer { sqlite3_finalize(total) }
         if try nextRow(total) {
             result.totals = metrics(total)
+            result.hasCodexOAuthUsage = sqlite3_column_int(total, 13) != 0
         }
         var grouped: [UsageGrouping: [UsageGroup]] = [:]
         for grouping in UsageGrouping.allCases {
-            let groupColumn = switch grouping {
-            case .machine: "machine"
-            case .provider: "provider"
-            case .authentication: "authGroup"
-            case .model: "model"
-            case .project: "project"
-            }
-            let groups = try statement(
-                cachedSelection + " SELECT \(groupColumn)," + Self.metricsSQL
-                    + " FROM chosen GROUP BY \(groupColumn) ORDER BY 2 DESC LIMIT 200",
-                values: []
-            )
-            defer { sqlite3_finalize(groups) }
-            var rows: [UsageGroup] = []
-            while try nextRow(groups) {
-                rows.append(UsageGroup(name: string(groups, 0), metrics: metrics(groups, start: 1)))
-            }
-            grouped[grouping] = rows
+            grouped[grouping] = try groups(in: grouping)
         }
         let daily = try statement(
             cachedSelection + " SELECT day," + Self.metricsSQL
@@ -548,7 +612,7 @@ actor UsageCenterStore {
             ))
         }
         let models = try statement(cachedSelection + """
-         SELECT day,model,SUM(input+output+CASE WHEN provider IN ('claude','gemini') THEN cacheRead+cacheWrite ELSE 0 END)
+         SELECT day,model,SUM(\(Self.tokenCountSQL))
          FROM chosen WHERE kind='usage' AND model NOT IN ('','未知') GROUP BY day,model ORDER BY 1,3 DESC,2
         """, values: [])
         defer { sqlite3_finalize(models) }

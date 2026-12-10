@@ -58,6 +58,7 @@ nonisolated enum ControlCenterTopologyMode: String, Codable, CaseIterable, Ident
 
 nonisolated enum ControlCenterSection: String, CaseIterable, Identifiable {
     case usage
+    case dailyValue
     case deployment
 
     var id: String {
@@ -67,6 +68,7 @@ nonisolated enum ControlCenterSection: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .usage: "用量统计"
+        case .dailyValue: "每日价值"
         case .deployment: "节点与部署"
         }
     }
@@ -130,6 +132,12 @@ nonisolated struct UsageSource: Codable, Equatable, Identifiable {
     var platformName = ""
     var lastSeenAt: Double?
     var isOnline = false
+    /// 只在读取来源时核对 API 标签下的 OAuth 历史, 不写入持久化配置
+    var hasRecordedCodexOAuth = false
+
+    var allowsCodexSubscriptionHistory: Bool {
+        transport == .probe || codexAuthentication != .api || hasRecordedCodexOAuth
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, name, transport, address, codexAuthentication
@@ -468,6 +476,7 @@ nonisolated struct UsageActivity: Identifiable {
 
 nonisolated struct UsageDashboard {
     var totals = UsageMetrics()
+    var hasCodexOAuthUsage = false
     var groups: [UsageGroup] = []
     var days: [UsageDay] = []
     var activities: [UsageActivity] = []

@@ -89,6 +89,28 @@ def state_directory():
     return root / "codexbar-usage"
 
 
+def codex_login_mode(value):
+    if value in ("chatgpt", "chatgptAuthTokens"):
+        return "oauth"
+    if value in ("apikey", "apiKey", "api_key"):
+        return "api"
+    return "unknown"
+
+
+def codex_provider_origin(settings):
+    provider = settings.get("model_provider_id", settings.get("model_provider"))
+    if isinstance(provider, str) and provider:
+        return provider if provider in ("openai", "unknown") else digest("codex-provider", provider)
+    return None
+
+
+def has_codex_plan(limits):
+    if not isinstance(limits, dict) or limits.get("limit_id") not in (None, "codex"):
+        return False
+    plan = limits.get("plan_type")
+    return isinstance(plan, str) and 0 < len(plan) <= 64 and plan.strip().lower() not in ("", "unknown", "none", "api", "apikey", "api_key")
+
+
 def codex_authentication_type(home):
     path = home / "auth.json"
     if path.is_symlink():
@@ -99,11 +121,7 @@ def codex_authentication_type(home):
         if len(data) > 65536:
             return "unknown"
         value = json.loads(data)
-        mode = value.get("auth_mode")
-        if mode in ("chatgpt", "chatgptAuthTokens"):
-            return "oauth"
-        if mode in ("apikey", "apiKey", "api_key"):
-            return "api"
+        return codex_login_mode(value.get("auth_mode"))
     except (OSError, ValueError, AttributeError):
         pass
     return "unknown"
@@ -380,6 +398,114 @@ def resolve_gemini_record_account(session, observed_at, existing_account, sessio
     return existing_account
 
 
+def apply_codex_settings(scope, settings, include_account):
+    origin = codex_provider_origin(settings)
+    if origin and scope.get("origin") != origin:
+        scope["origin"] = origin
+        scope.pop("auth", None)
+        scope.pop("account", None)
+        scope.pop("pending", None)
+    if "auth_mode" in settings:
+        mode = codex_login_mode(settings["auth_mode"])
+        if mode != scope.get("auth"):
+            scope.pop("pending", None)
+            scope.pop("account", None)
+            scope["auth"] = mode
+    if include_account:
+        account = settings.get("account_id")
+        if isinstance(account, str) and account:
+            scope["account"] = digest("codex-account", account)
+    model = text(settings.get("model"))
+    if model:
+        scope["model"] = model
+
+
+def codex_turn_context(state, payload, typ, sub, include_account):
+    defaults = state.setdefault("sessionSettings", {})
+    turns = state.setdefault("turnSettings", {})
+    raw_turn = payload.get("turn_id")
+    turn = digest("codex-value-turn", raw_turn) if isinstance(raw_turn, str) and raw_turn else None
+    active = state.get("activeTurn", "")
+    if typ == "session_meta":
+        apply_codex_settings(defaults, payload, include_account)
+        active = state["activeTurn"] = ""
+        turns[active] = dict(defaults)
+        state.pop("lastRequest", None)
+    if sub == "thread_settings_applied":
+        settings = payload.get("thread_settings")
+        if isinstance(settings, dict):
+            previous = dict(defaults)
+            apply_codex_settings(defaults, settings, include_account)
+            if previous != defaults and state.get("sawUsage"):
+                state["changedSettings"] = True
+            # 已绑定身份的轮次可晚于设置切换才写入首条回执
+            in_flight = turns.get(active, {})
+            if turn is None and (in_flight.get("hadUsage") or (active and in_flight.get("boundLogin"))):
+                active = state["activeTurn"] = ""
+                turns[active] = dict(defaults)
+            else:
+                apply_codex_settings(turns.setdefault(turn or active, dict(defaults)), settings, include_account)
+        state.pop("lastRequest", None)
+    if typ == "turn_context" or sub == "task_started":
+        if typ == "turn_context" and turn is None:
+            turns[""] = dict(defaults)
+        active = state["activeTurn"] = turn or ""
+        state.pop("lastRequest", None)
+        scope = turns.setdefault(active, dict(defaults))
+        if typ == "turn_context":
+            apply_codex_settings(scope, payload, include_account)
+            if (scope.get("auth") in ("api", "oauth") or scope.get("origin") not in (None, "openai", "unknown")
+                    or "model_provider" in payload or "model_provider_id" in payload):
+                scope["boundLogin"] = True
+            # 轮次内的认证不能升级为整个会话的认证, 已冲突的旧默认值也不能继续继承
+            if ("origin" in scope and defaults.get("origin") != scope["origin"]) or (
+                    "auth" in scope and defaults.get("auth") != scope["auth"]):
+                defaults.pop("auth", None)
+                defaults.pop("account", None)
+            if "account" in scope and defaults.get("account") != scope["account"]:
+                defaults.pop("account", None)
+            if "origin" in scope:
+                defaults["origin"] = scope["origin"]
+            if "model" in scope:
+                defaults["model"] = scope["model"]
+    last = state.get("lastRequest") or {}
+    key = (turn or active) if sub != "token_count" else turn or last.get("turn", active)
+    # 携带旧轮次标识的迟到回执不能继承当前轮次身份
+    unmatched = turn and turn != active and (active or state.get("changedSettings"))
+    scope = turns.setdefault(key, {} if unmatched else dict(defaults))
+    if len(turns) > 128:
+        oldest = next(k for k in turns if k not in (active, key))
+        del turns[oldest]
+    return key, scope
+
+
+def codex_request_context(state, payload, typ, sub, include_account=False):
+    key, scope = codex_turn_context(state, payload, typ, sub, include_account)
+    last = state.get("lastRequest") or {}
+    actual = dict(scope)
+    if sub == "token_count" and key == last.get("turn"):
+        actual.update(last)
+    if typ == "token_usage_record" or sub == "token_count":
+        apply_codex_settings(actual, payload, include_account)
+    if sub == "token_count" and key == last.get("turn") and last.get("auth") == "api":
+        # 同一回执不能用线程当前身份覆盖请求自身已记录的 API 模式
+        actual["auth"] = "api"
+    if typ == "token_usage_record":
+        if scope.get("hadUsage") and scope.get("auth", "unknown") == "unknown":
+            # 无请求标识的套餐回执只补最近一笔用量, 同轮的任务事件仍可归属
+            scope["pending"] = [item for item in scope.get("pending", []) if len(item) == 3 and item[2] != "usage"]
+        scope["hadUsage"] = True
+        state["sawUsage"] = True
+        last_request = {field: actual[field] for field in ("origin", "auth", "account") if field in actual}
+        last_request["turn"] = key
+        state["lastRequest"] = last_request
+        if actual.get("auth") == "api" or actual.get("origin") != scope.get("origin"):
+            scope.pop("pending", None)
+    if sub == "token_count":
+        state.pop("lastRequest", None)
+    return key, scope, actual
+
+
 class Database:
     def __init__(self, directory, writable=True):
         self.directory = directory
@@ -420,10 +546,24 @@ class Database:
     def set(self, key, value):
         self.connection.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, str(value)))
 
-    def put(self, record):
+    def put(self, record, fallback_auth=False):
         old = self.connection.execute("SELECT payload FROM records WHERE id=?", (record["id"],)).fetchone()
         if old:
             previous = json.loads(old[0])
+            if record["provider"] == "codex":
+                activity = record["kind"] == "activity"
+                if activity and record["observedAt"] < previous["observedAt"]:
+                    return
+                same_event = not activity or record["observedAt"] == previous["observedAt"]
+                if same_event:
+                    for key in ("model", "project"):
+                        if record[key] in ("", "unknown", "未知") and previous[key] not in ("", "unknown", "未知"):
+                            record[key] = previous[key]
+                if same_event and previous["auth"] != "unknown" and (fallback_auth or record["auth"] == "unknown"):
+                    if fallback_auth and record["auth"] != previous["auth"]:
+                        for key in ("session", "model", "project"):
+                            record[key] = previous[key]
+                    record["auth"] = previous["auth"]
             # 流式响应可能多次落盘, 同一请求的各计数只保留最大值
             for key in COUNTERS:
                 record[key] = max(record[key], previous.get(key, 0))
@@ -476,7 +616,7 @@ class Database:
 
 
 class Collector:
-    def __init__(self, database, codex_home, claude_home, providers, budget=20, gemini_home=None):
+    def __init__(self, database, codex_home, claude_home, providers, budget=20, gemini_home=None, codex_api_homes=()):
         self.db = database
         self.codex_home = codex_home
         self.claude_home = claude_home
@@ -487,6 +627,17 @@ class Collector:
         self.deadline = time.monotonic() + budget
         self.cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=RETENTION_DAYS)
         self.warnings = set()
+        self.codex_api_homes = []
+        seen_homes = {codex_home.absolute()}
+        for home in (codex_home, *codex_api_homes):
+            try:
+                normalized = home.expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                self.warnings.add("部分 Codex 会话目录无法访问")
+                continue
+            if home != codex_home and normalized not in seen_homes:
+                self.codex_api_homes.append(normalized)
+            seen_homes.add(normalized)
         self.scan_complete = True
         self.quotas = {q["provider"]: q for q in json.loads(database.get("quotas", "[]"))}
         self.gemini_session_owners = {}
@@ -517,7 +668,11 @@ class Collector:
             )
             if account and record["auth"] == "oauth":
                 record["accountKey"] = account
-        self.db.put(record)
+        self.db.put(record, fallback_auth=context.get("apiFallback", False))
+        pending = context.get("pending")
+        if pending is not None and record["auth"] == "unknown":
+            pending.append([record["id"], record["observedAt"], kind])
+            del pending[:-64]
 
     def observe_quota(self, provider, windows, observed_at):
         sanitized = []
@@ -553,28 +708,61 @@ class Collector:
         if replace:
             self.quotas[provider] = observation
 
+    def codex_context(self, state, payload, typ, sub):
+        key, scope, actual = codex_request_context(state, payload, typ, sub)
+        if sub == "token_count":
+            limits = payload.get("rate_limits")
+            receipt = (not state.get("apiHome") and has_codex_plan(limits)
+                       and actual.get("auth") != "api" and (actual.get("auth") == "oauth" or actual.get("origin") == "openai"))
+            if receipt:
+                for item in scope.pop("pending", []):
+                    identity, at = item[:2]
+                    row = self.db.connection.execute("SELECT payload FROM records WHERE id=?", (identity,)).fetchone()
+                    if row:
+                        record = json.loads(row[0])
+                        if record["auth"] == "unknown" and record["observedAt"] == at:
+                            record["auth"] = "oauth"
+                            self.db.put(record)
+                actual["auth"] = "oauth"
+                if key and scope.get("origin") == actual.get("origin") and scope.get("auth") != "api":
+                    scope["auth"] = "oauth"
+            else:
+                scope.pop("pending", None)
+        auth = actual.get("auth", "unknown")
+        fallback = auth == "unknown" and bool(state.get("apiHome"))
+        return {"provider": "codex", "session": state["session"], "project": state.get("project", "未知"),
+                "model": actual.get("model", "未知"), "auth": "api" if fallback else auth, "apiFallback": fallback,
+                "pending": scope.setdefault("pending", []) if not fallback and auth == "unknown" and actual.get("origin") == "openai" else None}
+
     def codex(self, row, state, date):
         payload = row.get("payload")
         if not isinstance(payload, dict):
             return
         typ = row.get("type")
         sub = payload.get("type")
+        if (typ not in ("session_meta", "turn_context", "token_usage_record", "event_msg", "response_item")
+                or (typ == "response_item" and sub not in ("function_call", "custom_tool_call"))
+                or (typ == "event_msg" and sub not in ("thread_settings_applied", "task_started", "task_complete",
+                                                      "turn_aborted", "token_count", "context_compacted"))):
+            return
         if typ == "session_meta":
-            state["session"] = digest("codex-session", payload.get("id", payload.get("session_id", state["session"])))
+            session = digest("codex-session", payload.get("id", payload.get("session_id", state["session"])))
+            if session != state["session"]:
+                for key in ("sessionSettings", "turnSettings", "activeTurn", "lastRequest", "sawUsage", "changedSettings", "total", "exactUsage"):
+                    state.pop(key, None)
+            state["session"] = session
             state["project"] = text(pathlib.PurePath(payload.get("cwd") or "未知").name)
+        context = self.codex_context(state, payload, typ, sub)
+        if typ == "session_meta":
             source = payload.get("source")
             if isinstance(source, dict) and "subagent" in source:
-                self.emit(state, "subagent", state["session"], date, subagents=1)
+                self.emit(context, "subagent", state["session"], date, subagents=1)
         elif typ == "turn_context":
-            state["model"] = text(payload.get("model")) or state.get("model", "未知")
             if payload.get("turn_id"):
-                self.emit(state, "turn", digest(state["session"], payload["turn_id"]), date, turns=1)
-            auth = payload.get("auth_mode")
-            if auth in ("chatgpt", "chatgptAuthTokens", "apiKey", "apikey"):
-                state["auth"] = "oauth" if auth.startswith("chatgpt") else "api"
+                self.emit(context, "turn", digest(state["session"], payload["turn_id"]), date, turns=1)
         elif typ == "token_usage_record" and isinstance(payload.get("usage"), dict) and payload.get("response_id"):
             state["exactUsage"] = True
-            self.emit_codex_usage(state, payload["response_id"], payload["usage"], date)
+            self.emit_codex_usage(context, payload["response_id"], payload["usage"], date)
         elif typ == "event_msg" and sub == "token_count":
             info = payload.get("info")
             if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
@@ -587,23 +775,29 @@ class Collector:
                         self.warnings.add("Codex 历史累计计数发生回退, 已避免重复累加")
                     if any(delta.values()):
                         identity = digest(state["session"], "cumulative", total)
-                        self.emit_codex_usage(state, identity, delta, date)
+                        self.emit_codex_usage(context, identity, delta, date)
                 state["total"] = {key: max(number(value), previous.get(key, 0)) for key, value in total.items()}
             limits = payload.get("rate_limits")
-            if isinstance(limits, dict) and date:
+            if not state.get("apiHome") and context["auth"] == "oauth" and isinstance(limits, dict) and limits.get("limit_id") in (None, "codex") and date:
                 self.observe_quota("codex", {key: value for key, value in limits.items() if key in ("primary", "secondary")}, date.timestamp())
         elif typ == "event_msg" and sub in ("task_started", "task_complete", "turn_aborted"):
             turn = payload.get("turn_id")
             if sub == "task_started" and turn:
-                self.emit(state, "turn", digest(state["session"], turn), date, turns=1)
+                self.emit(context, "turn", digest(state["session"], turn), date, turns=1)
             if sub == "task_complete" and turn:
-                self.emit(state, "duration", digest(state["session"], turn), date, durationMs=number(payload.get("duration_ms")))
-            self.emit(state, "activity", state["session"], date,
+                self.emit(context, "duration", digest(state["session"], turn), date, durationMs=number(payload.get("duration_ms")))
+            if sub != "task_started" and turn and state.get("activeTurn") and digest("codex-value-turn", turn) != state["activeTurn"]:
+                return
+            self.emit(context, "activity", state["session"], date,
                       state={"task_started": "running", "task_complete": "completed", "turn_aborted": "interrupted"}[sub])
+            if sub != "task_started":
+                state["activeTurn"] = ""
+                state["turnSettings"][""] = dict(state["sessionSettings"])
+                state.pop("lastRequest", None)
         elif typ == "response_item" and sub in ("function_call", "custom_tool_call") and payload.get("call_id"):
-            self.emit(state, "tool", payload["call_id"], date, tools=1)
+            self.emit(context, "tool", payload["call_id"], date, tools=1)
         elif typ == "event_msg" and sub == "context_compacted":
-            self.emit(state, "compaction", digest(state["session"], row.get("timestamp")), date, compactions=1)
+            self.emit(context, "compaction", digest(state["session"], row.get("timestamp")), date, compactions=1)
 
     def emit_codex_usage(self, state, identity, usage, date):
         self.emit(state, "usage", identity, date, input=number(usage.get("input_tokens")),
@@ -749,15 +943,17 @@ class Collector:
         if not is_foreign_account and (not active_acc or sig_account == active_acc) and row.get("event") == "statusline" and isinstance(row.get("rateLimits"), dict):
             self.observe_quota("gemini", row["rateLimits"], date.timestamp())
 
-    def scan_file(self, path, provider, cid=""):
+    def scan_file(self, path, provider, cid="", api_home=False):
         identity = digest(str(path))
+        # 新采集器回读保留期内的原始证据, 文件匿名会话仍使用原路径摘要
+        checkpoint = digest("codex-usage-auth-v1", str(path), api_home) if provider == "codex" else identity
         stat = None
         inode = ""
         try:
             stat = path.lstat()
-            if not S_ISREG(stat.st_mode):
+            if not S_ISREG(stat.st_mode) or (provider == "codex" and stat.st_mtime < self.cutoff.timestamp()):
                 return
-            saved = self.db.connection.execute("SELECT inode, offset, prefix, state FROM files WHERE id=?", (identity,)).fetchone()
+            saved = self.db.connection.execute("SELECT inode, offset, prefix, state FROM files WHERE id=?", (checkpoint,)).fetchone()
             inode = str(stat.st_dev) + ":" + str(stat.st_ino)
             previous_state = json.loads(saved[3]) if saved else {}
             needs_cw1h = (
@@ -771,6 +967,8 @@ class Collector:
                 continuing = not needs_cw1h and saved and saved[0] == inode and saved[1] < stat.st_size and saved[2] == prefix
                 offset = saved[1] if continuing else 0
                 state = previous_state if continuing else {"provider": provider, "session": identity, "file": digest(provider, path.stem), "model": "未知"}
+                if api_home:
+                    state["apiHome"] = True
                 if cid:
                     state["cid"] = cid
                 stream.seek(offset)
@@ -788,6 +986,11 @@ class Collector:
                         break
                     if not line:
                         break
+                    if provider == "codex" and (state.get("discardOversize") or len(line) > MAX_LINE):
+                        if len(line) > MAX_LINE:
+                            self.warnings.add("部分超大日志行已跳过")
+                        state["discardOversize"] = not line.endswith(b"\n")
+                        continue
                     if len(line) > MAX_LINE:
                         try:
                             while line and not line.endswith(b"\n"):
@@ -831,26 +1034,61 @@ class Collector:
                 except OSError:
                     pass
                 self.db.connection.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?)",
-                                           (identity, inode, offset, prefix, encode(state)))
+                                           (checkpoint, inode, offset, prefix, encode(state)))
         except (OSError, ValueError) as exc:
             if stat is not None and isinstance(exc, OSError) and time.time() - stat.st_mtime >= 600:
                 fallback_state = {"provider": provider, "session": identity, "file": digest(provider, path.stem),
                                   "model": "未知", "mtimeNs": stat.st_mtime_ns}
                 self.db.connection.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?)",
-                                           (identity, inode, stat.st_size, "", encode(fallback_state)))
+                                           (checkpoint, inode, stat.st_size, "", encode(fallback_state)))
             else:
                 self.warnings.add("部分日志文件无法读取, 下次刷新重试")
+
+    def scan_root(self, root, provider, api_home=False):
+        if not root.is_dir() or root.is_symlink():
+            return
+        cursor_key = "codexAuthWalk." + digest(str(root), api_home)
+        start = int(self.db.get(cursor_key, "0")) if provider == "codex" else 0
+        index = 0
+
+        def directory_error(error):
+            self.warnings.add("部分日志目录无法访问, 统计可能不完整")
+
+        for directory, directories, files in os.walk(root, followlinks=False, onerror=directory_error):
+            if time.monotonic() >= self.deadline:
+                if provider == "codex" and index >= start:
+                    self.db.set(cursor_key, index)
+                self.scan_complete = False
+                return
+            directories[:] = sorted((d for d in directories if not pathlib.Path(directory, d).is_symlink()), reverse=True)
+            for name in sorted(files, reverse=True):
+                if not name.endswith(".jsonl"):
+                    continue
+                if index >= start and time.monotonic() >= self.deadline:
+                    if provider == "codex":
+                        self.db.set(cursor_key, index)
+                    self.scan_complete = False
+                    self.warnings.add("首次或增量扫描尚未完成, 下次刷新继续")
+                    return
+                if index >= start:
+                    self.scan_file(pathlib.Path(directory, name), provider, api_home=api_home)
+                    if provider == "codex" and time.monotonic() >= self.deadline:
+                        self.db.set(cursor_key, index)
+                        self.scan_complete = False
+                        return
+                index += 1
+        if provider == "codex" and start:
+            self.db.set(cursor_key, 0)
 
     def collect(self):
         signal_roots = []
         roots = []
         if "codex" in self.providers:
-            roots.extend((root, "codex") for root in (self.codex_home / "sessions", self.codex_home / "archived_sessions"))
-            if not any(root.exists() for root, provider in roots if provider == "codex"):
-                self.warnings.add("未找到 Codex 会话目录, 请检查来源路径")
+            for home in (self.codex_home, *self.codex_api_homes):
+                roots.extend((home / subdir, "codex", home != self.codex_home) for subdir in ("sessions", "archived_sessions"))
         if "claude" in self.providers:
-            signal_roots.append((self.claude_home / "codexbar-usage/signals", "claude"))
-            roots.append((self.claude_home / "projects", "claude"))
+            signal_roots.append((self.claude_home / "codexbar-usage/signals", "claude", False))
+            roots.append((self.claude_home / "projects", "claude", False))
             if not (self.claude_home / "projects").exists():
                 self.warnings.add("未找到 Claude 会话目录, 请检查来源路径")
         if "gemini" in self.providers:
@@ -863,10 +1101,24 @@ class Collector:
 
             auth = gemini_authentication_type(self.gemini_home)
             self.gemini_auth = auth if auth != "unknown" else "oauth"
-            signal_roots.append((self.gemini_home / "codexbar-usage/signals", "gemini"))
+            signal_roots.append((self.gemini_home / "codexbar-usage/signals", "gemini", False))
             if not (self.gemini_home / "brain").exists() and not (self.gemini_home / "codexbar-usage/signals").exists():
                 self.warnings.add("未找到 Gemini (agy) 会话目录, 请检查来源路径")
-        roots = signal_roots + roots
+        existing = []
+        for root, provider, api_home in signal_roots + roots:
+            try:
+                if root.is_dir() and not root.is_symlink():
+                    existing.append((root, provider, api_home))
+            except (OSError, ValueError, RuntimeError):
+                self.scan_complete = False
+                self.warnings.add("部分日志目录无法访问, 统计可能不完整")
+        roots = existing
+        if "codex" in self.providers:
+            found = {root.parent for root, provider, _ in roots if provider == "codex"}
+            if not found:
+                self.warnings.add("未找到 Codex 会话目录, 请检查来源路径")
+            elif any(home not in found for home in (self.codex_home, *self.codex_api_homes)):
+                self.warnings.add("部分 Codex 会话目录未找到, 请检查来源路径")
         try:
             self.db.connection.execute("BEGIN IMMEDIATE")
             if "gemini" in self.providers:
@@ -877,22 +1129,20 @@ class Collector:
                 self.backfill_gemini_owners()
             if "claude" in self.providers:
                 self.read_claude_quota_cache()
-            for root, provider in roots:
-                if not root.exists() or root.is_symlink():
-                    continue
-                def directory_error(error):
+            deadline = self.deadline
+            scan_end = deadline - (min(0.25, max(0, deadline - time.monotonic()) / 10) if "codex" in self.providers else 0)
+            for index, (root, provider, api_home) in enumerate(roots):
+                # 每个目录都有扫描机会, 尚未用完的预算留给后面的目录
+                now = time.monotonic()
+                remaining = len(roots) - index + int("gemini" in self.providers)
+                self.deadline = now + max(0, scan_end - now) / remaining
+                try:
+                    self.scan_root(root, provider, api_home)
+                except (OSError, ValueError, RuntimeError):
+                    self.scan_complete = False
                     self.warnings.add("部分日志目录无法访问, 统计可能不完整")
-
-                for directory, directories, files in os.walk(root, followlinks=False, onerror=directory_error):
-                    directories[:] = [d for d in directories if not pathlib.Path(directory, d).is_symlink()]
-                    directories.sort(reverse=True)
-                    for name in sorted(files, reverse=True):
-                        if time.monotonic() >= self.deadline:
-                            self.scan_complete = False
-                            self.warnings.add("首次或增量扫描尚未完成, 下次刷新继续")
-                            break
-                        if name.endswith(".jsonl"):
-                            self.scan_file(pathlib.Path(directory, name), provider)
+                finally:
+                    self.deadline = deadline
             if "gemini" in self.providers:
                 self.collect_gemini_brains()
             if "codex" in self.providers:
@@ -999,12 +1249,14 @@ class Collector:
             if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_meta'").fetchone():
                 return
             metadata = dict(connection.execute("SELECT key,value FROM history_meta"))
-            if metadata.get("codexHomeKey") != digest("codex-home", str(self.codex_home.resolve())):
+            home_key = metadata.get("codexHomeKey")
+            api_home = any(home_key == digest("codex-home", str(home)) for home in self.codex_api_homes)
+            if not api_home and home_key != digest("codex-home", str(self.codex_home.resolve())):
                 return
             epoch = metadata.get("epoch")
             if not isinstance(epoch, str) or not re.fullmatch("[0-9a-f]{32}", epoch):
                 raise ValueError("共享事件来源标识无效")
-            key = "sharedCodexEvents.cursor"
+            key = "sharedCodexEvents.api." + home_key if api_home else "sharedCodexEvents.cursor"
             previous = json.loads(self.db.get(key, "{}"))
             cursor = previous.get("cursor", 0) if previous.get("epoch") == epoch else 0
             if type(cursor) is not int or cursor < 0:
@@ -1022,7 +1274,9 @@ class Collector:
                 record = self.shared_codex_record(value)
                 if record is None:
                     raise ValueError("共享事件记录无效")
-                self.db.put(record)
+                if api_home:
+                    record["auth"] = "api"
+                self.db.put(record, fallback_auth=api_home)
                 cursor = sequence
             if len(rows) > 1000:
                 self.scan_complete = False
@@ -1105,28 +1359,69 @@ class ValuationLedger:
         self.complete = True
         self.cutoff = time.time() - RETENTION_DAYS * 86400
 
+    @staticmethod
+    def subscription_record_context(state, payload, typ, sub):
+        binding = state.setdefault("requestLogin", {})
+        if binding.get("session") != state.get("session"):
+            binding.clear()
+            binding["session"] = state.get("session")
+        key, scope, actual = codex_request_context(binding, payload, typ, sub, include_account=True)
+        mode = actual.get("auth")
+        confirmed_api = mode == "api"
+        if mode not in ("api", "oauth") and actual.get("origin") not in (None, "openai", "unknown"):
+            mode = "api"
+        current = key == binding.get("activeTurn", "")
+        selected = dict(state)
+        if not current or mode is not None:
+            selected.pop("confirmedOauth", None)
+            if not current or mode != "oauth":
+                selected.pop("confirmedAccount", None)
+            selected["auth"] = mode or "unknown"
+            selected["provider"] = actual.get("origin") or (state.get("provider", "unknown") if current else "unknown")
+        if not current or mode == "api":
+            selected.pop("account", None)
+        if actual.get("account"):
+            selected["account"] = actual["account"]
+        selected["confirmedApi"] = confirmed_api
+        return key, scope, current, selected
+
     def observe(self, row, state):
         payload = row.get("payload")
         date = timestamp(row.get("timestamp"))
-        if not isinstance(payload, dict) or not date or date.timestamp() < self.cutoff:
+        if not isinstance(payload, dict) or not date:
             return
         at = date.timestamp()
         if at > time.time() + 60:
             return
         typ = row.get("type")
         if typ == "session_meta":
-            state["session"] = digest("codex-session", payload.get("id", payload.get("session_id", state["session"])))
-            state["provider"] = payload.get("model_provider", "unknown")
-        mode = payload.get("auth_mode")
-        if mode in ("chatgpt", "chatgptAuthTokens"):
-            state["auth"] = "oauth"
-        elif mode in ("apiKey", "apikey", "api_key"):
-            state["auth"] = "api"
-        api = state.get("auth") == "api" or (state.get("provider", "unknown") != "openai" and state.get("auth") != "oauth")
-        if typ != "event_msg" or payload.get("type") != "token_count":
+            session = digest("codex-session", payload.get("id", payload.get("session_id", state["session"])))
+            if state["session"] != session:
+                state.clear()
+                state["session"] = session
+        sub = payload.get("type")
+        if typ not in ("session_meta", "turn_context", "token_usage_record") and sub not in ("thread_settings_applied", "token_count"):
+            return
+        settings = payload.get("thread_settings", {}) if sub == "thread_settings_applied" else payload
+        if isinstance(settings, dict) and (typ in ("session_meta", "turn_context") or sub == "thread_settings_applied"):
+            provider = codex_provider_origin(settings)
+            if provider and provider != state.get("provider"):
+                state["provider"] = provider
+                state.pop("auth", None)
+                state.pop("account", None)
+            if "auth_mode" in settings:
+                state["auth"] = codex_login_mode(settings["auth_mode"])
+            account = settings.get("account_id")
+            if isinstance(account, str) and account:
+                state["account"] = digest("codex-account", account)
+        _, _, _, selected = self.subscription_record_context(state, payload, typ, sub)
+        if typ != "event_msg" or sub != "token_count" or at < self.cutoff:
             return
         limits = payload.get("rate_limits")
-        if api or not isinstance(limits, dict) or limits.get("limit_id") not in (None, "codex"):
+        if not isinstance(limits, dict) or limits.get("limit_id") not in (None, "codex"):
+            return
+        api = selected.get("auth") == "api"
+        if not api and selected.get("auth") != "oauth" and selected.get("provider") != "openai":
             return
         for key in ("primary", "secondary"):
             window = limits.get(key)
@@ -1139,7 +1434,11 @@ class ValuationLedger:
             if not at - 60 <= reset <= at + 8 * 86400:
                 continue
             identity = digest(state["session"], at, reset, used)
-            self.record_sample(identity, state, reset, at, used, limits)
+            if api:
+                if selected["confirmedApi"]:
+                    self.connection.execute("DELETE FROM samples WHERE id=?", (identity,))
+            else:
+                self.record_sample(identity, selected, reset, at, used, limits)
 
     def record_sample(self, identity, state, reset, at, used, limits):
         self.connection.execute("INSERT OR IGNORE INTO samples VALUES(?,?,?,?,?)", (identity, state["session"], reset, at, used))
@@ -1166,7 +1465,7 @@ class ValuationLedger:
 
     @staticmethod
     def file_key(path):
-        return digest(str(path))
+        return digest("quota-history-turn-auth-v1", str(path))
 
     def scan_file(self, path):
         try:
@@ -1290,20 +1589,8 @@ class SourceQuotaHistory(ValuationLedger):
                 CREATE TABLE IF NOT EXISTS history_state(key TEXT PRIMARY KEY,value TEXT);
             """)
         metadata = dict(self.connection.execute("SELECT key,value FROM history_state"))
-        self.complete = metadata.get("complete") == "true"
+        self.complete = metadata.get("complete") == "true" and metadata.get("turnAuthScanned") == "true"
         self.scanned_at = float(metadata.get("scannedAt", 0))
-
-    def observe(self, row, state):
-        payload = row.get("payload")
-        if isinstance(payload, dict):
-            provider = payload.get("model_provider")
-            if isinstance(provider, str) and provider != state.get("provider"):
-                state["provider"] = provider
-                state.pop("auth", None)
-            account = payload.get("account_id")
-            if isinstance(account, str) and account:
-                state["account"] = digest("codex-account", account)
-        super().observe(row, state)
 
     def record_sample(self, identity, state, reset, at, used, limits):
         super().record_sample(identity, state, reset, at, used, limits)
@@ -1319,7 +1606,7 @@ class SourceQuotaHistory(ValuationLedger):
         self.scanned_at = time.time()
         self.connection.execute("DELETE FROM sample_scope WHERE id NOT IN (SELECT id FROM samples)")
         self.connection.executemany("INSERT OR REPLACE INTO history_state VALUES(?,?)",
-                                    [("complete", encode(self.complete)), ("scannedAt", str(self.scanned_at))])
+                                    [("complete", encode(self.complete)), ("turnAuthScanned", "true"), ("scannedAt", str(self.scanned_at))])
         self.connection.commit()
 
     def export(self, account_key=None):
@@ -1374,7 +1661,7 @@ class TokenValueHistory(ValuationLedger):
         self.context_scanned = "contextScannedAt" in metadata
         saved_version = int(metadata.get("contextVersion", "1" if self.context_scanned else "0"))
         self.exported_context_version = saved_version if saved_version > 0 else None
-        self.complete = metadata.get("contextComplete", metadata.get("complete")) == "true"
+        self.complete = metadata.get("contextComplete", metadata.get("complete")) == "true" and metadata.get("turnAuthScanned") == "true"
         self.scanned_at = float(metadata.get("contextScannedAt", metadata.get("scannedAt", 0)))
         self.has_request_inputs = not read_only or self.connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='request_inputs'").fetchone() is not None
@@ -1383,7 +1670,7 @@ class TokenValueHistory(ValuationLedger):
     @staticmethod
     def file_key(path):
         # 旧采集器也可能续写账本, 独立游标从原始请求补证且不会覆盖旧游标
-        return digest("token-value-turn-speed-v2", str(path))
+        return digest("token-value-turn-auth-v1", str(path))
 
     def scan_file(self, path):
         try:
@@ -1417,7 +1704,10 @@ class TokenValueHistory(ValuationLedger):
         sub = payload.get("type")
         at = date.timestamp()
         if typ == "session_meta":
-            state["session"] = digest("codex-session", payload.get("id", payload.get("session_id", state["session"])))
+            session = digest("codex-session", payload.get("id", payload.get("session_id", state["session"])))
+            if state["session"] != session:
+                state.clear()
+                state["session"] = session
             source = payload.get("source")
             subagent = source.get("subagent") if isinstance(source, dict) else None
             spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
@@ -1444,14 +1734,13 @@ class TokenValueHistory(ValuationLedger):
                 state["turnSpeeds"] = (state.get("turnSpeeds", []) + [speed_evidence])[-128:]
         settings = payload.get("thread_settings", {}) if typ == "event_msg" and sub == "thread_settings_applied" else payload
         if isinstance(settings, dict) and (typ in ("session_meta", "turn_context") or sub == "thread_settings_applied"):
-            provider = settings.get("model_provider_id", settings.get("model_provider"))
-            if isinstance(provider, str) and provider != state.get("provider"):
+            provider = codex_provider_origin(settings)
+            if provider and provider != state.get("provider"):
                 state["provider"] = provider
                 for key in ("auth", "account", "confirmedOauth", "confirmedAccount", "pending", "speed", "speedAt", "turnSpeeds"):
                     state.pop(key, None)
-            mode = settings.get("auth_mode")
-            if mode in ("chatgpt", "chatgptAuthTokens", "apiKey", "apikey", "api_key"):
-                auth = "oauth" if mode.startswith("chatgpt") else "api"
+            if "auth_mode" in settings:
+                auth = codex_login_mode(settings["auth_mode"])
                 if state.get("auth") != auth:
                     state.pop("pending", None)
                     state.pop("confirmedOauth", None)
@@ -1474,6 +1763,9 @@ class TokenValueHistory(ValuationLedger):
                                      if entry[1] == current_turn and entry[0] == state["session"]), None)
                     if existing is None:
                         state["turnSpeeds"] = (state.get("turnSpeeds", []) + [[state["session"], current_turn, at, speed, at]])[-128:]
+        if typ not in ("session_meta", "turn_context", "token_usage_record") and sub not in ("thread_settings_applied", "token_count"):
+            return
+        login_turn, login_scope, is_current_turn, selected = self.subscription_record_context(state, payload, typ, sub)
         if typ == "token_usage_record" and isinstance(payload.get("usage"), dict) and payload.get("response_id"):
             state["exactUsage"] = True
             identity = digest("codex-value-response", payload["response_id"])
@@ -1495,26 +1787,33 @@ class TokenValueHistory(ValuationLedger):
                     turn_speed_at = speed_match[4] if len(speed_match) > 4 else speed_match[2]
                 turn_at = next((observed for session, key, observed in reversed(state.get("turnStarts", []))
                                 if key == turn and session == state["session"] and observed <= at), at)
-            if self.record_usage(identity, payload["usage"], state, at, turn_model, turn_speed, turn_at, turn_speed_at):
+            if self.record_usage(identity, payload["usage"], selected, at, turn_model, turn_speed, turn_at, turn_speed_at):
                 supplied = payload["usage"].get("input_tokens")
                 if type(supplied) is int:
                     self.connection.execute("INSERT OR IGNORE INTO request_inputs VALUES(?,?)", (identity, supplied))
-                if self.authentication(state) == "unknown":
-                    state["pending"] = (state.get("pending", []) + [identity])[-512:]
+                if self.authentication(selected) == "unknown":
+                    state["pending"] = [identity]
+                    state["pendingTurn"] = login_turn
+                else:
+                    state.pop("pending", None)
         elif typ == "event_msg" and sub == "token_count":
             limits = payload.get("rate_limits")
-            receipt = isinstance(limits, dict) and limits.get("limit_id") in (None, "codex") and isinstance(limits.get("plan_type"), str)
-            receipt = receipt and bool(limits["plan_type"]) and self.authentication(state) != "api" and (state.get("provider") == "openai" or state.get("auth") == "oauth")
+            receipt = (has_codex_plan(limits) and self.authentication(selected) != "api"
+                       and (selected.get("provider") == "openai" or selected.get("auth") == "oauth"))
             account = limits.get("account_id") if isinstance(limits, dict) else None
-            account = digest("codex-account", account) if isinstance(account, str) and account else state.get("account") or state.get("confirmedAccount")
+            account = digest("codex-account", account) if isinstance(account, str) and account else selected.get("account") or selected.get("confirmedAccount")
             if receipt:
-                pending = state.pop("pending", [])
-                state["confirmedOauth"] = True
+                pending = state.pop("pending", []) if state.get("pendingTurn", "") == login_turn else []
+                login_scope["auth"] = "oauth"
                 if account:
-                    state["confirmedAccount"] = account
+                    login_scope["account"] = account
+                if is_current_turn and self.authentication(state) != "api":
+                    state["confirmedOauth"] = True
+                    if account:
+                        state["confirmedAccount"] = account
                 for identity in pending:
                     self.connection.execute("UPDATE usage SET auth='oauth',account=COALESCE(?,account) WHERE id=? AND auth='unknown'", (account, identity))
-            elif not state.get("confirmedOauth"):
+            elif not state.get("confirmedOauth") and state.get("pendingTurn", "") == login_turn:
                 # 尚未确认订阅身份的会话收到空回执时丢弃待配对记录, 避免后续无关回执误补
                 state.pop("pending", None)
             info = payload.get("info")
@@ -1524,7 +1823,7 @@ class TokenValueHistory(ValuationLedger):
                 if not state.get("exactUsage"):
                     fields = ("input_tokens", "cached_input_tokens", "output_tokens")
                     delta = {key: max(0, number(total.get(key)) - previous.get(key, 0)) for key in fields}
-                    context = dict(state, account=account)
+                    context = dict(selected, account=account)
                     if receipt:
                         context["auth"] = "oauth"
                     self.record_usage(digest("codex-value-cumulative", state["session"], total), delta, context, at)
@@ -1544,7 +1843,7 @@ class TokenValueHistory(ValuationLedger):
                        AND usage.cached=excluded.cached AND usage.output=excluded.output) THEN excluded.model ELSE usage.model END,
             speed=CASE WHEN usage.speed IS NULL OR (excluded.speed IS NOT NULL AND usage.input=excluded.input
                        AND usage.cached=excluded.cached AND usage.output=excluded.output) THEN excluded.speed ELSE usage.speed END,
-            auth=CASE WHEN excluded.auth!='unknown' THEN excluded.auth ELSE usage.auth END,
+            auth=CASE WHEN usage.auth='api' THEN 'api' WHEN excluded.auth!='unknown' THEN excluded.auth ELSE usage.auth END,
             account=COALESCE(excluded.account,usage.account)
             """, (identity, at, turn_model or state.get("model", "unknown"), resolved_speed, supplied - cached, cached, output,
                   self.authentication(state), account, state.get("model") if turn_model else None))
@@ -1610,7 +1909,7 @@ class TokenValueHistory(ValuationLedger):
         self.connection.executemany("INSERT OR REPLACE INTO token_state VALUES(?,?)",
                                     [("complete", encode(self.complete)), ("scannedAt", str(self.scanned_at)),
                                      ("contextComplete", encode(self.complete)), ("contextScannedAt", str(self.scanned_at)),
-                                     ("contextVersion", str(self.context_version))])
+                                     ("contextVersion", str(self.context_version)), ("turnAuthScanned", "true")])
         self.connection.commit()
         self.context_scanned = True
         self.exported_context_version = self.context_version
@@ -2485,6 +2784,10 @@ def gemini_value_record(record):
 class ClaudeWeeklyLedger(ValuationLedger):
     """按文件续读状态栏, 同一会话的连续重绘只保存首末时间"""
 
+    @staticmethod
+    def file_key(path):
+        return digest(str(path))
+
     def observe(self, row, state):
         if row.get("event") != "statusline":
             return
@@ -2633,6 +2936,7 @@ def parser():
     )
     result.add_argument("--state-dir", type=pathlib.Path)
     result.add_argument("--codex-home", type=pathlib.Path, default=pathlib.Path(os.environ.get("CODEX_HOME", str(pathlib.Path.home() / ".codex"))))
+    result.add_argument("--codex-api-home", type=pathlib.Path, action="append", default=[], help="额外采集的 API 专用目录, 可重复指定")
     result.add_argument("--claude-home", type=pathlib.Path, default=pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR", str(pathlib.Path.home() / ".claude"))))
     result.add_argument("--gemini-home", type=pathlib.Path, default=pathlib.Path(os.environ.get("GEMINI_CLI_HOME", str(pathlib.Path.home() / ".gemini/antigravity-cli"))))
     result.add_argument("--providers", default="codex,claude")
@@ -2753,13 +3057,14 @@ def main():
     started = time.monotonic()
     database = Database(directory, writable=not args.skip_scan)
     try:
-        collector = Collector(database, args.codex_home.expanduser(), args.claude_home.expanduser(), providers, args.budget, gemini_home=args.gemini_home.expanduser())
+        collector = Collector(database, args.codex_home.expanduser(), args.claude_home.expanduser(), providers, args.budget,
+                              gemini_home=args.gemini_home.expanduser(), codex_api_homes=args.codex_api_home)
         if not args.skip_scan:
             collector.collect()
         if not args.quiet:
             output = database.export(args.epoch, args.cursor, args.limit, providers)
             if args.include_auth_type and "codex" in providers:
-                output["currentCodexAuthentication"] = codex_authentication_type(args.codex_home.expanduser())
+                output["currentCodexAuthentication"] = "unknown" if collector.codex_api_homes else codex_authentication_type(args.codex_home.expanduser())
             print(encode(output))
     finally:
         database.connection.close()

@@ -44,17 +44,23 @@ enum ControlCenterPalette {
     }
 }
 
-/// 原生毛玻璃侧边栏宿主, 由系统窗口合成器硬件加速而不在滚动层重复模糊
-struct ControlCenterVibrancySidebar: NSViewRepresentable {
+/// 固定窗口区域共用系统材质, 避免在滚动行中反复采样背景
+struct ControlCenterVibrancy: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+
     func makeNSView(context _: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
-        view.material = .sidebar
+        view.material = material
         view.blendingMode = .behindWindow
         view.state = .followsWindowActiveState
         return view
     }
 
-    func updateNSView(_: NSVisualEffectView, context _: Context) {}
+    func updateNSView(_ view: NSVisualEffectView, context _: Context) {
+        if view.material != material {
+            view.material = material
+        }
+    }
 }
 
 struct ControlCenterPillOption<Value: Hashable>: Identifiable {

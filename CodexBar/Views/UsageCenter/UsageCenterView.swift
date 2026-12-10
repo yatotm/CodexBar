@@ -8,6 +8,7 @@ struct UsageCenterView: View {
     @State private var showAddProbeSheet = false
     @State private var isQuotaExpanded = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         HStack(spacing: 0) {
@@ -18,17 +19,32 @@ struct UsageCenterView: View {
                 .frame(width: 1)
             VStack(spacing: 0) {
                 mainHeaderBar
+                    .background { headerMaterial }
                 Rectangle()
                     .fill(ControlCenterPalette.subtleBorder(colorScheme))
                     .frame(height: 1)
-                if viewModel.activeSection == .deployment {
+                switch viewModel.activeSection {
+                case .deployment:
                     ControlCenterDeploymentView(
                         viewModel: viewModel,
                         editingSource: $editingSource,
                         deletingSource: $deletingSource,
                         showAddProbeSheet: $showAddProbeSheet
                     )
-                } else {
+                case .dailyValue:
+                    VStack(spacing: 0) {
+                        filterToolbar
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 12)
+                        if let error = viewModel.error {
+                            errorBanner(error).padding(.horizontal, 22)
+                        }
+                        UsageDailyValueView(
+                            filter: viewModel.filter, revision: viewModel.dailyValueRevision,
+                            load: viewModel.dailyValues(for:)
+                        )
+                    }
+                case .usage:
                     usageCanvas
                 }
             }
@@ -76,6 +92,17 @@ struct UsageCenterView: View {
                     ) {
                         viewModel.filter.sourceID = ""
                         viewModel.activeSection = .usage
+                    }
+                    SidebarNavRow(
+                        title: "每日价值",
+                        subtitle: "按模型与登录方式估价",
+                        symbol: "calendar.badge.clock",
+                        tint: .teal,
+                        isSelected: viewModel.activeSection == .dailyValue,
+                        badge: nil
+                    ) {
+                        viewModel.activeSection = .dailyValue
+                        viewModel.filter.sourceID = ""
                     }
                     SidebarNavRow(
                         title: "节点与部署",
@@ -135,7 +162,13 @@ struct UsageCenterView: View {
             Spacer(minLength: 0)
             sidebarFooter
         }
-        .background(ControlCenterVibrancySidebar())
+        .background {
+            if reduceTransparency {
+                ControlCenterPalette.cardBackground(colorScheme)
+            } else {
+                ControlCenterVibrancy(material: .sidebar)
+            }
+        }
     }
 
     private func sidebarSectionTitle(_ text: String) -> some View {
@@ -221,7 +254,7 @@ struct UsageCenterView: View {
                     .lineLimit(1)
             }
             Spacer()
-            if viewModel.activeSection == .usage {
+            if viewModel.activeSection != .deployment {
                 ControlCenterPillPicker(options: authOptions, selection: $viewModel.filter.authentication)
             } else if viewModel.topologyMode != .localOnly {
                 Button {
@@ -239,7 +272,26 @@ struct UsageCenterView: View {
         .frame(height: 56)
     }
 
+    @ViewBuilder
+    private var headerMaterial: some View {
+        if reduceTransparency {
+            ControlCenterPalette.cardBackground(colorScheme)
+        } else {
+            ControlCenterVibrancy(material: .headerView)
+                .overlay {
+                    LinearGradient(
+                        colors: [.white.opacity(colorScheme == .dark ? 0.055 : 0.30), .clear],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    )
+                }
+                .allowsHitTesting(false)
+        }
+    }
+
     private var headerTitle: String {
+        if viewModel.activeSection == .dailyValue {
+            return "每日用量价值"
+        }
         if viewModel.activeSection == .deployment {
             return "节点与部署架构"
         }
@@ -250,6 +302,9 @@ struct UsageCenterView: View {
     }
 
     private var headerSubtitle: String {
+        if viewModel.activeSection == .dailyValue {
+            return "全部节点 · UTC 自然日 · 按标准 API 单价估算"
+        }
         if viewModel.activeSection == .deployment {
             return "零 Hooks 单向签名探针 · 支持按机器独立配置监控渠道"
         }
@@ -440,12 +495,12 @@ struct UsageCenterView: View {
 
     @ViewBuilder
     private var valuationSections: some View {
-        if viewModel.filter.authentication != "api" {
+        if viewModel.filter.authentication.isEmpty || viewModel.filter.authentication == UsageAuthentication.oauth.rawValue {
             let selected = viewModel.filter.provider
-            if selected.isEmpty || selected == "codex", viewModel.isProviderEnabledAnywhere(.codex) {
+            if selected.isEmpty || selected == "codex", showsCodexSubscription {
                 UsageAnalyticsView(model: viewModel.analytics)
             }
-            if selected.isEmpty || selected == "claude", viewModel.isProviderEnabledAnywhere(.claude) {
+            if selected.isEmpty || selected == "claude", viewModel.isProviderEnabledInSelection(.claude) {
                 ProviderValuationView(
                     provider: "claude",
                     title: "Claude 订阅区间价值",
@@ -458,7 +513,7 @@ struct UsageCenterView: View {
                     onRefresh: { viewModel.refresh() }
                 )
             }
-            if selected.isEmpty || selected == "gemini", viewModel.isProviderEnabledAnywhere(.gemini) {
+            if selected.isEmpty || selected == "gemini", viewModel.isProviderEnabledInSelection(.gemini) {
                 ProviderValuationView(
                     provider: "gemini",
                     title: "Gemini 订阅区间价值",
@@ -475,6 +530,13 @@ struct UsageCenterView: View {
     }
 
     // MARK: - 额度快照与最近任务
+
+    private var showsCodexSubscription: Bool {
+        if !viewModel.filter.sourceID.isEmpty {
+            return viewModel.dashboard.hasCodexOAuthUsage
+        }
+        return viewModel.effectiveSources.contains { $0.isEnabled && $0.includesCodex && $0.allowsCodexSubscriptionHistory }
+    }
 
     private var quotaSectionCard: some View {
         VStack(alignment: .leading, spacing: 0) {

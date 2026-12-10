@@ -1,5 +1,6 @@
 import datetime as dt
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -12,7 +13,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
@@ -258,6 +259,131 @@ class GeminiAndHubTests(unittest.TestCase):
         collector.configure_gemini(self.gemini, uninstall=True)
         self.assertEqual(json.loads(settings_path.read_text()), original_custom)
 
+    def test_probe_keeps_independent_codex_sessions_and_merges_duplicate_turns(self):
+        cfg = self.root / "node.json"
+        cfg.write_text(json.dumps(dict(hubURL="http://local.invalid", nodeID="test", signingKey="a" * 64,
+                                       enabledProviders=["codex"], bridgeStatusLine=False, codexHome=str(self.codex))))
+        extra = (self.root / "api-only").resolve()
+        (extra / "archived_sessions").mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(extra, target_is_directory=True)
+        sidecar = cfg.with_suffix(".api-homes.json")
+        sidecar.write_text(json.dumps([str(self.codex), str(alias), "relative", "~/api-only"]))
+        with patch.dict(os.environ, HOME=str(self.root)), patch.object(sys, "stderr", new_callable=io.StringIO):
+            agent = probe_mod.ProbeAgent(cfg, self.root / "probe-state")
+        self.assertEqual(agent.codex_api_homes, (extra,))
+        self.assertIn("codex", probe_mod.detect_installed_providers(dict(agent.homes, codex=self.root / "missing"), (extra,)))
+        now = time.time()
+        duplicate, independent = "1" * 64, "2" * 64
+        oauth = dict(id=duplicate, provider="codex", project="OAuth", state="running", startedAt=now-20, updatedAt=now-10)
+        api_copy = dict(oauth, state="unknown", project="API", updatedAt=now)
+        api = dict(oauth, id=independent, state="waiting", project="API", hasBlockingInputRequest=True)
+        connections = {}
+        offline = False
+
+        def read(session, home, collector_module, at, claude_home):
+            self.assertIsNone(claude_home)
+            if home == extra and offline:
+                raise OSError("source unavailable")
+            if not session.rpc:
+                connections[home] = session.rpc = Mock()
+            return [oauth] if home == self.codex else [api_copy, api]
+
+        with patch.object(probe_mod.CodexProbeSession, "collect_tasks", autospec=True, side_effect=read):
+            first = {t["id"]: t for t in agent.collect_live_snapshot()}
+            self.assertEqual(first, {duplicate: oauth, independent: api})
+            self.assertIsNot(agent.codex_sessions[self.codex], agent.codex_sessions[extra])
+            offline = True
+            second = {t["id"]: t for t in agent.collect_live_snapshot()}
+            self.assertEqual(second[duplicate], oauth)
+            self.assertEqual(second[independent]["state"], "unknown")
+            self.assertFalse(second[independent]["hasBlockingInputRequest"])
+            self.assertFalse(second[independent]["lifecycleComplete"])
+            connections[extra].close.assert_called_once()
+            connections[self.codex].close.assert_not_called()
+            agent._save_config_updates([], False)
+            connections[self.codex].close.assert_called_once()
+            self.assertFalse(agent.codex_sessions)
+            self.assertEqual(agent.collect_live_snapshot(), [])
+            agent._save_config_updates(["codex"], False)
+            offline = False
+            self.assertEqual(len(agent.collect_live_snapshot()), 2)
+            agent.close_codex_sessions()
+            self.assertTrue(sidecar.is_file())
+            for connection in connections.values():
+                connection.close.assert_called_once()
+
+        sidecar.write_text("invalid")
+        with patch.object(sys, "stderr", new_callable=io.StringIO):
+            self.assertEqual(probe_mod.configured_codex_api_homes(cfg, self.codex), ())
+
+    def test_direct_codex_events_survive_disconnect_and_retry_per_home(self):
+        cfg = self.root / "events.json"
+        cfg.write_text(json.dumps(dict(hubURL="http://local.invalid", nodeID="test", signingKey="a" * 64,
+                                       enabledProviders=["codex"], bridgeStatusLine=False, codexHome=str(self.codex))))
+        api_home = self.root / "api"
+        cfg.with_suffix(".api-homes.json").write_text(json.dumps([str(api_home)]))
+        agent = probe_mod.ProbeAgent(cfg, self.root / "probe-state")
+        self.addCleanup(agent.close_codex_sessions)
+        shared = probe_mod.probe_module("SharedCodexCollector", None)
+        now = time.time() - 5
+        streams = {"codex": [], "api": []}
+        def messages(thread):
+            return [dict(method="turn/started", params=dict(threadId=thread, turn=dict(id="turn", status="inProgress", startedAt=now))),
+                    dict(method="item/commandExecution/requestApproval", id=12,
+                         params=dict(threadId=thread, turnId="turn", itemId="tool", startedAtMs=now*1000, command="secret-text")),
+                    dict(method="turn/completed", params=dict(threadId=thread, turn=dict(id="turn", status="interrupted", completedAt=now+1)))]
+        def connect(path, consume):
+            frames = streams[pathlib.Path(path).parents[1].name]
+            def receive(timeout):
+                frame = frames.pop(0) if frames else None
+                if isinstance(frame, Exception):
+                    raise frame
+                return frame
+            rpc = Mock()
+            rpc.transport.receive.side_effect = receive
+            return rpc
+        def usage():
+            db = collector.Database(agent.state_dir / "usage", writable=False)
+            try:
+                return db.export("", 0, 20)
+            finally:
+                db.connection.close()
+        write = agent.collector_mod.Database.put
+        def fail_api(db, record, **kwargs):
+            if record["auth"] == "api" and record["kind"] == "sharedInterrupt":
+                raise sqlite3.OperationalError("temporary write failure")
+            write(db, record, **kwargs)
+        with patch.object(probe_mod, "cached_codex_tasks", return_value=None), \
+             patch.object(probe_mod.CodexProbeSession, "collect_tasks", lambda session, home, module, at, _: session.read_shared(home, module, at)), \
+             patch.object(probe_mod, "probe_module", return_value=shared), \
+             patch.object(pathlib.Path, "is_socket", return_value=True), \
+             patch.object(shared, "RPC", side_effect=connect), patch.object(shared.Observer, "reconcile"):
+            with patch.object(agent.collector_mod, "Database", side_effect=AssertionError("没有事件时不打开用量库")):
+                agent.collect_live_snapshot()
+            for name in streams:
+                streams[name].extend(messages(name))
+            streams["api"].append(OSError("socket disconnected"))
+            with patch.object(agent.collector_mod.Database, "put", autospec=True, side_effect=fail_api):
+                agent.collect_live_snapshot()
+                self.assertEqual([r["auth"] for r in usage()["records"]], ["unknown", "unknown"])
+                agent._save_config_updates([], False)
+                self.assertFalse(agent.collect_live_snapshot())
+            self.assertFalse(agent.collect_live_snapshot())
+            self.assertFalse(agent.codex_sessions)
+            result = usage()
+            self.assertCountEqual([(r["auth"], r["kind"]) for r in result["records"]],
+                                  [(auth, kind) for auth in ("unknown", "api") for kind in ("sharedPermission", "sharedInterrupt")])
+            self.assertTrue(all(hub_mod.valid_record(r) for r in result["records"]))
+            self.assertEqual(sum(r["permissions"] for r in result["records"]), 2)
+            self.assertTrue(all(r[k] == 0 for r in result["records"] for k in collector.COUNTERS if k != "permissions"))
+            self.assertNotIn("secret-text", json.dumps(result))
+            agent._save_config_updates(["codex"], False)
+            for name in streams:
+                streams[name].extend(messages(name))
+            agent.collect_live_snapshot()
+            self.assertEqual(usage()["cursor"], result["cursor"])
+
     def test_hub_security_replay_isolation_and_end_to_end_probe_push(self):
         read_token = "cbr_" + "r" * 40
         node1_token = "cbw_" + "a" * 40
@@ -296,6 +422,13 @@ class GeminiAndHubTests(unittest.TestCase):
                 with urllib.request.urlopen(req) as resp:
                     self.assertEqual(resp.status, 200)
 
+            # 旧节点省略凭据字段时保留已知值, 混合节点明确上报未知时清除单一身份
+            baseline = {"records": [], "quotas": [], "liveTasks": []}
+            store.ingest_push({"id": "node-1"}, dict(baseline, currentCodexAuthentication="oauth"))
+            store.ingest_push({"id": "node-1"}, baseline)
+            previous = store.pull("", 0, 100)
+            self.assertEqual(next(n for n in previous["nodes"] if n["id"] == "node-1")["currentCodexAuthentication"], "oauth")
+
             # 3. 安装并运行单文件打包探针 /probe.py 推送 Gemini 数据
             with urllib.request.urlopen(hub_url + "/probe.py") as resp:
                 bundled_bytes = resp.read()
@@ -318,19 +451,37 @@ class GeminiAndHubTests(unittest.TestCase):
 
             probe_cfg = self.root / "probe_cfg/config.json"
             probe_state = self.root / "probe_state"
-            env = dict(os.environ, CODEXBAR_TOKEN=node1_token)
+            api_home = self.root / "API profile"
+            (api_home / "sessions").mkdir(parents=True)
+            probe_cfg.parent.mkdir()
+            api_config = probe_cfg.with_suffix(".api-homes.json")
+            api_config.write_text(json.dumps([str(api_home)]))
+            (self.codex / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt"}))
+            for name, home in (("subscription", self.codex), ("api", api_home)):
+                context = {"model": "gpt-test"}
+                if name == "subscription":
+                    context["auth_mode"] = "chatgpt"
+                events = [
+                    ("session_meta", {"id": name, "model_provider": "openai"}),
+                    ("turn_context", context),
+                    ("token_usage_record", {"response_id": name, "usage": {"input_tokens": 20, "output_tokens": 5}})
+                ]
+                with (home / "sessions/example.jsonl").open("w") as stream:
+                    for kind, value in events:
+                        stream.write(json.dumps(dict(type=kind, timestamp=self.now.isoformat(), payload=value)) + "\n")
+            probe_env = dict(os.environ, HOME=str(self.root))
             subprocess.run([
                 sys.executable, str(bundled_file), "install",
                 "--hub", hub_url, "--node", "node-1", "--no-service",
                 "--config", str(probe_cfg), "--state-dir", str(probe_state),
                 "--codex-home", str(self.codex), "--claude-home", str(self.claude), "--gemini-home", str(self.gemini)
-            ], env=env, check=True, capture_output=True)
+            ], env=dict(probe_env, CODEXBAR_TOKEN=node1_token), check=True, capture_output=True)
             self.assertEqual((self.root / "share/codexbar-probe/probe.py").read_bytes(), bundled_bytes)
 
             subprocess.run([
                 sys.executable, str(bundled_file), "once",
                 "--config", str(probe_cfg), "--state-dir", str(probe_state)
-            ], check=True, capture_output=True)
+            ], env=probe_env, check=True, capture_output=True)
 
             # 4. 验证节点跨名冒充与 Nonce 重放均被拒绝
             forged_body = b'{"protocol":2,"records":[],"quotas":[],"liveTasks":[]}'
@@ -365,8 +516,13 @@ class GeminiAndHubTests(unittest.TestCase):
             self.assertEqual(pulled["protocol"], 2)
             node1_info = next(n for n in pulled["nodes"] if n["id"] == "node-1")
             self.assertTrue(node1_info["online"])
+            self.assertEqual(node1_info["currentCodexAuthentication"], "unknown")
             self.assertIn("gemini", node1_info["detectedProviders"])
             self.assertTrue(any(r["provider"] == "gemini" and r["nodeId"] == "node-1" for r in pulled["records"]))
+            codex_usage = [r for r in pulled["records"] if r["provider"] == "codex" and r["kind"] == "usage"]
+            self.assertCountEqual([(r["nodeId"], r["auth"], r["input"]) for r in codex_usage],
+                                  [("node-1", "oauth", 20), ("node-1", "api", 20)])
+            self.assertNotIn(str(api_home), json.dumps(pulled))
             self.assertEqual(pulled["geminiValuation"]["accountKey"], collector.digest("gemini-account", "node-owner@example.invalid"))
             normal_ids = {r["id"] for r in pulled["records"] if r["provider"] == "gemini" and r["kind"] == "usage"}
             self.assertEqual(normal_ids, {r["id"] for r in pulled["geminiValuation"]["records"]})
@@ -392,9 +548,10 @@ class GeminiAndHubTests(unittest.TestCase):
             subprocess.run([
                 sys.executable, str(bundled_file), "once",
                 "--config", str(probe_cfg), "--state-dir", str(probe_state)
-            ], check=True, capture_output=True)
+            ], env=probe_env, check=True, capture_output=True)
             updated_probe_cfg = json.loads(probe_cfg.read_text())
             self.assertEqual(updated_probe_cfg["enabledProviders"], ["codex"])
+            self.assertEqual(json.loads(api_config.read_text()), [str(api_home)])
             self.assertNotIn("statusLine", json.loads((self.gemini / "settings.json").read_text()))
         finally:
             server.shutdown()
@@ -529,9 +686,10 @@ class GeminiAndHubTests(unittest.TestCase):
             try:
                 col.collect()
                 self.assertEqual(col.warnings, set())
-                saved = db.connection.execute("SELECT offset FROM files WHERE id=?", (collector.digest(str(bad_file)),)).fetchone()
-                self.assertIsNotNone(saved)
-                self.assertEqual(saved[0], bad_file.stat().st_size)
+                info = bad_file.stat()
+                inode = f"{info.st_dev}:{info.st_ino}"
+                offsets = db.connection.execute("SELECT offset FROM files WHERE inode=?", (inode,)).fetchall()
+                self.assertEqual(offsets, [(info.st_size,)])
             finally:
                 pathlib.Path.open = orig_open
         finally:

@@ -54,6 +54,40 @@ class ValuationTests(unittest.TestCase):
         self.ledger.observe(self.event(40), {"session": "oauth", "provider": "openai"})
         self.assertEqual(len(self.ledger.export()["windows"]), 1)
 
+    def test_quota_replay_excludes_proven_api_receipts_and_keeps_older_unseen_evidence(self):
+        def entry(typ, payload, seconds):
+            return {"type": typ, "timestamp": (self.now + dt.timedelta(seconds=seconds)).isoformat(), "payload": payload}
+
+        path = self.home / "sessions/mixed.jsonl"
+        records = [
+            entry("session_meta", {"id": "mixed", "model_provider": "openai", "auth_mode": "chatgpt"}, 0),
+            self.event(10, 1),
+            entry("event_msg", {"type": "thread_settings_applied", "thread_settings": {"auth_mode": "api_key"}}, 2),
+            entry("turn_context", {"turn_id": "api", "model": "m"}, 3),
+            entry("event_msg", {"type": "thread_settings_applied", "thread_settings": {"auth_mode": "chatgpt"}}, 4),
+            entry("turn_context", {"turn_id": "oauth", "model": "m"}, 5),
+            entry("token_usage_record", {"turn_id": "api", "response_id": "late", "usage": {"input_tokens": 12}}, 6),
+            self.event(89, 7),
+            entry("token_usage_record", {"turn_id": "oauth", "response_id": "override", "auth_mode": "apiKey", "usage": {"input_tokens": 12}}, 8),
+            self.event(92, 9),
+            entry("token_usage_record", {"turn_id": "oauth", "response_id": "valid", "usage": {"input_tokens": 12}}, 10),
+            self.event(22, 11)
+        ]
+        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        old_key = collector.digest(str(path))
+        db = self.ledger.connection
+        with mock.patch.object(type(self.ledger), "file_key", staticmethod(lambda _: old_key)):
+            self.ledger.scan()
+        original = db.execute("SELECT offset,state FROM files WHERE path=?", (old_key,)).fetchone()
+        stale = {"session": collector.digest("codex-session", "mixed"), "provider": "openai"}
+        for value, seconds in [(34, 0), (89, 7), (92, 9)]:
+            self.ledger.observe(self.event(value, seconds), stale)
+        db.commit()
+        self.assertEqual(len(db.execute("SELECT used FROM samples").fetchall()), 5)
+        self.ledger.scan()
+        self.assertEqual(sorted(row[0] for row in db.execute("SELECT used FROM samples")), [10, 22, 34])
+        self.assertEqual(db.execute("SELECT offset,state FROM files WHERE path=?", (old_key,)).fetchone(), original)
+
     def test_partial_append_and_repeated_scan_do_not_duplicate(self):
         path = self.home / "sessions/test.jsonl"
         meta = {"type": "session_meta", "timestamp": self.now.isoformat(),

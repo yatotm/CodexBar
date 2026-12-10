@@ -13,7 +13,14 @@ final class UsageCenterViewModel: ObservableObject {
         }
     }
 
-    @Published var activeSection = ControlCenterSection.usage
+    @Published var activeSection = ControlCenterSection.usage {
+        didSet {
+            if activeSection != oldValue {
+                reloadDashboard()
+            }
+        }
+    }
+
     @Published var topologyMode: ControlCenterTopologyMode = {
         let raw = UserDefaults.standard.string(forKey: "ControlCenter.topologyMode") ?? ""
         return ControlCenterTopologyMode(rawValue: raw) ?? .localOnly
@@ -48,6 +55,7 @@ final class UsageCenterViewModel: ObservableObject {
     @Published private(set) var statuses: [String: UsageSourceStatus] = [:]
     @Published private(set) var dashboard = UsageDashboard()
     @Published private(set) var dashboardFilter: UsageFilter?
+    @Published private(set) var dailyValueRevision = 0
     @Published private(set) var menuDashboards: [UsageMenuScope: UsageDashboard] = [:]
     @Published var menuScope = UsageMenuScope.all
     @Published private(set) var isRefreshing = false
@@ -200,6 +208,10 @@ final class UsageCenterViewModel: ObservableObject {
 
     func isProviderEnabledAnywhere(_ scope: UsageMenuScope) -> Bool {
         activeProviders.contains(scope)
+    }
+
+    func isProviderEnabledInSelection(_ scope: UsageMenuScope) -> Bool {
+        effectiveSources.contains { (filter.sourceID.isEmpty || filter.sourceID == $0.id) && scope.includes($0) }
     }
 
     func start() {
@@ -365,6 +377,11 @@ final class UsageCenterViewModel: ObservableObject {
             let response = try await client.fetch(source: source, cursor: cursor, scan: scan)
             try Task.checkCancellation()
             try await store.apply(response, source: source)
+            if source.codexAuthentication == .api,
+               response.records.contains(where: { $0.provider == "codex" && $0.auth == "oauth" && $0.kind == "usage" }),
+               let index = sources.firstIndex(where: { $0.id == source.id && !$0.hasRecordedCodexOAuth }) {
+                sources[index].hasRecordedCodexOAuth = true
+            }
             cursor = UsageCursor(epoch: response.epoch, revision: response.cursor)
             statuses[source.id] = try await store.status(for: source)
             statuses[source.id]?.currentCodexAuthentication = response.currentCodexAuthentication
@@ -668,6 +685,7 @@ final class UsageCenterViewModel: ObservableObject {
             st.quotas = remote.quotas
             st.warnings = remote.warnings
             st.geminiPlan = remote.geminiPlan
+            st.currentCodexAuthentication = remote.currentCodexAuthentication ?? st.currentCodexAuthentication
             statuses[remote.id] = st
             if let idx = sources.firstIndex(where: { $0.id == remote.id }) {
                 sources[idx].isOnline = remote.online
@@ -984,6 +1002,11 @@ final class UsageCenterViewModel: ObservableObject {
 
     private func reloadDashboard() {
         dashboardTask?.cancel()
+        if activeSection == .dailyValue {
+            dailyValueRevision += 1
+            return
+        }
+        guard activeSection == .usage else { return }
         var requestedFilter = filter
         requestedFilter.localOnly = (topologyMode == .localOnly)
         dashboardTask = Task { [weak self] in
@@ -999,6 +1022,10 @@ final class UsageCenterViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    func dailyValues(for filter: UsageFilter) async throws -> [UsageValueDay] {
+        try await store.dailyValues(filter: filter)
     }
 
     /// 菜单摘要独立于详情窗口的筛选条件, 切换详情不会改变托盘内容

@@ -15,6 +15,14 @@ nonisolated struct GeminiPriceBook: Decodable {
         let cwRate: Double
         let cw1hRate: Double
         let outRate: Double
+
+        func dollars(for tokens: GeminiStepTokens) -> Double {
+            (Double(tokens.input) * inRate
+                + Double(tokens.cached) * crRate
+                + Double(tokens.cw5m) * cwRate
+                + Double(tokens.cw1h) * cw1hRate
+                + Double(tokens.output) * outRate) / 1000000
+        }
     }
 
     struct Rate: Decodable {
@@ -136,8 +144,8 @@ nonisolated struct GeminiPriceBook: Decodable {
         ]
     )
 
-    static func loadBundled() -> Self {
-        guard let url = Bundle.main.url(forResource: "GeminiPrices", withExtension: "json"),
+    static func loadBundled(in bundle: Bundle = .main) -> Self {
+        guard let url = bundle.url(forResource: "GeminiPrices", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let parsed = try? JSONDecoder().decode(Self.self, from: data),
               parsed.schema == 1 else {
@@ -486,13 +494,7 @@ nonisolated enum GeminiValuationCalculator {
 
         mutating func add(_ record: GeminiStepUsageRecord, rate: GeminiPriceBook.Rate, unknownModel: Bool) {
             let unit = rate.unitRates(at: record.at, promptTokens: record.tokens.promptTotal)
-            let cost = (
-                Double(record.tokens.input) * unit.inRate
-                    + Double(record.tokens.cached) * unit.crRate
-                    + Double(record.tokens.cw5m) * unit.cwRate
-                    + Double(record.tokens.cw1h) * unit.cw1hRate
-                    + Double(record.tokens.output) * unit.outRate
-            ) / 1000000
+            let cost = unit.dollars(for: record.tokens)
             tokens += record.tokens
             dollars += cost
             // 额度采样之后的请求已发生, 新的同周期百分比返回后才进入外推分子

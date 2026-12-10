@@ -72,6 +72,64 @@ class TokenHistoryTests(unittest.TestCase):
             self.receipt()
         self.assertEqual(self.records(), [])
 
+    def test_request_auth_and_original_turn_win_over_latest_oauth_settings(self):
+        self.feed("turn_context", {"turn_id": "key", "model": "m", "auth_mode": "api_key"})
+        self.feed("event_msg", {"type": "thread_settings_applied", "thread_settings": {
+            "model_provider_id": "openai", "auth_mode": "chatgpt", "account_id": "test-account"}})
+        self.feed("turn_context", {"turn_id": "subscription", "model": "m"})
+
+        def response(identity, turn, **fields):
+            value = self.usage(identity)
+            value["payload"].update(turn_id=turn, **fields)
+            self.ledger.observe(value, self.state)
+            self.receipt()
+
+        response("delayed", "key")
+        response("override", "subscription", auth_mode="apiKey")
+        response("real-subscription", "subscription")
+        # 兼容缺少请求认证的旧副本, 相同请求的 API 证据仍然有效
+        response("override", "subscription")
+        self.assertEqual([r["id"] for r in self.records()], [collector.digest("codex-value-response", "real-subscription")])
+        stored = dict(self.ledger.connection.execute("SELECT id,auth FROM usage"))
+        for identity in ("delayed", "override"):
+            self.assertEqual(stored[collector.digest("codex-value-response", identity)], "api")
+
+    def test_auth_replay_corrects_identified_api_but_keeps_an_unavailable_legacy_request(self):
+        path = self.home / "sessions/replay.jsonl"
+        rows = [self.row("session_meta", {"id": "s-old", "model_provider": "openai", "auth_mode": "chatgpt"}),
+                self.usage("changed"), self.usage("without-evidence")]
+        rows[1]["payload"]["auth_mode"] = "api_key"
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        old_key = collector.digest("token-value-turn-speed-v2", str(path))
+        database = self.ledger.connection
+        with mock.patch.object(collector.TokenValueHistory, "file_key", staticmethod(lambda _: old_key)):
+            self.ledger.scan()
+        original = database.execute("SELECT offset,state FROM files WHERE path=?", (old_key,)).fetchone()
+        database.execute("UPDATE usage SET auth='oauth'")
+        database.commit()
+        (self.home / "archived_sessions").mkdir()
+        duplicate = self.home / "archived_sessions/duplicate.jsonl"
+        duplicate.write_text(json.dumps(rows[0]) + "\n" + json.dumps(self.usage("changed")) + "\n")
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows[:2]))
+        self.ledger.scan()
+        self.assertEqual([r["id"] for r in self.records()], [collector.digest("codex-value-response", "without-evidence")])
+        self.assertEqual(database.execute("SELECT offset,state FROM files WHERE path=?", (old_key,)).fetchone(), original)
+        self.assertEqual(self.ledger.export(self.key)["requestContextVersion"], 2)
+
+    def test_delayed_oauth_turn_keeps_its_account_after_another_account_takes_over(self):
+        self.feed("session_meta", {"id": "isolated", "model_provider": "openai", "auth_mode": "chatgpt", "account_id": "other-account"})
+        self.feed("turn_context", {"turn_id": "prior", "model": "m"})
+        self.feed("event_msg", {"type": "thread_settings_applied", "thread_settings": {
+            "model_provider_id": "openai", "auth_mode": "chatgpt", "account_id": "test-account"}})
+        self.feed("turn_context", {"turn_id": "next", "model": "m"})
+        for turn in ("prior", "next"):
+            response = self.usage(turn)
+            response["payload"]["turn_id"] = turn
+            self.ledger.observe(response, self.state)
+        self.assertEqual([r["id"] for r in self.records()], [collector.digest("codex-value-response", "next")])
+        other = self.ledger.export(collector.digest("codex-account", "other-account"))
+        self.assertEqual([r["id"] for r in other["records"]], [collector.digest("codex-value-response", "prior")])
+
     def test_thread_model_change_does_not_reprice_an_active_or_delayed_turn(self):
         def response(identity, turn, seconds):
             row = self.usage(identity, seconds)

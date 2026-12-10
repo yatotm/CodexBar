@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROBE_VERSION = "2.1.8"
+PROBE_VERSION = "2.1.10"
 VALID_PROVIDERS = ("codex", "claude", "gemini")
 
 
@@ -81,11 +81,54 @@ def default_homes():
     }
 
 
-def detect_installed_providers(homes):
+def configured_codex_api_homes(config_path, primary):
+    # 独立配置不会被旧探针保存中枢设置时覆盖
+    path = config_path.with_suffix(".api-homes.json")
+    try:
+        if not path.is_file():
+            return ()
+        with path.open("rb") as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError
+        values = json.loads(raw)
+        if not isinstance(values, list):
+            raise ValueError
+    except FileNotFoundError:
+        return ()
+    except (OSError, ValueError, RecursionError):
+        print("CodexBarProbe: 无法读取 API 专用目录列表, 本轮只使用主目录", file=sys.stderr)
+        return ()
+    try:
+        seen = {primary.resolve()}
+    except (OSError, RuntimeError, ValueError):
+        seen = {primary}
+    homes = []
+    for value in values:
+        try:
+            if not isinstance(value, str) or not (value.startswith("~/") or pathlib.Path(value).is_absolute()):
+                raise ValueError
+            home = pathlib.Path(value).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            print("CodexBarProbe: 已跳过无效的 API 专用目录", file=sys.stderr)
+            continue
+        if home not in seen:
+            seen.add(home)
+            homes.append(home)
+    return tuple(homes)
+
+
+def detect_installed_providers(homes, codex_api_homes=()):
     found = []
-    codex = homes["codex"]
-    if (codex / "sessions").is_dir() or (codex / "auth.json").is_file() or (codex / "config.toml").is_file():
-        found.append("codex")
+    for codex in (homes["codex"], *codex_api_homes):
+        try:
+            if ((codex / "sessions").is_dir() or (codex / "archived_sessions").is_dir()
+                    or (codex / "auth.json").is_file() or (codex / "config.toml").is_file()
+                    or (codex / "app-server-control/app-server-control.sock").is_socket()):
+                found.append("codex")
+                break
+        except OSError:
+            continue
     claude = homes["claude"]
     if (claude / "projects").is_dir() or (claude / "settings.json").is_file():
         found.append("claude")
@@ -370,14 +413,22 @@ class ClaudeCodexExecTracker:
         return [row for row, _ in result.values()]
 
 
+def unconfirmed_codex_tasks(tasks, now):
+    return [dict(t, state="unknown", stage="unknown", hasBlockingInputRequest=False, lifecycleComplete=False)
+            if t["state"] in ("running", "waiting") else t
+            for t in tasks if t["updatedAt"] >= now - 86400]
+
+
 class CodexProbeSession:
-    def __init__(self):
+    def __init__(self, pending_events=None):
         self.shared = None
         self.rpc = None
         self.observer = None
         self.next_check = 0
         self.retry_at = 0
         self.last_tasks = []
+        self.last_snapshot = []
+        self.pending_events = {} if pending_events is None else pending_events
         self.exec_tracker = ClaudeCodexExecTracker()
         self.exec_at = 0
         self.exec_tasks = []
@@ -389,6 +440,14 @@ class CodexProbeSession:
         self.next_check = 0
 
     def read(self, home, collector, now, claude_home=None):
+        try:
+            self.last_snapshot = self.collect_tasks(home, collector, now, claude_home)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            self.close()
+            self.last_snapshot = unconfirmed_codex_tasks(self.last_snapshot, now)
+        return self.last_snapshot
+
+    def collect_tasks(self, home, collector, now, claude_home):
         shared = self.read_shared(home, collector, now)
         clock = time.monotonic()
         if claude_home is None:
@@ -421,6 +480,7 @@ class CodexProbeSession:
         if clock >= self.retry_at and endpoint.is_socket():
             if self.shared is None:
                 self.shared = probe_module("SharedCodexCollector", globals().get("EMBEDDED_SHARED_CODEX"))
+            graph = None
             try:
                 if self.rpc is None:
                     graph = self.shared.TaskGraph()
@@ -437,17 +497,26 @@ class CodexProbeSession:
                     self.observer.reconcile()
                     self.next_check = clock + 5
                 self.last_tasks = graph.tasks(now)
-                graph.events.clear()
                 return self.last_tasks
             except (self.shared.CollectorError, OSError, ValueError):
                 self.close()
                 self.retry_at = clock + 5
+            finally:
+                # 即使随后收到断线也保留本轮已观察到的审批和中断
+                if graph is not None and graph.events:
+                    for value in graph.events.values():
+                        record = collector.Collector.shared_codex_record(value)
+                        if record is None:
+                            continue
+                        if len(self.pending_events) >= 4096 and record["id"] not in self.pending_events:
+                            print("CodexBarProbe: 待写入的 Codex 事件已满, 部分新事件未能保留", file=sys.stderr)
+                            break
+                        self.pending_events.setdefault(record["id"], record)
+                    graph.events.clear()
         else:
             self.close()
         # 连接中断只撤销运行状态的可信度, 后台恢复后再按真实轮次对账
-        return [dict(t, state="unknown", stage="unknown", hasBlockingInputRequest=False, lifecycleComplete=False)
-                if t["state"] in ("running", "waiting") else t
-                for t in self.last_tasks if t["updatedAt"] >= now - 86400]
+        return unconfirmed_codex_tasks(self.last_tasks, now)
 
 
 def read_codex_live_tasks(codex_home, collector_mod, now_ts):
@@ -1120,7 +1189,8 @@ def wire_windows(windows):
 class ProbeAgent:
     def __init__(self, config_path=None, state_dir=None):
         self.collector_mod = load_collector_module()
-        self.codex_session = CodexProbeSession()
+        self.codex_sessions = {}
+        self.codex_event_batches = {}
         self.claude_clocks = {}
         self.config_path = config_path or (config_directory() / "config.json")
         self.state_dir = state_dir or probe_state_directory()
@@ -1132,6 +1202,7 @@ class ProbeAgent:
             if isinstance(custom, str) and custom.strip():
                 homes[key] = pathlib.Path(custom).expanduser()
         self.homes = homes
+        self.codex_api_homes = configured_codex_api_homes(self.config_path, homes["codex"])
         self.last_scan_mono = 0.0
         self.last_push_mono = 0.0
         self.last_live_fingerprint = ""
@@ -1172,8 +1243,7 @@ class ProbeAgent:
                 sync["cursor"] = 0
                 self.write_sync_cursor(sync)
             if "codex" not in valid:
-                self.codex_session.close()
-                self.codex_session = CodexProbeSession()
+                self.close_codex_sessions()
             self.last_scan_mono = 0
             self.config["enabledProviders"] = valid
             changed = True
@@ -1185,10 +1255,13 @@ class ProbeAgent:
             os.chmod(self.config_path, 0o600)
             self.reconcile_bridges()
 
+    def detected_providers(self):
+        return detect_installed_providers(self.homes, self.codex_api_homes)
+
     def reconcile_bridges(self):
         enabled = set(self.config["enabledProviders"])
         bridge = self.config["bridgeStatusLine"]
-        detected = set(detect_installed_providers(self.homes)) if enabled and bridge else set()
+        detected = set(self.detected_providers()) if enabled and bridge else set()
         if "claude" in detected or (self.homes["claude"] / "codexbar-usage/installation.json").exists():
             try:
                 should_install = bridge and ("claude" in enabled) and ("claude" in detected)
@@ -1202,12 +1275,58 @@ class ProbeAgent:
             except ValueError:
                 pass
 
+    def close_codex_sessions(self):
+        for session in self.codex_sessions.values():
+            session.close()
+        self.codex_sessions.clear()
+        self.persist_codex_events()
+
+    def persist_codex_events(self):
+        if not any(self.codex_event_batches.values()):
+            return
+        try:
+            db = self.collector_mod.Database(self.state_dir / "usage")
+        except (OSError, ValueError, sqlite3.Error):
+            return
+        try:
+            for home, events in self.codex_event_batches.items():
+                if not events:
+                    continue
+                try:
+                    with db.connection:
+                        db.connection.execute("BEGIN IMMEDIATE")
+                        api_home = home in self.codex_api_homes
+                        for record in events.values():
+                            db.put(dict(record, auth="api" if api_home else "unknown"), fallback_auth=api_home)
+                except (OSError, ValueError, sqlite3.Error):
+                    continue
+                events.clear()
+        finally:
+            db.connection.close()
+
+    def collect_codex_live_tasks(self, now, claude_home):
+        tasks = {}
+        for home in (self.homes["codex"], *self.codex_api_homes):
+            if home not in self.codex_sessions:
+                self.codex_sessions[home] = CodexProbeSession(self.codex_event_batches.setdefault(home, {}))
+            rows = self.codex_sessions[home].read(home, self.collector_mod, now, claude_home)
+            for row in rows:
+                # 复制的会话仍使用原任务 ID, 优先保留能确认状态的最新快照
+                previous = tasks.get(row["id"])
+                if previous and (previous["state"] != "unknown", previous["updatedAt"]) >= (
+                        row["state"] != "unknown", row["updatedAt"]):
+                    continue
+                tasks[row["id"]] = row
+        return list(tasks.values())
+
     def collect_live_snapshot(self):
         now_ts = time.time()
         enabled = set(self.config["enabledProviders"])
         tasks = []
         if "codex" in enabled:
-            tasks.extend(self.codex_session.read(self.homes["codex"], self.collector_mod, now_ts, self.homes["claude"] if "claude" in enabled else None))
+            tasks.extend(self.collect_codex_live_tasks(now_ts, self.homes["claude"] if "claude" in enabled else None))
+        # 停用后仅重试此前已接收的事件, 不重开连接
+        self.persist_codex_events()
         if "claude" in enabled:
             tasks.extend(read_claude_live_tasks(self.homes["claude"], self.collector_mod, now_ts, self.claude_clocks))
         if "gemini" in enabled:
@@ -1229,7 +1348,8 @@ class ProbeAgent:
         db = self.collector_mod.Database(self.state_dir / "usage")
         try:
             collector = self.collector_mod.Collector(
-                db, self.homes["codex"], self.homes["claude"], enabled, budget=15, gemini_home=self.homes["gemini"]
+                db, self.homes["codex"], self.homes["claude"], enabled, budget=15, gemini_home=self.homes["gemini"],
+                codex_api_homes=self.codex_api_homes
             )
             collector.collect()
         finally:
@@ -1272,8 +1392,10 @@ class ProbeAgent:
 
         enabled = self.config["enabledProviders"]
         usage_dir = self.state_dir / "usage"
-        detected = detect_installed_providers(self.homes) if enabled else []
-        codex_auth = self.collector_mod.codex_authentication_type(self.homes["codex"]) if "codex" in enabled and "codex" in detected else "unknown"
+        detected = self.detected_providers() if enabled else []
+        codex_auth = "unknown"
+        if "codex" in enabled and "codex" in detected and not self.codex_api_homes:
+            codex_auth = self.collector_mod.codex_authentication_type(self.homes["codex"])
 
         for page_idx in range(6):
             sync = self.read_sync_cursor()
@@ -1547,7 +1669,7 @@ def install_probe(args):
         "ok": True,
         "nodeID": args.node,
         "hubURL": hub,
-        "detectedProviders": detect_installed_providers(agent.homes),
+        "detectedProviders": agent.detected_providers(),
         "service": service_mode
     }))
 
@@ -1598,16 +1720,19 @@ def main():
             "nodeID": agent.config["nodeID"],
             "hubURL": agent.config["hubURL"],
             "enabledProviders": agent.config["enabledProviders"],
-            "detectedProviders": detect_installed_providers(agent.homes),
+            "detectedProviders": agent.detected_providers(),
             "bridgeStatusLine": agent.config["bridgeStatusLine"]
         }))
         return
-    if args.command == "once":
-        agent.reconcile_bridges()
-        agent.push_once(force_scan=True)
-        print(json.dumps({"ok": True}))
-        return
-    agent.serve_forever()
+    try:
+        if args.command == "once":
+            agent.reconcile_bridges()
+            agent.push_once(force_scan=True)
+            print(json.dumps({"ok": True}))
+        else:
+            agent.serve_forever()
+    finally:
+        agent.close_codex_sessions()
 
 
 if __name__ == "__main__":

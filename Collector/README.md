@@ -15,6 +15,14 @@
 
 手动部署中枢时，将 `CodexBarHub.py`、`CodexBarProbe.py`、`UsageCollector.py` 和 `SharedCodexCollector.py` 放在同一目录。中枢用它们生成单文件探针。已有共享监听器的机器优先读取快照，其余机器通过本机 Unix socket 完成 WebSocket 握手并核实活动轮次。
 
+同一节点有额外的 API 专用 `CODEX_HOME` 时，在探针的 `config.json` 旁创建 `config.api-homes.json`，填入这些目录后重启探针服务。例如，`codex_api` 使用 `~/.codex-api-test` 时，文件内容为：
+
+```json
+["~/.codex-api-test"]
+```
+
+默认配置目录是 `~/.config/codexbar-probe`，遵循 `XDG_CONFIG_HOME`。使用自定义 `--config` 时，将配置文件的扩展名替换为 `.api-homes.json`。每项填写绝对路径或以 `~/` 开头的路径，只填 API 专用目录。探针按目录订阅实时任务，沿同一节点上传用量。旧探针忽略这个文件，重新安装探针会保留它。
+
 Gemini 周限估值使用普通用量账本的请求 ID，只合并已确认属于同一账号的请求。升级探针后，能确定归属的历史请求会沿原同步通道回补。旧探针和未确认账号的记录仍计入普通 Token 统计。
 
 Claude 周限估值从状态栏日志回读最近 70 天的额度，按会话识别旧回执，再与同周期的请求用量对齐。切换探针后，可停用旧的五分钟采集任务和 CodexBar 的 Claude 任务 Hook。请保留状态栏桥接、Codex 共享监听器和已有账本。仍配置为 SSH 来源的设备按原方式采集。

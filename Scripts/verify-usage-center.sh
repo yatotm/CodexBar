@@ -17,23 +17,23 @@ if "$usage_compiler" -help | /usr/bin/grep -- '-default-isolation' > /dev/null; 
     usage_flags+=(-default-isolation MainActor)
 fi
 
-"$usage_compiler" "${usage_flags[@]}" \
-    CodexBar/Models/UsageCenterModels.swift \
-    CodexBar/Models/UsageValuationModels.swift \
-    CodexBar/Models/UsageTokenHistoryModels.swift \
-    CodexBar/Services/UsageCenter/UsageCenterStore.swift \
+usage_store_sources=(
+    CodexBar/Models/UsageCenterModels.swift
+    CodexBar/Models/UsageValuationModels.swift
+    CodexBar/Models/UsageTokenHistoryModels.swift
+    CodexBar/Models/UsageDailyValue.swift
+    CodexBar/Services/UsageCenter/UsageAnalyticsValuation.swift
+    CodexBar/Services/UsageCenter/UsageModelAllocation.swift
+    CodexBar/Services/UsageCenter/UsageLogValuation.swift
+    CodexBar/Services/UsageCenter/GeminiValuation.swift
+    CodexBar/Services/UsageCenter/UsageCenterStore.swift
+)
+
+"$usage_compiler" "${usage_flags[@]}" "${usage_store_sources[@]}" \
     Tests/UsageCenterSmoke.swift -o "$usage_tmp/store-tests"
 "$usage_tmp/store-tests"
 
-"$usage_compiler" "${usage_flags[@]}" \
-    CodexBar/Models/UsageCenterModels.swift \
-    CodexBar/Models/UsageValuationModels.swift \
-    CodexBar/Models/UsageTokenHistoryModels.swift \
-    CodexBar/Services/UsageCenter/UsageAnalyticsValuation.swift \
-    CodexBar/Services/UsageCenter/UsageModelAllocation.swift \
-    CodexBar/Services/UsageCenter/UsageLogValuation.swift \
-    CodexBar/Services/UsageCenter/GeminiValuation.swift \
-    CodexBar/Services/UsageCenter/UsageCenterStore.swift \
+"$usage_compiler" "${usage_flags[@]}" "${usage_store_sources[@]}" \
     CodexBar/Services/UsageCenter/UsageCollectorClient.swift \
     CodexBar/Services/UsageCenter/RemoteActivityController.swift \
     CodexBar/Services/UsageCenter/ActivityPresentationModel.swift \
@@ -54,16 +54,8 @@ fi
     Tests/HelperPackageSmoke.swift -o "$usage_tmp/helper-tests"
 "$usage_tmp/helper-tests"
 
-"$usage_compiler" "${usage_flags[@]}" \
-    CodexBar/Models/UsageCenterModels.swift \
-    CodexBar/Models/UsageValuationModels.swift \
-    CodexBar/Models/UsageTokenHistoryModels.swift \
-    CodexBar/Services/UsageCenter/UsageCenterStore.swift \
+"$usage_compiler" "${usage_flags[@]}" "${usage_store_sources[@]}" \
     CodexBar/Services/UsageCenter/UsageAnalyticsParser.swift \
-    CodexBar/Services/UsageCenter/UsageAnalyticsValuation.swift \
-    CodexBar/Services/UsageCenter/UsageLogValuation.swift \
-    CodexBar/Services/UsageCenter/UsageModelAllocation.swift \
-    CodexBar/Services/UsageCenter/GeminiValuation.swift \
     Tests/UsageLogValuationSmoke.swift \
     Tests/UsageAnalyticsSmoke.swift -o "$usage_tmp/analytics-tests"
 "$usage_tmp/analytics-tests"

@@ -186,8 +186,6 @@ private struct UsageBreakdownRow: View {
     let metrics: UsageMetrics
     let maximum: Int64
     let totalSum: Int64
-    @State private var isHovered = false
-    @Environment(\.colorScheme) private var colorScheme
 
     private var sharePercent: Int {
         guard totalSum > 0 else { return 0 }
@@ -222,12 +220,7 @@ private struct UsageBreakdownRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(
-            isHovered ? ControlCenterPalette.pillTrack(colorScheme) : .clear,
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-        )
         .contentShape(Rectangle())
-        .onHover { isHovered = $0 }
         .help(detail)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(detail)

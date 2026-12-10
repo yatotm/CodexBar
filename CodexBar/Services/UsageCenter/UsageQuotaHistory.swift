@@ -68,7 +68,9 @@ final class UsageQuotaHistoryController {
 
     func setSources(_ sources: [UsageSource]) {
         // 在线心跳和探针版本不改变历史采集路径
-        let sources = sources.filter { $0.isEnabled && $0.includesCodex && $0.transport != .https }.map {
+        let sources = sources.filter {
+            $0.isEnabled && $0.includesCodex && $0.transport != .https && $0.allowsCodexSubscriptionHistory
+        }.map {
             UsageSource(
                 id: $0.id,
                 name: $0.name,
@@ -157,7 +159,7 @@ final class UsageQuotaHistoryController {
     }
 
     private func historySource(_ node: UsageSource) -> UsageSource {
-        guard node.transport == .probe, let prior = linkedSources[node.id],
+        guard node.transport == .probe, let prior = linkedSources[node.id], prior.allowsCodexSubscriptionHistory,
               !eligibleSources.contains(where: { $0.id != node.id && $0.id == prior.id }) else { return node }
         return prior
     }

@@ -32,6 +32,15 @@ def token_count(total):
         "input_tokens": total, "output_tokens": 2, "cached_input_tokens": 3, "total_tokens": total + 2}}})
 
 
+def codex_request(identity, tokens, **context):
+    return row("token_usage_record", dict(response_id=identity, usage={"input_tokens": tokens}, **context))
+
+
+def codex_receipt(percentage=12, **context):
+    return row("event_msg", dict(type="token_count", rate_limits={"limit_id": "codex", "plan_type": "pro",
+               "secondary": {"used_percent": percentage, "window_minutes": 10080}}, **context))
+
+
 def claude_message(output=5):
     return {"type": "assistant", "timestamp": NOW, "sessionId": "session-c", "uuid": "uuid-c",
             "cwd": "/private/project", "message": {"id": "message-c", "model": "claude-example",
@@ -252,6 +261,133 @@ class CollectorTests(unittest.TestCase):
         shutil.copyfile(original, archive)
         self.scan()
         self.assertEqual(sum(r["input"] for r in self.records()), 10)
+
+    def test_api_home_and_oauth_home_share_usage_without_sharing_quota(self):
+        extra = self.root / "api-home"
+        oauth = [row("session_meta", {"id": "first", "model_provider": "openai"}),
+                 row("turn_context", {"turn_id": "first-turn", "model": "first-model"}),
+                 codex_request("subscription", 12, turn_id="first-turn"), codex_receipt()]
+        api = [row("session_meta", {"id": "second", "model_provider": "PRIVATE_PROVIDER"}),
+               row("turn_context", {"turn_id": "second-turn", "model": "second-model"}),
+               codex_request("api", 23, turn_id="second-turn"), codex_receipt(88)]
+        self.write(oauth)
+        self.write(api, extra / "sessions/api.jsonl")
+        self.write(api, extra / "archived_sessions/api.jsonl")
+        self.write([codex_request("subscription", 12)], extra / "sessions/copied.jsonl")
+        (extra / "auth.json").write_text('{"auth_mode":"chatgpt"}')
+        col = collector.Collector(self.db, self.codex, self.claude, ["codex"], codex_api_homes=(self.codex, extra, extra))
+        self.assertEqual(col.codex_api_homes, [extra.resolve()])
+        with mock.patch.object(collector, "codex_authentication_type", side_effect=AssertionError("历史记录不使用当前身份")):
+            col.collect()
+        self.assertCountEqual([(r["auth"], r["model"], r["input"]) for r in self.records()],
+                              [("oauth", "first-model", 12), ("api", "second-model", 23)])
+        self.assertEqual(col.quotas["codex"]["windows"][0]["usedPercent"], 12)
+        self.assertNotIn("PRIVATE_PROVIDER", str(self.db.connection.execute("SELECT state FROM files").fetchall()))
+        epoch, revision = self.db.get("epoch"), self.db.get("revision")
+        col.collect()
+        self.assertEqual((self.db.get("epoch"), self.db.get("revision")), (epoch, revision))
+
+    def test_delayed_codex_responses_keep_turn_identity_and_model(self):
+        self.write([
+            row("session_meta", {"id": "s", "model_provider": "openai"}),
+            row("turn_context", {"turn_id": "old", "model": "old-model"}),
+            codex_request("unconfirmed-old", 10, turn_id="old"),
+            row("event_msg", {"type": "thread_settings_applied", "thread_settings": {"model_provider_id": "PRIVATE_PROVIDER", "auth_mode": "apikey"}}),
+            row("turn_context", {"turn_id": "key", "model": "api-model"}),
+            codex_request("api", 20, turn_id="key"),
+            row("turn_context", {"turn_id": "fresh", "model_provider": "openai", "model": "fresh-model"}),
+            codex_request("late-api", 21, turn_id="key"), codex_receipt(83),
+            codex_request("unconfirmed-fresh", 30, turn_id="fresh"),
+            codex_request("confirmed-fresh", 31, turn_id="fresh"), codex_receipt(13),
+            codex_request("explicit-api", 32, turn_id="fresh", auth_mode="api_key"), codex_receipt(92),
+            codex_request("late-old", 11, turn_id="old"),
+            codex_request("unseen-turn", 90, turn_id="never-seen"),
+        ])
+        result = self.scan()
+        got = {r["input"]: (r["auth"], r["model"]) for r in self.records()}
+        self.assertEqual(got, {10: ("unknown", "old-model"), 11: ("unknown", "old-model"),
+                               20: ("api", "api-model"), 21: ("api", "api-model"), 30: ("unknown", "fresh-model"),
+                               31: ("oauth", "fresh-model"), 32: ("api", "fresh-model"), 90: ("unknown", "未知")})
+        self.assertEqual(result.quotas["codex"]["windows"][0]["usedPercent"], 13)
+
+    def test_receipt_without_turn_does_not_identify_the_next_request(self):
+        self.write([row("session_meta", {"id": "s", "model_provider": "openai"}), codex_request("one", 10),
+                    codex_receipt(), codex_request("two", 20)])
+        self.write([row("session_meta", {"id": "other", "auth_mode": "chatgptAuthTokens"}),
+                    codex_request("three", 30, turn_id="otherwise-unseen-1"),
+                    codex_request("four", 40, turn_id="otherwise-unseen-2")], self.codex / "sessions/meta.jsonl")
+        self.scan()
+        self.assertEqual({r["input"]: r["auth"] for r in self.records()}, {10: "oauth", 20: "unknown", 30: "oauth", 40: "oauth"})
+
+    def test_cli_extra_home_is_excluded_from_subscription_ledgers(self):
+        extra = self.root / "api"
+        reset = int(dt.datetime.now(dt.timezone.utc).timestamp()) + 86400
+        for home, value in [(self.codex, 12), (extra, 88)]:
+            receipt = codex_receipt(value)
+            receipt["payload"]["rate_limits"]["secondary"]["resets_at"] = reset
+            self.write([row("session_meta", {"id": str(value), "model_provider": "openai"}),
+                        row("turn_context", {"turn_id": str(value), "model": "model"}),
+                        codex_request(str(value), value, turn_id=str(value)), receipt],
+                       home / "sessions/a.jsonl")
+        common = ["--state-dir", str(self.root / "cli-cache"), "--codex-home", str(self.codex), "--codex-api-home", str(extra),
+                  "--claude-home", str(self.claude), "--providers", "codex"]
+        def run(command, *options):
+            result = subprocess.run([sys.executable, "-B", collector.__file__, command, *common, *options],
+                                    check=True, capture_output=True)
+            return json.loads(result.stdout)
+        ordinary = run("collect", "--include-auth-type")
+        self.assertEqual(ordinary["currentCodexAuthentication"], "unknown")
+        self.assertEqual({r["input"]: r["auth"] for r in ordinary["records"] if r["kind"] == "usage"}, {12: "oauth", 88: "api"})
+        self.assertEqual(ordinary["quotas"][0]["windows"][0]["usedPercent"], 12)
+        self.assertEqual([r["tokens"]["input"] for r in run("token-history", "--account-key", "a" * 64)["records"]], [12])
+        self.assertEqual([w["maxUsed"] for w in run("quota-history")["windows"]], [12])
+
+    def test_codex_backfill_keeps_legacy_ids_and_newer_activity(self):
+        cumulative = token_count(100)
+        earlier = row("event_msg", {"type": "task_started", "turn_id": "start"})
+        path = self.write([row("turn_context", {"model": "model", "auth_mode": "apiKey"}), cumulative, earlier])
+        legacy_file = collector.digest(str(path))
+        state = {"provider": "codex", "session": legacy_file, "model": "model", "auth": "unknown"}
+        old = collector.Collector(self.db, self.codex, self.claude, ["codex"])
+        stamp = collector.timestamp(NOW)
+        total = cumulative["payload"]["info"]["total_token_usage"]
+        old.emit_codex_usage(state, collector.digest(legacy_file, "cumulative", total), total, stamp)
+        old.emit(state, "activity", legacy_file, stamp + dt.timedelta(seconds=1), state="completed")
+        old.emit_codex_usage(dict(state, auth="oauth"), "lost-log", {"input_tokens": 1}, stamp)
+        stat = path.stat()
+        self.db.connection.execute("INSERT INTO files VALUES(?,?,?,?,?)",
+                                   (legacy_file, str(stat.st_dev) + ":" + str(stat.st_ino), stat.st_size, "",
+                                    json.dumps(dict(state, mtimeNs=stat.st_mtime_ns))))
+        self.db.connection.commit()
+        before = {r["id"] for r in self.records()}
+        old_cursor = int(self.db.get("revision"))
+        epoch = self.db.get("epoch")
+        self.scan()
+        self.assertEqual({r["id"] for r in self.records()}, before)
+        self.assertEqual({r["input"]: r["auth"] for r in self.records()}, {100: "api", 1: "oauth"})
+        self.assertEqual(self.records("activity")[0]["state"], "completed")
+        export = self.db.export(epoch, old_cursor, 100)
+        self.assertFalse(export["reset"])
+        self.assertTrue(any(r["kind"] == "usage" and r["auth"] == "api" for r in export["records"]))
+        revision = self.db.get("revision")
+        self.scan()
+        self.assertEqual(self.db.get("revision"), revision)
+
+    def test_slow_primary_home_does_not_consume_api_home_budget(self):
+        extra = self.root / "extra"
+        self.write([codex_request("primary", 10)])
+        self.write([codex_request("extra", 20)], extra / "sessions/extra.jsonl")
+        clock = [0.0]
+        with mock.patch.object(collector.time, "monotonic", side_effect=lambda: clock[0]):
+            col = collector.Collector(self.db, self.codex, self.claude, ["codex"], budget=5, codex_api_homes=(extra,))
+            scan_file = col.scan_file
+            def slow_primary(path, provider, **opts):
+                scan_file(path, provider, **opts)
+                if not opts["api_home"]:
+                    clock[0] = col.deadline + 0.001
+            with mock.patch.object(col, "scan_file", side_effect=slow_primary):
+                col.collect()
+        self.assertEqual({r["input"]: r["auth"] for r in self.records()}, {10: "unknown", 20: "api"})
 
     def test_claude_streaming_and_cache_accounting(self):
         self.write([claude_message(1), claude_message(5), claude_message(3)], self.claude / "projects/a.jsonl")
