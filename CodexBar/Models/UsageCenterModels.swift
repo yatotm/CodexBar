@@ -364,10 +364,12 @@ nonisolated struct UsageRecord: Codable {
     let durationMs: Int64
     var nodeId: String?
     var subscriptionEligible: Bool?
+    var requestInputTokens: Int64?
 
     var isValid: Bool {
         let counters = [input, output, cacheRead, cacheWrite, reasoning, turns, tools, permissions, compactions, subagents, durationMs]
         let validCacheWrite1h = cacheWrite1h.map { $0 >= 0 && $0 <= cacheWrite } ?? true
+        let validRequestInput = requestInputTokens.map { $0 == input } ?? true
         return id.count == 64 && session.count == 64
             && ["codex", "claude", "gemini"].contains(provider)
             && UsageAuthentication(rawValue: auth) != nil
@@ -376,6 +378,7 @@ nonisolated struct UsageRecord: Codable {
             && observedAt.isFinite && observedAt > 0 && observedAt < Date().timeIntervalSince1970 + 86400
             && counters.allSatisfy { $0 >= 0 && $0 <= 1000000000000 }
             && validCacheWrite1h
+            && validRequestInput
     }
 
     var totalTokens: Int64 {
@@ -520,7 +523,7 @@ nonisolated struct UsageMetrics: Equatable {
     var interruptions: Int64?
 }
 
-nonisolated struct UsageGroup: Identifiable {
+nonisolated struct UsageGroup: Identifiable, Equatable {
     let name: String
     let metrics: UsageMetrics
     var id: String {
@@ -540,7 +543,7 @@ nonisolated struct UsageDay: Identifiable, Equatable {
     }
 }
 
-nonisolated struct UsageActivity: Identifiable {
+nonisolated struct UsageActivity: Identifiable, Equatable {
     let id: String
     let machine: String
     let provider: String
@@ -550,7 +553,7 @@ nonisolated struct UsageActivity: Identifiable {
     let observedAt: Double
 }
 
-nonisolated struct UsageDashboard {
+nonisolated struct UsageDashboard: Equatable {
     var totals = UsageMetrics()
     var hasCodexOAuthUsage = false
     var groups: [UsageGroup] = []
@@ -594,7 +597,7 @@ nonisolated struct UsageDashboard {
     }
 }
 
-nonisolated struct UsageSourceStatus {
+nonisolated struct UsageSourceStatus: Equatable {
     var lastSuccess: Date?
     var error: String?
     var warnings: [String] = []

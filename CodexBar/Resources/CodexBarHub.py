@@ -95,6 +95,10 @@ def valid_record(rec):
         cw1h = rec["cacheWrite1h"]
         if type(cw1h) is not int or not (0 <= cw1h <= rec["cacheWrite"]):
             return False
+    if "requestInputTokens" in rec:
+        req_in = rec["requestInputTokens"]
+        if type(req_in) is not int or req_in != rec["input"]:
+            return False
     return True
 
 
@@ -497,11 +501,19 @@ class HubStore:
                             rec.setdefault("accountKey", prev["accountKey"])
                         for k in COUNTERS:
                             rec[k] = max(rec[k], prev.get(k, 0))
-                        cw1h = min(max(rec.get("cacheWrite1h", 0), prev.get("cacheWrite1h", 0)), rec["cacheWrite"])
-                        if cw1h > 0:
-                            rec["cacheWrite1h"] = cw1h
+                        has_cw1h = "cacheWrite1h" in rec or "cacheWrite1h" in prev
+                        if rec["cacheWrite"] > 0 and has_cw1h:
+                            rec["cacheWrite1h"] = min(max(rec.get("cacheWrite1h", 0), prev.get("cacheWrite1h", 0)), rec["cacheWrite"])
                         elif "cacheWrite1h" in rec:
                             rec.pop("cacheWrite1h", None)
+                        req_in = rec.get("requestInputTokens")
+                        prev_req_in = prev.get("requestInputTokens")
+                        if req_in == rec["input"]:
+                            rec["requestInputTokens"] = req_in
+                        elif prev_req_in == rec["input"]:
+                            rec["requestInputTokens"] = prev_req_in
+                        else:
+                            rec.pop("requestInputTokens", None)
                         if rec["kind"] != "activity":
                             rec["observedAt"] = min(rec["observedAt"], prev["observedAt"])
                             rec["day"] = prev["day"]

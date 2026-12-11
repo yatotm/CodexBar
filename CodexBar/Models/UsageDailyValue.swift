@@ -14,13 +14,30 @@ nonisolated struct UsageValueRow: Identifiable, Equatable {
     let auth: String
     var tokens: Int64 = 0
     var unpricedTokens: Int64 = 0
+    var requests = 0
+    var inputTokens: Int64 = 0
+    var outputTokens: Int64 = 0
+    var cacheReadTokens: Int64 = 0
+    var cacheWriteTokens: Int64 = 0
     var dollars: ClosedRange<Double>?
     var id: String {
         provider + ":" + auth + ":" + model
     }
 
-    fileprivate mutating func add(tokens count: Int64, dollars amount: ClosedRange<Double>?) {
+    fileprivate mutating func add(
+        tokens count: Int64,
+        input: Int64,
+        output: Int64,
+        cacheRead: Int64,
+        cacheWrite: Int64,
+        dollars amount: ClosedRange<Double>?
+    ) {
         tokens += count
+        requests += 1
+        inputTokens += input
+        outputTokens += output
+        cacheReadTokens += cacheRead
+        cacheWriteTokens += cacheWrite
         guard let amount else {
             unpricedTokens += count
             return
@@ -62,7 +79,15 @@ nonisolated struct UsageDailyValuation {
         }.sorted { $0.day > $1.day }
     }
 
-    mutating func add(day: String, provider: String, model: String, auth: String, at: Double, tokens: GeminiStepTokens) {
+    mutating func add(
+        day: String,
+        provider: String,
+        model: String,
+        auth: String,
+        at: Double,
+        tokens: GeminiStepTokens,
+        requestInputTokens: Int64? = nil
+    ) {
         let key = provider + ":" + model
         if rates[key] == nil {
             if provider == "codex" {
@@ -72,9 +97,20 @@ nonisolated struct UsageDailyValuation {
             }
         }
         let row = UsageValueRow(provider: provider, model: model, auth: auth)
-        let amount = rates[key]?.dollars(at: at, tokens: tokens)
-        let count = tokens.input + tokens.output + (provider == "codex" ? 0 : tokens.cached + tokens.cw)
-        byDay[day, default: [:]][row.id, default: row].add(tokens: count, dollars: amount)
+        let amount = rates[key]?.dollars(at: at, tokens: tokens, requestInputTokens: requestInputTokens)
+        let isCodex = provider == "codex"
+        let count = tokens.input + tokens.output + (isCodex ? 0 : tokens.cached + tokens.cw)
+        let uncachedInput = isCodex ? max(0, tokens.input - tokens.cached - tokens.cw) : tokens.input
+        let cacheRead = isCodex ? min(tokens.cached, tokens.input) : tokens.cached
+        let cacheWrite = isCodex ? min(tokens.cw, max(0, tokens.input - cacheRead)) : tokens.cw
+        byDay[day, default: [:]][row.id, default: row].add(
+            tokens: count,
+            input: uncachedInput,
+            output: tokens.output,
+            cacheRead: cacheRead,
+            cacheWrite: cacheWrite,
+            dollars: amount
+        )
     }
 
     private enum Rate {
@@ -82,10 +118,10 @@ nonisolated struct UsageDailyValuation {
         case other(GeminiPriceBook.Rate)
         case unpriced
 
-        func dollars(at: Double, tokens: GeminiStepTokens) -> ClosedRange<Double>? {
+        func dollars(at: Double, tokens: GeminiStepTokens, requestInputTokens: Int64?) -> ClosedRange<Double>? {
             switch self {
             case let .codex(rate):
-                Self.codexDollars(rate: rate, at: at, tokens: tokens)
+                Self.codexDollars(rate: rate, at: at, tokens: tokens, requestInputTokens: requestInputTokens)
             case let .other(rate):
                 Self.providerDollars(rate: rate, at: at, tokens: tokens)
             case .unpriced:
@@ -93,12 +129,18 @@ nonisolated struct UsageDailyValuation {
             }
         }
 
-        private static func codexDollars(rate: UsagePriceBook.Rate, at: Double, tokens: GeminiStepTokens) -> ClosedRange<Double>? {
-            // Codex 的缓存已计入 input. 通用账本里单次响应与跨请求的累计差值共用一种记录
+        private static func codexDollars(
+            rate: UsagePriceBook.Rate,
+            at: Double,
+            tokens: GeminiStepTokens,
+            requestInputTokens: Int64?
+        ) -> ClosedRange<Double>? {
+            // Codex 的缓存已计入 input. 携带单次请求输入证据时可按长上下文精确计价
             guard tokens.cached + tokens.cw <= tokens.input else { return nil }
             let record = UsageTokenRecord(
                 id: "", at: at, model: rate.model, speed: "standard",
-                tokens: .init(input: tokens.input - tokens.cached - tokens.cw, cached: tokens.cached, output: tokens.output)
+                tokens: .init(input: tokens.input - tokens.cached - tokens.cw, cached: tokens.cached, output: tokens.output),
+                requestInputTokens: requestInputTokens == tokens.input ? tokens.input : nil
             )
             guard tokens.cw > 0 else { return rate.apiCost(for: record, plan: nil) }
             // 写入凭证没有缓存时长. 长上下文价格表缺少独立写入价格

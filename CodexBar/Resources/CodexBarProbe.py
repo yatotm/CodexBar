@@ -366,20 +366,78 @@ def mac_exec_files(pids):
         return []
 
 
-def claude_exec_files(claude_homes, proc_root=None):
-    pids = set()
-    for home in claude_homes:
-        pids.update(claude_worker_pids(home))
-    if pids and (proc_root is not None or sys.platform.startswith("linux")):
-        return linux_exec_files(pids, proc_root or pathlib.Path("/proc"))
-    if pids and sys.platform == "darwin":
-        return mac_exec_files(pids)
-    return ()
+CODEX_VALUED_OPTIONS = frozenset((
+    "-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env",
+    "--env", "-i", "--image", "-m", "--model", "--local-provider", "-p", "--profile",
+    "-s", "--sandbox", "-C", "--cd", "--add-dir", "-a", "--ask-for-approval"
+))
+CODEX_NON_TUI_SUBCOMMANDS = frozenset((
+    "app-server", "exec", "e", "review", "login", "logout", "mcp", "plugin",
+    "remote-control", "app", "completion", "update", "doctor", "sandbox", "debug",
+    "execpolicy", "apply", "a", "queue", "archive", "delete", "migrate-rollouts",
+    "migrate-nfs-db", "unarchive", "cloud", "cloud-tasks", "responses-api-proxy",
+    "stdio-to-uds", "exec-server", "features", "tcp-tunnel", "help"
+))
+STANDALONE_TUI_SOURCES = frozenset(("cli", "vscode", "appServer"))
 
 
-def owned_exec_rollouts(codex_home, claude_home, proc_root=None, names=None):
-    if names is None:
-        names = claude_exec_files((claude_home,), proc_root)
+def is_standalone_tui_argv(argv):
+    if not argv:
+        return False
+    index = 1
+    first_positional = None
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            break
+        if token == "--managed-daemon":
+            return False
+        if token.startswith("-"):
+            if token in CODEX_VALUED_OPTIONS:
+                index += 2
+                continue
+            index += 1
+            continue
+        if first_positional is None:
+            first_positional = token
+        index += 1
+    return first_positional not in CODEX_NON_TUI_SUBCOMMANDS
+
+
+def is_standalone_tui_source(source):
+    if not isinstance(source, str):
+        return False
+    if source in STANDALONE_TUI_SOURCES:
+        return True
+    if source.startswith("{"):
+        try:
+            parsed = json.loads(source)
+        except ValueError:
+            return False
+        return isinstance(parsed, dict) and "custom" in parsed and "subagent" not in parsed and "subAgent" not in parsed
+    return False
+
+
+def codex_subagent_parent(source):
+    if not isinstance(source, str) or not source.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(source)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    subagent = parsed.get("subagent", parsed.get("subAgent"))
+    if not isinstance(subagent, dict) or subagent.get("other") == "guardian":
+        return None
+    spawned = subagent.get("thread_spawn", subagent.get("threadSpawn"))
+    if not isinstance(spawned, dict):
+        return None
+    parent = spawned.get("parent_thread_id", spawned.get("parentThreadId"))
+    return parent if isinstance(parent, str) and parent else None
+
+
+def filter_codex_rollouts(codex_home, names):
     folder = codex_home.resolve() / "sessions"
     result = set()
     for name in names:
@@ -396,7 +454,131 @@ def owned_exec_rollouts(codex_home, claude_home, proc_root=None, names=None):
     return result
 
 
-def native_exec_turns(home, owned, previous):
+def linux_standalone_tui_files(proc):
+    uid = os.getuid()
+    matched = 0
+    try:
+        with os.scandir(proc) as entries:
+            for entry in entries:
+                if matched >= 64:
+                    break
+                if not entry.name.isdigit():
+                    continue
+                folder = pathlib.Path(entry.path)
+                try:
+                    if folder.stat().st_uid != uid:
+                        continue
+                    if (folder / "comm").read_text().strip() != "codex":
+                        continue
+                    # 共享后台和 IDE app-server 没有控制终端, 仅检查带控制终端的交互进程
+                    tty_nr = int((folder / "stat").read_text().rsplit(")", 1)[1].split()[4])
+                    if tty_nr == 0:
+                        continue
+                    with (folder / "cmdline").open("rb") as stream:
+                        raw = stream.read(4096)
+                    if not raw:
+                        continue
+                    argv = [part.decode("utf-8", "replace") for part in raw.rstrip(b"\x00").split(b"\x00")]
+                    if not is_standalone_tui_argv(argv):
+                        continue
+                except (OSError, IndexError, ValueError):
+                    continue
+                matched += 1
+                try:
+                    with os.scandir(folder / "fd") as fds:
+                        for i, fd in enumerate(fds):
+                            if i >= 1024:
+                                break
+                            try:
+                                yield os.readlink(fd.path)
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+    except OSError:
+        return
+
+
+def mac_standalone_tui_files():
+    # comm 只读可执行文件名, 避免将命令行正文读入进程快照
+    try:
+        rows = subprocess.check_output(["/bin/ps", "-U", str(os.getuid()), "-o", "pid=,tty=,comm="],
+                                       stderr=subprocess.DEVNULL, timeout=2).splitlines()
+        targets = []
+        for row in rows:
+            fields = row.split(None, 2)
+            if len(fields) != 3 or not fields[0].isdigit():
+                continue
+            tty = os.fsdecode(fields[1])
+            exe = os.fsdecode(fields[2])
+            if tty in ("??", "?", "-", "") or pathlib.Path(exe).name != "codex":
+                continue
+            targets.append(os.fsdecode(fields[0]))
+        if not targets:
+            return []
+        result = subprocess.run(["/usr/sbin/lsof", "-nP", "-w", "-a", "-p", ",".join(targets[:64]), "-Fn"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=False)
+        grouped = {}
+        current = None
+        for line in result.stdout.splitlines():
+            if line.startswith(b"p"):
+                current = os.fsdecode(line[1:])
+                grouped.setdefault(current, [])
+            elif line.startswith(b"n/") and current is not None:
+                grouped[current].append(os.fsdecode(line[1:]))
+        files = []
+        for paths in grouped.values():
+            if any("/app-server-control/" in p or p.endswith("/app-server-control") for p in paths):
+                continue
+            files.extend(paths)
+        return files
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def owned_standalone_tui_rollouts(codex_home, proc_root=None):
+    if proc_root is not None or sys.platform.startswith("linux"):
+        names = linux_standalone_tui_files(proc_root or pathlib.Path("/proc"))
+    elif sys.platform == "darwin":
+        names = mac_standalone_tui_files()
+    else:
+        return set()
+    return filter_codex_rollouts(codex_home, names)
+
+
+def claude_exec_files(claude_homes, proc_root=None):
+    pids = set()
+    for home in claude_homes:
+        pids.update(claude_worker_pids(home))
+    if pids and (proc_root is not None or sys.platform.startswith("linux")):
+        return linux_exec_files(pids, proc_root or pathlib.Path("/proc"))
+    if pids and sys.platform == "darwin":
+        return mac_exec_files(pids)
+    return ()
+
+
+def owned_exec_rollouts(codex_home, claude_home, proc_root=None, names=None):
+    if names is None:
+        names = claude_exec_files((claude_home,), proc_root)
+    return filter_codex_rollouts(codex_home, names)
+
+
+def resolve_root_thread(connection, thread, source_predicate, cache):
+    seen = set()
+    current = thread
+    while current and current not in seen and len(seen) < 16:
+        seen.add(current)
+        if current not in cache:
+            row = connection.execute("SELECT source FROM threads WHERE id=?", (current,)).fetchone()
+            cache[current] = row[0] if row else None
+        source = cache[current]
+        if source_predicate(source):
+            return current
+        current = codex_subagent_parent(source)
+    return None
+
+
+def native_codex_turns(home, owned, previous, source_predicate, fold_subagents=False):
     paths = {path: [] for path in owned}
     for (path, turn), (row, _) in previous.items():
         if row["state"] in ("running", "unknown"):
@@ -410,31 +592,69 @@ def native_exec_turns(home, owned, previous):
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA trusted_schema=OFF")
         connection.execute("ATTACH DATABASE ? AS history", (history.as_uri() + "?mode=ro",))
+        sql = "SELECT turn_id,status,started_at,completed_at FROM history.thread_turns WHERE thread_id=?"
+        entries = []
+        source_cache = {}
+        active_children = {}
+        child_paths = {}
         for path, prior in paths.items():
             match = re.search(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$", path.name, re.I)
             if not match:
                 continue
             thread = match[1]
-            meta = connection.execute("SELECT cwd,model,reasoning_effort FROM threads WHERE id=? AND source='exec' AND rollout_path=?",
-                                      (thread, str(path))).fetchone()
-            if not meta:
+            row = connection.execute("SELECT source,cwd,model,reasoning_effort FROM threads WHERE id=? AND rollout_path=?",
+                                     (thread, str(path))).fetchone()
+            if not row:
                 continue
-            sql = "SELECT turn_id,status,started_at,completed_at FROM history.thread_turns WHERE thread_id=?"
+            source = row[0]
+            source_cache[thread] = source
+            if source_predicate(source):
+                entries.append((path, thread, row[1:], prior))
+            elif fold_subagents and path in owned:
+                parent = codex_subagent_parent(source)
+                if parent:
+                    newest = connection.execute(sql + " ORDER BY rollout_ordinal DESC LIMIT 1", (thread,)).fetchone()
+                    if newest and newest[1] == "inProgress":
+                        root = resolve_root_thread(connection, parent, source_predicate, source_cache)
+                        if root:
+                            active_children.setdefault(root, set()).add(thread)
+                            child_paths.setdefault(root, []).append(path)
+        for path, thread, meta, prior in entries:
+            children = len(active_children.get(thread, ()))
+            extra_paths = child_paths.get(thread, ())
             newest = connection.execute(sql + " ORDER BY rollout_ordinal DESC LIMIT 1", (thread,)).fetchone() if path in owned else None
             if newest:
-                yield path, thread, meta, newest, True
+                yield path, thread, meta, newest, True, children, extra_paths
             for turn in prior:
                 if newest and newest[0] == turn:
                     continue
                 # 即使进程已退出, 也只核对先前亲眼观察到的那一轮
                 record = connection.execute(sql + " AND turn_id=?", (thread, turn)).fetchone()
                 if record:
-                    yield path, thread, meta, record, False
+                    yield path, thread, meta, record, False, 0, ()
     except (OSError, sqlite3.Error):
         pass
     finally:
         if connection:
             connection.close()
+
+
+def native_exec_turns(home, owned, previous):
+    for path, thread, meta, record, held, _, _ in native_codex_turns(home, owned, previous, lambda source: source == "exec"):
+        yield path, thread, meta, record, held
+
+
+def rollout_progress_time(paths, now):
+    latest = None
+    for path in paths:
+        try:
+            mt = session_time(path.stat().st_mtime, now)
+        except OSError:
+            continue
+        if mt is not None:
+            clamped = min(mt, now)
+            latest = clamped if latest is None else max(latest, clamped)
+    return latest
 
 
 class ClaudeCodexExecTracker:
@@ -479,7 +699,71 @@ class ClaudeCodexExecTracker:
             if row["state"] in ("completed", "ended") and now - row["updatedAt"] < 600:
                 result[key] = (row, last_seen)
             elif row["state"] in ("running", "unknown") and now - last_seen < 60:
-                result[key] = (dict(row, state="unknown", stage="unknown", lifecycleComplete=False), last_seen)
+                stale = dict(row, state="unknown", stage="unknown", lifecycleComplete=False)
+                stale.pop("activeSubagentCount", None)
+                result[key] = (stale, last_seen)
+        if len(result) > 200:
+            result = dict(sorted(result.items(), key=lambda x: (x[1][0]["state"] == "running", x[1][1]), reverse=True)[:200])
+        self.tasks = result
+        return [row for row, _ in result.values()]
+
+
+class StandaloneCodexTuiTracker:
+    def __init__(self):
+        self.tasks = {}
+
+    def read(self, codex_home, collector, now):
+        owned = owned_standalone_tui_rollouts(codex_home)
+        result = {}
+        for path, thread, meta, record, held, children, extra_paths in native_codex_turns(
+            codex_home, owned, self.tasks, is_standalone_tui_source, fold_subagents=True
+        ):
+            turn, status, started, ended = record
+            if not isinstance(turn, str) or not turn or len(turn) > 128:
+                continue
+            key = (path, turn)
+            previous = self.tasks.get(key)
+            active = status == "inProgress" and held
+            terminal = status in ("completed", "interrupted", "failed")
+            if not active and not (previous and terminal):
+                continue
+            start = session_time(started, now)
+            ended_at = session_time(ended, now)
+            if terminal and ended_at is None and previous[0]["state"] in ("completed", "ended"):
+                ended_at = previous[0]["updatedAt"]
+            begin = start or (previous[0]["startedAt"] if previous else now)
+            if active:
+                prev_updated = min(previous[0]["updatedAt"], now) if previous else begin
+                progress = rollout_progress_time((path, *extra_paths), now)
+                updated = max(begin, prev_updated, progress if progress is not None else begin)
+            else:
+                updated = max(begin, ended_at or now)
+            if terminal and now - updated >= 600:
+                continue
+            task_id = hashlib.sha256("\0".join(("codex", thread, turn)).encode()).hexdigest()
+            protection_id = hashlib.sha256("\0".join(("CodexBar.ActivityProtection.v1", "turn", thread, turn)).encode()).hexdigest()
+            row = dict(id=task_id, provider="codex", project=collector.text(pathlib.Path(meta[0]).name, 100) if isinstance(meta[0], str) and meta[0] else "Codex",
+                       state="running" if active else "completed" if status == "completed" else "ended",
+                       stage="processing" if active else "unknown", startedAt=min(begin, updated), updatedAt=updated,
+                       lifecycleComplete=start is not None,
+                       eventName="SubagentStart" if active and children else "SharedProgress" if active else "Stop",
+                       protectionIdentifier=protection_id)
+            if active and children:
+                row["activeSubagentCount"] = min(children, 1000)
+            if model := collector.text(meta[1], 100):
+                row["modelName"] = model
+            if effort := collector.text(meta[2], 40):
+                row["effort"] = effort
+            result[key] = (row, now)
+        for key, (row, last_seen) in self.tasks.items():
+            if key in result:
+                continue
+            if row["state"] in ("completed", "ended") and now - row["updatedAt"] < 600:
+                result[key] = (row, last_seen)
+            elif row["state"] in ("running", "unknown") and now - last_seen < 60:
+                stale = dict(row, state="unknown", stage="unknown", lifecycleComplete=False)
+                stale.pop("activeSubagentCount", None)
+                result[key] = (stale, last_seen)
         if len(result) > 200:
             result = dict(sorted(result.items(), key=lambda x: (x[1][0]["state"] == "running", x[1][1]), reverse=True)[:200])
         self.tasks = result
@@ -505,6 +789,9 @@ class CodexProbeSession:
         self.exec_tracker = ClaudeCodexExecTracker()
         self.exec_at = 0
         self.exec_tasks = []
+        self.tui_tracker = StandaloneCodexTuiTracker()
+        self.tui_at = 0
+        self.tui_tasks = []
 
     def close(self):
         if self.rpc:
@@ -523,14 +810,21 @@ class CodexProbeSession:
     def collect_tasks(self, home, collector, now, claude_home):
         shared = self.read_shared(home, collector, now)
         clock = time.monotonic()
+        resolved = home.resolve()
         if claude_home is None:
             self.exec_tracker.tasks.clear()
             self.exec_tasks = []
             self.exec_at = 0
         elif clock >= self.exec_at:
-            self.exec_tasks = self.exec_tracker.read(home.resolve(), claude_home, collector, now)
+            self.exec_tasks = self.exec_tracker.read(resolved, claude_home, collector, now)
             self.exec_at = clock + 5
+        if clock >= self.tui_at:
+            self.tui_tasks = self.tui_tracker.read(resolved, collector, now)
+            self.tui_at = clock + 5
         found = {task["id"]: task for task in self.exec_tasks}
+        for task in self.tui_tasks:
+            if task["id"] not in found or task["state"] != "unknown":
+                found[task["id"]] = task
         for task in shared:
             if task["id"] not in found or task["state"] != "unknown":
                 found[task["id"]] = task

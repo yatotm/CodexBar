@@ -1285,6 +1285,108 @@ class GeminiAndHubTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_pricing_evidence_codex_single_request_and_claude_explicit_5m(self):
+        ts = self.now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        codex_dir = self.codex / "sessions/2026/12/10"
+        codex_dir.mkdir(parents=True)
+        exact_file = codex_dir / "exact.jsonl"
+        exact_file.write_text("\n".join(json.dumps(x) for x in [
+            {"timestamp": ts, "type": "session_meta", "payload": {"id": "s-exact", "model": "gpt-6.2-astra", "auth_mode": "chatgpt"}},
+            {"timestamp": ts, "type": "token_usage_record", "payload": {
+                "response_id": "resp-single-1",
+                "usage": {"input_tokens": 320000, "cached_input_tokens": 280000, "output_tokens": 1200}
+            }}
+        ]) + "\n")
+        cum_file = codex_dir / "cumulative.jsonl"
+        cum_file.write_text("\n".join(json.dumps(x) for x in [
+            {"timestamp": ts, "type": "session_meta", "payload": {"id": "s-cum", "model": "gpt-6.2-astra", "auth_mode": "chatgpt"}},
+            {"timestamp": ts, "type": "event_msg", "payload": {
+                "type": "token_count",
+                "info": {"total_token_usage": {"input_tokens": 350000, "cached_input_tokens": 300000, "output_tokens": 1500, "total_tokens": 351500}}
+            }}
+        ]) + "\n")
+
+        claude_dir = self.claude / "projects/p-5m"
+        claude_dir.mkdir(parents=True)
+        claude_file = claude_dir / "sess-5m.jsonl"
+        claude_file.write_text("\n".join(json.dumps(x) for x in [
+            {
+                "type": "assistant", "timestamp": ts, "sessionId": "c-5m", "uuid": "u1",
+                "message": {
+                    "id": "msg-5m", "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 50, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 2000,
+                        "cache_creation": {"ephemeral_5m_input_tokens": 2000, "ephemeral_1h_input_tokens": 0},
+                        "output_tokens": 80
+                    }
+                }
+            },
+            {
+                "type": "assistant", "timestamp": ts, "sessionId": "c-5m", "uuid": "u2",
+                "message": {
+                    "id": "msg-legacy", "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 50, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 2000,
+                        "output_tokens": 80
+                    }
+                }
+            }
+        ]) + "\n")
+
+        state = self.root / "pricing_evidence_state"
+        db = collector.Database(state)
+        try:
+            col = collector.Collector(db, self.codex, self.claude, ["codex", "claude"], budget=10)
+            col.collect()
+            exp = db.export("", 0, 100, ["codex", "claude"])
+            by_id = {r["id"]: r for r in exp["records"] if r["kind"] == "usage"}
+            exact_id = collector.digest("codex", "usage", "resp-single-1")
+            self.assertEqual(by_id[exact_id]["requestInputTokens"], 320000)
+            cum_recs = [r for r in by_id.values() if r["provider"] == "codex" and r["id"] != exact_id]
+            self.assertEqual(len(cum_recs), 1)
+            self.assertNotIn("requestInputTokens", cum_recs[0])
+
+            msg_5m_id = collector.digest("claude", "usage", "msg-5m")
+            msg_legacy_id = collector.digest("claude", "usage", "msg-legacy")
+            self.assertIn("cacheWrite1h", by_id[msg_5m_id])
+            self.assertEqual(by_id[msg_5m_id]["cacheWrite1h"], 0)
+            self.assertNotIn("cacheWrite1h", by_id[msg_legacy_id])
+
+            # 模拟旧版采集库已扫过 Codex 与 Claude 文件, 升级后单次自动回填 requestInputTokens 与显式 0 的 cacheWrite1h
+            for row_id, raw_state in db.connection.execute("SELECT id, state FROM files").fetchall():
+                st = json.loads(raw_state)
+                st.pop("reqInputScanned", None)
+                st.pop("cw1hEvidenceVersion", None)
+                db.connection.execute("UPDATE files SET state=? WHERE id=?", (collector.encode(st), row_id))
+            for rid in (exact_id, msg_5m_id):
+                rec = dict(by_id[rid])
+                rec.pop("requestInputTokens", None)
+                rec.pop("cacheWrite1h", None)
+                db.connection.execute("UPDATE records SET payload=? WHERE id=?", (collector.encode(rec), rid))
+            db.connection.commit()
+
+            col2 = collector.Collector(db, self.codex, self.claude, ["codex", "claude"], budget=10)
+            col2.collect()
+            exp2 = db.export("", 0, 100, ["codex", "claude"])
+            by_id2 = {r["id"]: r for r in exp2["records"] if r["kind"] == "usage"}
+            self.assertEqual(by_id2[exact_id]["requestInputTokens"], 320000)
+            self.assertEqual(by_id2[msg_5m_id]["cacheWrite1h"], 0)
+        finally:
+            db.connection.close()
+
+        store = hub_mod.HubStore(self.root / "pricing_evidence_hub")
+        try:
+            store.upsert_node({"id": "n1", "enabled": True, "enabledProviders": ["codex", "claude"], "signingKey": "1" * 64})
+            store.ingest_push({"id": "n1"}, {"records": list(by_id2.values()), "quotas": [], "liveTasks": []})
+            pulled = {r["id"]: r for r in store.pull("", 0, 100)["records"]}
+            self.assertEqual(pulled[exact_id]["requestInputTokens"], 320000)
+            self.assertEqual(pulled[msg_5m_id]["cacheWrite1h"], 0)
+            self.assertNotIn("cacheWrite1h", pulled[msg_legacy_id])
+            bad_req = dict(by_id2[exact_id], requestInputTokens=319999)
+            self.assertFalse(hub_mod.valid_record(bad_req))
+        finally:
+            store.close()
+
     def test_gemini_weekly_tolerates_transient_jitter_and_cross_session_redraws(self):
         state = self.root / "gem_jitter"
         ledger = collector.GeminiValuationLedger(state, self.gemini, budget=10)

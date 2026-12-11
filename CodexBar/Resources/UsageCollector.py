@@ -660,11 +660,19 @@ class Database:
             # 同一目录的流式响应可能多次落盘, 各计数只保留最大值
             for key in COUNTERS:
                 record[key] = max(record[key], previous.get(key, 0))
-            merged_cw1h = min(max(record.get("cacheWrite1h", 0), previous.get("cacheWrite1h", 0)), record["cacheWrite"])
-            if merged_cw1h > 0:
-                record["cacheWrite1h"] = merged_cw1h
+            has_cw1h = "cacheWrite1h" in record or "cacheWrite1h" in previous
+            if record["cacheWrite"] > 0 and has_cw1h:
+                record["cacheWrite1h"] = min(max(record.get("cacheWrite1h", 0), previous.get("cacheWrite1h", 0)), record["cacheWrite"])
             elif "cacheWrite1h" in record:
                 record.pop("cacheWrite1h", None)
+            req_in = record.get("requestInputTokens")
+            prev_req_in = previous.get("requestInputTokens")
+            if req_in == record["input"]:
+                record["requestInputTokens"] = req_in
+            elif prev_req_in == record["input"]:
+                record["requestInputTokens"] = prev_req_in
+            else:
+                record.pop("requestInputTokens", None)
             if record["kind"] != "activity":
                 record["observedAt"] = min(record["observedAt"], previous["observedAt"])
                 record["day"] = previous["day"]
@@ -857,7 +865,7 @@ class Collector:
                 self.emit(context, "turn", digest(state["session"], payload["turn_id"]), date, turns=1)
         elif typ == "token_usage_record" and isinstance(payload.get("usage"), dict) and payload.get("response_id"):
             state["exactUsage"] = True
-            self.emit_codex_usage(context, payload["response_id"], payload["usage"], date)
+            self.emit_codex_usage(context, payload["response_id"], payload["usage"], date, single_request=True)
         elif typ == "event_msg" and sub == "token_count":
             info = payload.get("info")
             if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
@@ -894,10 +902,13 @@ class Collector:
         elif typ == "event_msg" and sub == "context_compacted":
             self.emit(context, "compaction", digest(state["session"], row.get("timestamp")), date, compactions=1)
 
-    def emit_codex_usage(self, state, identity, usage, date):
-        self.emit(state, "usage", identity, date, input=number(usage.get("input_tokens")),
+    def emit_codex_usage(self, state, identity, usage, date, single_request=False):
+        supplied = number(usage.get("input_tokens"))
+        extra = {"requestInputTokens": supplied} if single_request else {}
+        self.emit(state, "usage", identity, date, input=supplied,
                   output=number(usage.get("output_tokens")), cacheRead=number(usage.get("cached_input_tokens")),
-                  cacheWrite=number(usage.get("cache_write_input_tokens")), reasoning=number(usage.get("reasoning_output_tokens")))
+                  cacheWrite=number(usage.get("cache_write_input_tokens")), reasoning=number(usage.get("reasoning_output_tokens")),
+                  **extra)
 
     def claude(self, row, state, date):
         if row.get("type") == "codexbar_signal":
@@ -920,8 +931,11 @@ class Collector:
             if isinstance(usage, dict) and message.get("id"):
                 cw_total = number(usage.get("cache_creation_input_tokens"))
                 cache_detail = usage.get("cache_creation")
-                cw_1h = number(cache_detail.get("ephemeral_1h_input_tokens")) if isinstance(cache_detail, dict) else 0
-                extra = {"cacheWrite1h": min(cw_1h, cw_total)} if cw_1h > 0 and cw_total > 0 else {}
+                has_detail = isinstance(cache_detail, dict) and (
+                    "ephemeral_5m_input_tokens" in cache_detail or "ephemeral_1h_input_tokens" in cache_detail
+                )
+                cw_1h = number(cache_detail.get("ephemeral_1h_input_tokens")) if has_detail else 0
+                extra = {"cacheWrite1h": min(cw_1h, cw_total)} if cw_total > 0 and has_detail else {}
                 self.emit(state, "usage", message["id"], date,
                           input=number(usage.get("input_tokens")), output=number(usage.get("output_tokens")),
                           cacheRead=number(usage.get("cache_read_input_tokens")), cacheWrite=cw_total, **extra)
@@ -1062,13 +1076,20 @@ class Collector:
                 previous_state = {}
             needs_cw1h = (
                 provider == "claude" and not cid and path.parent.name != "signals"
-                and not previous_state.get("cw1hScanned") and stat.st_mtime >= time.time() - 75 * 86400
+                and (not previous_state.get("cw1hScanned") or previous_state.get("cw1hEvidenceVersion", 0) < 2)
+                and stat.st_mtime >= self.cutoff.timestamp()
             )
-            if saved and not needs_cw1h and saved[0] == inode and saved[1] == stat.st_size and previous_state.get("mtimeNs") == stat.st_mtime_ns:
+            needs_req_input = (
+                provider == "codex"
+                and not previous_state.get("reqInputScanned")
+                and stat.st_mtime >= self.cutoff.timestamp()
+            )
+            needs_rescan = needs_cw1h or needs_req_input
+            if saved and not needs_rescan and saved[0] == inode and saved[1] == stat.st_size and previous_state.get("mtimeNs") == stat.st_mtime_ns:
                 return
             with path.open("rb") as stream:
                 prefix = hashlib.sha256(stream.read(min(256, saved[1] if saved else 256))).hexdigest()
-                continuing = not needs_cw1h and saved and saved[0] == inode and saved[1] < stat.st_size and saved[2] == prefix
+                continuing = not needs_rescan and saved and saved[0] == inode and saved[1] < stat.st_size and saved[2] == prefix
                 offset = saved[1] if continuing else 0
                 state = previous_state if continuing else {"provider": provider, "session": identity, "file": digest(provider, path.stem), "model": "未知"}
                 if self.track_home_role:
@@ -1118,6 +1139,9 @@ class Collector:
                     self.scan_complete = False
                 if provider == "claude":
                     state["cw1hScanned"] = True
+                    state["cw1hEvidenceVersion"] = 2
+                elif provider == "codex":
+                    state["reqInputScanned"] = True
                 state["mtimeNs"] = stat.st_mtime_ns
                 try:
                     stream.seek(0)
@@ -1130,6 +1154,11 @@ class Collector:
             if stat is not None and isinstance(exc, OSError) and time.time() - stat.st_mtime >= 600:
                 fallback_state = {"provider": provider, "session": identity, "file": digest(provider, path.stem),
                                   "model": "未知", "mtimeNs": stat.st_mtime_ns}
+                if provider == "claude":
+                    fallback_state["cw1hScanned"] = True
+                    fallback_state["cw1hEvidenceVersion"] = 2
+                elif provider == "codex":
+                    fallback_state["reqInputScanned"] = True
                 if self.track_home_role:
                     fallback_state["homeRole"] = role
                 self.db.connection.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?)",
@@ -1142,8 +1171,12 @@ class Collector:
             return
         if self.track_home_role:
             cursor_key = "usageHomeWalk." + digest(provider, str(root), self.is_extra, api_home)
+        elif provider == "codex":
+            cursor_key = "codexAuthWalk." + digest(str(root), api_home)
+        elif provider == "claude" and root.name != "signals":
+            cursor_key = "claudeEvidenceWalk." + digest(str(root), self.is_extra)
         else:
-            cursor_key = "codexAuthWalk." + digest(str(root), api_home) if provider == "codex" else None
+            cursor_key = None
         start = int(self.db.get(cursor_key, "0")) if cursor_key else 0
         index = 0
 

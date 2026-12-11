@@ -87,7 +87,8 @@ actor UsageCenterStore {
             cacheWrite INTEGER NOT NULL, reasoning INTEGER NOT NULL, turns INTEGER NOT NULL,
             tools INTEGER NOT NULL, permissions INTEGER NOT NULL, compactions INTEGER NOT NULL,
             subagents INTEGER NOT NULL, durationMs INTEGER NOT NULL,
-            cacheWrite1h INTEGER NOT NULL DEFAULT 0, subscriptionEligible INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(source, id));
+            cacheWrite1h INTEGER NOT NULL DEFAULT 0, cacheWrite1hKnown INTEGER NOT NULL DEFAULT 0,
+            requestInputTokens INTEGER, subscriptionEligible INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(source, id));
         CREATE INDEX IF NOT EXISTS usage_day ON records(day);
         CREATE INDEX IF NOT EXISTS usage_identity ON records(id);
         """
@@ -156,6 +157,16 @@ actor UsageCenterStore {
         }
         if !columns.contains("cacheWrite1h") {
             _ = sqlite3_exec(connection, "ALTER TABLE records ADD COLUMN cacheWrite1h INTEGER NOT NULL DEFAULT 0;", nil, nil, nil)
+        }
+        if !columns.contains("cacheWrite1hKnown"),
+           sqlite3_exec(connection, "ALTER TABLE records ADD COLUMN cacheWrite1hKnown INTEGER NOT NULL DEFAULT 0", nil, nil, nil) != SQLITE_OK {
+            let verify = try statement("SELECT cacheWrite1hKnown FROM records LIMIT 0")
+            sqlite3_finalize(verify)
+        }
+        if !columns.contains("requestInputTokens"),
+           sqlite3_exec(connection, "ALTER TABLE records ADD COLUMN requestInputTokens INTEGER", nil, nil, nil) != SQLITE_OK {
+            let verify = try statement("SELECT requestInputTokens FROM records LIMIT 0")
+            sqlite3_finalize(verify)
         }
     }
 
@@ -274,11 +285,17 @@ actor UsageCenterStore {
     }
 
     private func save(_ record: UsageRecord, sourceID: String) throws {
+        let cw1hParam: UsageSQLValue = record.cacheWrite1h.map { .integer($0) } ?? .null
+        let reqInParam: UsageSQLValue = record.requestInputTokens.map { .integer($0) } ?? .null
         try execute("""
         INSERT OR REPLACE INTO records(
             source,id,provider,auth,day,session,model,project,kind,state,observed,
-            input,output,cacheRead,cacheWrite,reasoning,turns,tools,permissions,compactions,subagents,durationMs,cacheWrite1h,subscriptionEligible
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+            input,output,cacheRead,cacheWrite,reasoning,turns,tools,permissions,compactions,subagents,durationMs,
+            cacheWrite1h,cacheWrite1hKnown,requestInputTokens,subscriptionEligible
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+            COALESCE(?,(SELECT cacheWrite1h FROM records WHERE source=? AND id=?),0),
+            CASE WHEN ? IS NOT NULL THEN 1 ELSE COALESCE((SELECT cacheWrite1hKnown FROM records WHERE source=? AND id=?),0) END,
+            COALESCE(?,(SELECT CASE WHEN input=? THEN requestInputTokens END FROM records WHERE source=? AND id=?)),
             COALESCE(?,(SELECT subscriptionEligible FROM records WHERE source=? AND id=?),1))
         """, [
             .text(sourceID), .text(record.id), .text(record.provider), .text(record.auth), .text(record.day),
@@ -286,7 +303,10 @@ actor UsageCenterStore {
             .real(record.observedAt), .integer(record.input), .integer(record.output), .integer(record.cacheRead),
             .integer(record.cacheWrite), .integer(record.reasoning), .integer(record.turns), .integer(record.tools),
             .integer(record.permissions), .integer(record.compactions), .integer(record.subagents), .integer(record.durationMs),
-            .integer(record.cacheWrite1h ?? 0), record.subscriptionEligible.map { .integer($0 ? 1 : 0) } ?? .null, .text(sourceID), .text(record.id)
+            cw1hParam, .text(sourceID), .text(record.id),
+            cw1hParam, .text(sourceID), .text(record.id),
+            reqInParam, .integer(record.input), .text(sourceID), .text(record.id),
+            record.subscriptionEligible.map { .integer($0 ? 1 : 0) } ?? .null, .text(sourceID), .text(record.id)
         ])
     }
 
@@ -528,7 +548,7 @@ actor UsageCenterStore {
         MAX(CASE WHEN auth='oauth' THEN 2 WHEN sourceAuth='oauth' THEN 1 ELSE 0 END) OVER evidence AS oauthEvidence,
         MAX(CASE WHEN auth='api' THEN 2 WHEN sourceAuth='api' THEN 1 ELSE 0 END) OVER evidence AS apiEvidence
         FROM available
-        WINDOW byRequest AS (PARTITION BY id ORDER BY (\(Self.tokenCountSQL)) DESC,(cacheRead+cacheWrite) DESC,cacheWrite1h DESC,observed DESC,(auth!='unknown') DESC,source),
+        WINDOW byRequest AS (PARTITION BY id ORDER BY (\(Self.tokenCountSQL)) DESC,(cacheRead+cacheWrite) DESC,cacheWrite1hKnown DESC,cacheWrite1h DESC,(requestInputTokens IS NOT NULL) DESC,observed DESC,(auth!='unknown') DESC,source),
         evidence AS (byRequest ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)),
         attributed AS (SELECT *,CASE WHEN oauthEvidence>apiEvidence THEN 'oauth' WHEN apiEvidence>oauthEvidence THEN 'api' ELSE 'unknown' END AS authGroup
         FROM ranked WHERE position=1),
@@ -553,21 +573,23 @@ actor UsageCenterStore {
         defer { sqlite3_progress_handler(connection, 0, nil, nil) }
         let selection = recordSelection(filter: filter, onlyUsage: true)
         let sql = selection.sql + """
-         SELECT day,provider,model,authGroup,observed,input,cacheRead,cacheWrite,cacheWrite1h,output FROM chosen
+         SELECT day,provider,model,authGroup,observed,input,cacheRead,cacheWrite,cacheWrite1h,output,cacheWrite1hKnown,requestInputTokens FROM chosen
         """
         let query = try statement(sql, values: selection.values)
         defer { sqlite3_finalize(query) }
         var valuation = UsageDailyValuation(prices: dailyPrices)
         while try nextRow(query) {
             let cacheWrite1h = sqlite3_column_int64(query, 8)
+            let cacheWrite1hKnown = sqlite3_column_int(query, 10) != 0 || cacheWrite1h > 0
+            let requestInputTokens: Int64? = sqlite3_column_type(query, 11) == SQLITE_NULL ? nil : sqlite3_column_int64(query, 11)
             let tokens = GeminiStepTokens(
                 input: sqlite3_column_int64(query, 5), cached: sqlite3_column_int64(query, 6),
-                cacheWrite: sqlite3_column_int64(query, 7), cacheWrite1h: cacheWrite1h > 0 ? cacheWrite1h : nil,
+                cacheWrite: sqlite3_column_int64(query, 7), cacheWrite1h: cacheWrite1hKnown ? cacheWrite1h : nil,
                 output: sqlite3_column_int64(query, 9)
             )
             valuation.add(
                 day: string(query, 0), provider: string(query, 1), model: string(query, 2), auth: string(query, 3),
-                at: sqlite3_column_double(query, 4), tokens: tokens
+                at: sqlite3_column_double(query, 4), tokens: tokens, requestInputTokens: requestInputTokens
             )
         }
         try Task.checkCancellation()
