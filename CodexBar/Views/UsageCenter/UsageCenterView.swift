@@ -1,81 +1,334 @@
 import Charts
+import Combine
 import SwiftUI
 
+@MainActor
+final class ControlCenterSheetState: ObservableObject {
+    @Published var editingSource: UsageSource?
+    @Published var deletingSource: UsageSource?
+    @Published var showAddProbeSheet = false
+}
+
+/// 隔离高频设备心跳与状态更新, 仅在画布真正需要重绘的字段发生变化时发布变更
+@MainActor
+final class ControlCenterCanvasState: ObservableObject {
+    struct ScopeFlags: Equatable {
+        var activeProviders: [UsageMenuScope]
+        var selectedSourceName: String?
+        var hasOfflineClaudeNodes: Bool
+        var hasOfflineGeminiNodes: Bool
+        var showsCodexSubscription: Bool
+        var showsClaudeValuation: Bool
+        var showsGeminiValuation: Bool
+    }
+
+    @Published private(set) var activeSection: ControlCenterSection
+    @Published private(set) var filter: UsageFilter
+    @Published private(set) var dashboard: UsageDashboard
+    @Published private(set) var dashboardFilter: UsageFilter?
+    @Published private(set) var dailyValueRevision: Int
+    @Published private(set) var error: String?
+    @Published private(set) var isRefreshing: Bool
+    @Published private(set) var topologyMode: ControlCenterTopologyMode
+    @Published private(set) var claudePeriods: [GeminiValuationPeriod]
+    @Published private(set) var geminiPeriods: [GeminiValuationPeriod]
+    @Published private(set) var scopeFlags: ScopeFlags
+
+    private var cancellables = Set<AnyCancellable>()
+
+    init(viewModel: UsageCenterViewModel) {
+        activeSection = viewModel.activeSection
+        filter = viewModel.filter
+        dashboard = viewModel.dashboard
+        dashboardFilter = viewModel.dashboardFilter
+        dailyValueRevision = viewModel.dailyValueRevision
+        error = viewModel.error
+        isRefreshing = viewModel.isRefreshing
+        topologyMode = viewModel.topologyMode
+        claudePeriods = viewModel.claudePeriods
+        geminiPeriods = viewModel.geminiPeriods
+        scopeFlags = Self.computeScopeFlags(
+            sources: viewModel.sources,
+            topologyMode: viewModel.topologyMode,
+            filter: viewModel.filter,
+            dashboard: viewModel.dashboard
+        )
+
+        viewModel.$activeSection.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.activeSection = value
+        }.store(in: &cancellables)
+
+        viewModel.$filter.removeDuplicates().dropFirst().sink { [weak self, weak viewModel] value in
+            guard let self, let viewModel else { return }
+            filter = value
+            refreshScopeFlags(sources: viewModel.sources, topologyMode: topologyMode, filter: value, dashboard: dashboard)
+        }.store(in: &cancellables)
+
+        viewModel.$dashboard.removeDuplicates().dropFirst().sink { [weak self, weak viewModel] value in
+            guard let self, let viewModel else { return }
+            dashboard = value
+            refreshScopeFlags(sources: viewModel.sources, topologyMode: topologyMode, filter: filter, dashboard: value)
+        }.store(in: &cancellables)
+
+        viewModel.$dashboardFilter.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.dashboardFilter = value
+        }.store(in: &cancellables)
+
+        viewModel.$dailyValueRevision.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.dailyValueRevision = value
+        }.store(in: &cancellables)
+
+        viewModel.$error.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.error = value
+        }.store(in: &cancellables)
+
+        viewModel.$isRefreshing.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.isRefreshing = value
+        }.store(in: &cancellables)
+
+        viewModel.$topologyMode.removeDuplicates().dropFirst().sink { [weak self, weak viewModel] value in
+            guard let self, let viewModel else { return }
+            topologyMode = value
+            refreshScopeFlags(sources: viewModel.sources, topologyMode: value, filter: filter, dashboard: dashboard)
+        }.store(in: &cancellables)
+
+        viewModel.$claudePeriods.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.claudePeriods = value
+        }.store(in: &cancellables)
+
+        viewModel.$geminiPeriods.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.geminiPeriods = value
+        }.store(in: &cancellables)
+
+        viewModel.$sources.dropFirst().sink { [weak self] sources in
+            guard let self else { return }
+            refreshScopeFlags(sources: sources, topologyMode: topologyMode, filter: filter, dashboard: dashboard)
+        }.store(in: &cancellables)
+    }
+
+    private func refreshScopeFlags(
+        sources: [UsageSource],
+        topologyMode: ControlCenterTopologyMode,
+        filter: UsageFilter,
+        dashboard: UsageDashboard
+    ) {
+        let next = Self.computeScopeFlags(sources: sources, topologyMode: topologyMode, filter: filter, dashboard: dashboard)
+        if scopeFlags != next {
+            scopeFlags = next
+        }
+    }
+
+    private static func computeScopeFlags(
+        sources: [UsageSource],
+        topologyMode: ControlCenterTopologyMode,
+        filter: UsageFilter,
+        dashboard: UsageDashboard
+    ) -> ScopeFlags {
+        let effective = topologyMode == .localOnly ? sources.filter { $0.id == "local" } : sources
+        let providers: [UsageMenuScope] = [.codex, .claude, .gemini].filter { scope in
+            effective.contains { scope.includes($0) }
+        }
+        let selectedName = filter.sourceID.isEmpty ? nil : effective.first { $0.id == filter.sourceID }?.name
+        let hasOfflineClaude = topologyMode != .localOnly
+            && effective.contains { $0.id != "local" && $0.isEnabled && $0.includesClaude && !$0.isOnline }
+        let hasOfflineGemini = topologyMode != .localOnly
+            && effective.contains { $0.id != "local" && $0.isEnabled && $0.includesGemini && !$0.isOnline }
+        let showsCodex = if !filter.sourceID.isEmpty {
+            dashboard.hasCodexOAuthUsage
+        } else {
+            effective.contains { $0.isEnabled && $0.includesCodex && $0.allowsCodexSubscriptionHistory }
+        }
+        let showsClaude = effective.contains { (filter.sourceID.isEmpty || filter.sourceID == $0.id) && UsageMenuScope.claude.includes($0) }
+        let showsGemini = effective.contains { (filter.sourceID.isEmpty || filter.sourceID == $0.id) && UsageMenuScope.gemini.includes($0) }
+        return ScopeFlags(
+            activeProviders: providers,
+            selectedSourceName: selectedName,
+            hasOfflineClaudeNodes: hasOfflineClaude,
+            hasOfflineGeminiNodes: hasOfflineGemini,
+            showsCodexSubscription: showsCodex,
+            showsClaudeValuation: showsClaude,
+            showsGeminiValuation: showsGemini
+        )
+    }
+}
+
 struct UsageCenterView: View {
-    @ObservedObject var viewModel: UsageCenterViewModel
-    @State private var editingSource: UsageSource?
-    @State private var deletingSource: UsageSource?
-    @State private var showAddProbeSheet = false
-    @State private var isQuotaExpanded = false
+    let viewModel: UsageCenterViewModel
+    @StateObject private var sheetState = ControlCenterSheetState()
+    @StateObject private var canvasState: ControlCenterCanvasState
     @Environment(\.colorScheme) private var colorScheme
+
+    init(viewModel: UsageCenterViewModel) {
+        self.viewModel = viewModel
+        _canvasState = StateObject(wrappedValue: ControlCenterCanvasState(viewModel: viewModel))
+    }
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebarPane
+            ControlCenterSidebarView(viewModel: viewModel, sheetState: sheetState)
                 .frame(width: 234)
+                .background(ControlCenterVibrancySidebar())
             Rectangle()
                 .fill(ControlCenterPalette.cardBorder(colorScheme))
                 .frame(width: 1)
             VStack(spacing: 0) {
-                mainHeaderBar
+                ControlCenterHeaderView(viewModel: viewModel, canvasState: canvasState, sheetState: sheetState)
                 Rectangle()
                     .fill(ControlCenterPalette.subtleBorder(colorScheme))
                     .frame(height: 1)
-                switch viewModel.activeSection {
-                case .deployment:
-                    ControlCenterDeploymentView(
-                        viewModel: viewModel,
-                        editingSource: $editingSource,
-                        deletingSource: $deletingSource,
-                        showAddProbeSheet: $showAddProbeSheet
-                    )
-                case .dailyValue:
-                    VStack(spacing: 0) {
-                        filterToolbar
-                            .padding(.horizontal, 22)
-                            .padding(.vertical, 12)
-                        if let error = viewModel.error {
-                            errorBanner(error).padding(.horizontal, 22)
-                        }
-                        UsageDailyValueView(
-                            filter: viewModel.filter, revision: viewModel.dailyValueRevision,
-                            load: viewModel.dailyValues(for:)
-                        )
-                    }
-                case .usage:
-                    usageCanvas
-                }
+                ControlCenterDetailHostView(viewModel: viewModel, canvasState: canvasState, sheetState: sheetState)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(ControlCenterPalette.canvasBackground(colorScheme))
         }
         .ignoresSafeArea(.container, edges: .top)
-        .sheet(item: $editingSource) { source in
-            UsageSourceEditor(viewModel: viewModel, source: source)
+    }
+}
+
+// MARK: - 侧边栏导航
+
+private struct SidebarDeviceSnapshot: Identifiable, Equatable {
+    let source: UsageSource
+    let errorText: String?
+    let hasLastSuccess: Bool
+    let lastSuccessTimeText: String?
+
+    var id: String {
+        source.id
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.source.id == rhs.source.id
+            && lhs.source.name == rhs.source.name
+            && lhs.source.transport == rhs.source.transport
+            && lhs.source.isEnabled == rhs.source.isEnabled
+            && lhs.source.isOnline == rhs.source.isOnline
+            && lhs.source.platformName == rhs.source.platformName
+            && lhs.errorText == rhs.errorText
+            && lhs.hasLastSuccess == rhs.hasLastSuccess
+            && lhs.lastSuccessTimeText == rhs.lastSuccessTimeText
+    }
+
+    static func make(source: UsageSource, status: UsageSourceStatus?) -> Self {
+        Self(
+            source: source,
+            errorText: status?.error,
+            hasLastSuccess: status?.lastSuccess != nil,
+            lastSuccessTimeText: status?.lastSuccess.map { $0.formatted(date: .omitted, time: .shortened) }
+        )
+    }
+}
+
+/// 隔离侧边栏订阅, 避免后台 3s 轮询与秒级探针心跳反复触发 NSVisualEffectView 重绘
+@MainActor
+private final class ControlCenterSidebarState: ObservableObject {
+    @Published private(set) var activeSection: ControlCenterSection
+    @Published private(set) var selectedSourceID: String
+    @Published private(set) var topologyMode: ControlCenterTopologyMode
+    @Published private(set) var hubStatusText: String
+    @Published private(set) var hubHealthy: Bool?
+    @Published private(set) var automaticRefresh: Bool
+    @Published private(set) var isRefreshing: Bool
+    @Published private(set) var onlineNodesBadge: String
+    @Published private(set) var devices: [SidebarDeviceSnapshot]
+
+    private var cancellables = Set<AnyCancellable>()
+
+    init(viewModel: UsageCenterViewModel) {
+        activeSection = viewModel.activeSection
+        selectedSourceID = viewModel.filter.sourceID
+        topologyMode = viewModel.topologyMode
+        hubStatusText = viewModel.hubStatusText
+        hubHealthy = viewModel.hubHealthy
+        automaticRefresh = viewModel.automaticRefresh
+        isRefreshing = viewModel.isRefreshing
+        let initial = Self.buildDeviceState(sources: viewModel.effectiveSources, statuses: viewModel.statuses)
+        onlineNodesBadge = initial.badge
+        devices = initial.devices
+
+        viewModel.$activeSection.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.activeSection = value
+        }.store(in: &cancellables)
+
+        viewModel.$filter.map(\.sourceID).removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.selectedSourceID = value
+        }.store(in: &cancellables)
+
+        viewModel.$topologyMode.removeDuplicates().dropFirst().sink { [weak self, weak viewModel] value in
+            guard let self, let viewModel else { return }
+            topologyMode = value
+            refreshDevices(from: viewModel)
+        }.store(in: &cancellables)
+
+        viewModel.$hubStatusText.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.hubStatusText = value
+        }.store(in: &cancellables)
+
+        viewModel.$hubHealthy.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.hubHealthy = value
+        }.store(in: &cancellables)
+
+        viewModel.$automaticRefresh.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.automaticRefresh = value
+        }.store(in: &cancellables)
+
+        viewModel.$isRefreshing.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.isRefreshing = value
+        }.store(in: &cancellables)
+
+        viewModel.$sources.dropFirst().sink { [weak self, weak viewModel] _ in
+            guard let self, let viewModel else { return }
+            refreshDevices(from: viewModel)
+        }.store(in: &cancellables)
+
+        viewModel.$statuses.dropFirst().sink { [weak self, weak viewModel] _ in
+            guard let self, let viewModel else { return }
+            refreshDevices(from: viewModel)
+        }.store(in: &cancellables)
+    }
+
+    private func refreshDevices(from viewModel: UsageCenterViewModel) {
+        let next = Self.buildDeviceState(sources: viewModel.effectiveSources, statuses: viewModel.statuses)
+        if onlineNodesBadge != next.badge {
+            onlineNodesBadge = next.badge
         }
-        .alert("移除监控节点?", isPresented: Binding(
-            get: { deletingSource != nil },
-            set: {
-                if !$0 {
-                    deletingSource = nil
-                }
-            }
-        )) {
-            Button("取消", role: .cancel) { deletingSource = nil }
-            Button("移除", role: .destructive) {
-                if let source = deletingSource {
-                    Task { await viewModel.remove(source) }
-                }
-                deletingSource = nil
-            }
-        } message: {
-            Text("移除此节点在本机的统计缓存和关联密钥")
+        if devices != next.devices {
+            devices = next.devices
         }
     }
 
-    // MARK: - 侧边栏导航
+    private static func buildDeviceState(
+        sources: [UsageSource],
+        statuses: [String: UsageSourceStatus]
+    ) -> (badge: String, devices: [SidebarDeviceSnapshot]) {
+        let enabled = sources.filter(\.isEnabled)
+        let online = enabled.filter { src in
+            if src.transport == .local {
+                return true
+            }
+            if src.transport == .probe {
+                return src.isOnline
+            }
+            return statuses[src.id]?.error == nil && statuses[src.id]?.lastSuccess != nil
+        }.count
+        let snapshots = sources.map { SidebarDeviceSnapshot.make(source: $0, status: statuses[$0.id]) }
+        return ("\(online)/\(enabled.count)", snapshots)
+    }
+}
 
-    private var sidebarPane: some View {
+struct ControlCenterSidebarView: View {
+    let viewModel: UsageCenterViewModel
+    let sheetState: ControlCenterSheetState
+    @StateObject private var state: ControlCenterSidebarState
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(viewModel: UsageCenterViewModel, sheetState: ControlCenterSheetState) {
+        self.viewModel = viewModel
+        self.sheetState = sheetState
+        _state = StateObject(wrappedValue: ControlCenterSidebarState(viewModel: viewModel))
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 18) {
                 sidebarSectionTitle("工作区")
@@ -85,7 +338,7 @@ struct UsageCenterView: View {
                         subtitle: "全设备汇总与估值",
                         symbol: "chart.bar.xaxis",
                         tint: .accentColor,
-                        isSelected: viewModel.activeSection == .usage && viewModel.filter.sourceID.isEmpty,
+                        isSelected: state.activeSection == .usage && state.selectedSourceID.isEmpty,
                         badge: nil
                     ) {
                         viewModel.filter.sourceID = ""
@@ -96,7 +349,7 @@ struct UsageCenterView: View {
                         subtitle: "按模型与登录方式估价",
                         symbol: "calendar.badge.clock",
                         tint: .teal,
-                        isSelected: viewModel.activeSection == .dailyValue,
+                        isSelected: state.activeSection == .dailyValue,
                         badge: nil
                     ) {
                         viewModel.activeSection = .dailyValue
@@ -104,11 +357,11 @@ struct UsageCenterView: View {
                     }
                     SidebarNavRow(
                         title: "节点与部署",
-                        subtitle: viewModel.topologyMode.title,
+                        subtitle: state.topologyMode.title,
                         symbol: "antenna.radiowaves.left.and.right",
                         tint: .indigo,
-                        isSelected: viewModel.activeSection == .deployment,
-                        badge: onlineNodesBadge
+                        isSelected: state.activeSection == .deployment,
+                        badge: state.onlineNodesBadge
                     ) {
                         viewModel.activeSection = .deployment
                     }
@@ -119,14 +372,14 @@ struct UsageCenterView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
 
-            ScrollView {
+            ControlCenterScrollView(drawsBackground: false) {
                 VStack(spacing: 3) {
-                    ForEach(viewModel.effectiveSources) { source in
+                    ForEach(state.devices) { device in
+                        let source = device.source
                         SidebarDeviceRow(
-                            source: source,
-                            status: viewModel.statuses[source.id],
-                            isSelected: viewModel.activeSection == .usage && viewModel.filter.sourceID == source.id,
-                            canEdit: !viewModel.isRefreshing,
+                            device: device,
+                            isSelected: state.activeSection == .usage && state.selectedSourceID == source.id,
+                            canEdit: !state.isRefreshing,
                             onSelect: {
                                 viewModel.filter.sourceID = source.id
                                 viewModel.activeSection = .usage
@@ -135,7 +388,7 @@ struct UsageCenterView: View {
                                 if source.transport == .probe {
                                     viewModel.activeSection = .deployment
                                 } else {
-                                    editingSource = source
+                                    sheetState.editingSource = source
                                 }
                             }
                         )
@@ -143,13 +396,13 @@ struct UsageCenterView: View {
                             if source.transport == .probe {
                                 Button("前往节点与部署管理") { viewModel.activeSection = .deployment }
                             } else {
-                                Button("目录与高级设置") { editingSource = source }
-                                    .disabled(viewModel.isRefreshing)
+                                Button("目录与高级设置") { sheetState.editingSource = source }
+                                    .disabled(state.isRefreshing)
                             }
                             if source.id != "local" {
                                 Divider()
-                                Button("移除节点", role: .destructive) { deletingSource = source }
-                                    .disabled(viewModel.isRefreshing)
+                                Button("移除节点", role: .destructive) { sheetState.deletingSource = source }
+                                    .disabled(state.isRefreshing)
                             }
                         }
                     }
@@ -157,10 +410,8 @@ struct UsageCenterView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 12)
             }
-            Spacer(minLength: 0)
             sidebarFooter
         }
-        .background(ControlCenterVibrancySidebar())
     }
 
     private func sidebarSectionTitle(_ text: String) -> some View {
@@ -168,20 +419,6 @@ struct UsageCenterView: View {
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 8)
-    }
-
-    private var onlineNodesBadge: String {
-        let enabled = viewModel.effectiveSources.filter(\.isEnabled)
-        let online = enabled.filter { src in
-            if src.transport == .local {
-                return true
-            }
-            if src.transport == .probe {
-                return src.isOnline
-            }
-            return viewModel.statuses[src.id]?.error == nil && viewModel.statuses[src.id]?.lastSuccess != nil
-        }.count
-        return "\(online)/\(enabled.count)"
     }
 
     private var sidebarFooter: some View {
@@ -194,18 +431,21 @@ struct UsageCenterView: View {
                     .fill(hubIndicatorColor)
                     .frame(width: 7, height: 7)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(viewModel.topologyMode.title)
+                    Text(state.topologyMode.title)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text(viewModel.hubStatusText)
+                    Text(state.hubStatusText)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 Menu {
-                    Toggle("每 5 分钟自动刷新", isOn: $viewModel.automaticRefresh)
+                    Toggle("每 5 分钟自动刷新", isOn: Binding(
+                        get: { state.automaticRefresh },
+                        set: { viewModel.automaticRefresh = $0 }
+                    ))
                     Divider()
                     Button("切换部署架构…") { viewModel.activeSection = .deployment }
                 } label: {
@@ -225,16 +465,34 @@ struct UsageCenterView: View {
     }
 
     private var hubIndicatorColor: Color {
-        if viewModel.topologyMode == .localOnly {
+        if state.topologyMode == .localOnly {
             return ControlCenterPalette.codex
         }
-        guard let healthy = viewModel.hubHealthy else { return .secondary }
+        guard let healthy = state.hubHealthy else { return .secondary }
         return healthy ? .green : .orange
     }
+}
 
-    // MARK: - 顶部统一标题与操作栏
+// MARK: - 顶部统一标题与操作栏
 
-    private var mainHeaderBar: some View {
+struct ControlCenterHeaderView: View {
+    let viewModel: UsageCenterViewModel
+    @ObservedObject var canvasState: ControlCenterCanvasState
+    let sheetState: ControlCenterSheetState
+
+    private var authSelection: Binding<String> {
+        Binding(
+            get: { canvasState.filter.authentication },
+            set: { viewModel.filter.authentication = $0 }
+        )
+    }
+
+    private var authOptions: [ControlCenterPillOption<String>] {
+        [ControlCenterPillOption(value: "", title: "全部凭据")]
+            + UsageAuthentication.allCases.map { ControlCenterPillOption(value: $0.rawValue, title: $0.title) }
+    }
+
+    var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(headerTitle)
@@ -246,11 +504,11 @@ struct UsageCenterView: View {
                     .lineLimit(1)
             }
             Spacer()
-            if viewModel.activeSection != .deployment {
-                ControlCenterPillPicker(options: authOptions, selection: $viewModel.filter.authentication)
-            } else if viewModel.topologyMode != .localOnly {
+            if canvasState.activeSection != .deployment {
+                ControlCenterPillPicker(options: authOptions, selection: authSelection)
+            } else if canvasState.topologyMode != .localOnly {
                 Button {
-                    showAddProbeSheet = true
+                    sheetState.showAddProbeSheet = true
                 } label: {
                     Label("添加探针节点", systemImage: "plus")
                         .font(.system(size: 12, weight: .medium))
@@ -265,23 +523,23 @@ struct UsageCenterView: View {
     }
 
     private var headerTitle: String {
-        if viewModel.activeSection == .dailyValue {
+        if canvasState.activeSection == .dailyValue {
             return "每日用量价值"
         }
-        if viewModel.activeSection == .deployment {
+        if canvasState.activeSection == .deployment {
             return "节点与部署架构"
         }
-        if viewModel.filter.sourceID.isEmpty {
+        if canvasState.filter.sourceID.isEmpty {
             return "全部节点 · 用量统计"
         }
-        return (viewModel.effectiveSources.first { $0.id == viewModel.filter.sourceID }?.name ?? "监控设备") + " · 用量统计"
+        return (canvasState.scopeFlags.selectedSourceName ?? "监控设备") + " · 用量统计"
     }
 
     private var headerSubtitle: String {
-        if viewModel.activeSection == .dailyValue {
-            return "全部节点 · UTC 自然日 · 按标准 API 单价估算"
+        if canvasState.activeSection == .dailyValue {
+            return "全部节点 · UTC 自然日 · 按标准 API 单价折算与多维构成分析"
         }
-        if viewModel.activeSection == .deployment {
+        if canvasState.activeSection == .deployment {
             return "零 Hooks 单向签名探针 · 支持按机器独立配置监控渠道"
         }
         return "UTC 自然日对齐 · 跨设备记录自动去重 · 订阅价值按当前登录账号独立核算"
@@ -289,7 +547,7 @@ struct UsageCenterView: View {
 
     @ViewBuilder
     private var refreshActionControl: some View {
-        if viewModel.isRefreshing {
+        if canvasState.isRefreshing {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
                 Button("停止") { viewModel.cancelRefresh() }
@@ -309,54 +567,89 @@ struct UsageCenterView: View {
             .help("立即同步最新数据 (⌘R)")
         }
     }
+}
 
-    // MARK: - 用量统计主画布
+// MARK: - 主内容区宿主
 
-    private var usageCanvas: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                filterToolbar
-                if let error = viewModel.error {
-                    errorBanner(error)
+struct ControlCenterDetailHostView: View {
+    let viewModel: UsageCenterViewModel
+    @ObservedObject var canvasState: ControlCenterCanvasState
+    @ObservedObject var sheetState: ControlCenterSheetState
+
+    var body: some View {
+        Group {
+            switch canvasState.activeSection {
+            case .deployment:
+                ControlCenterDeploymentView(
+                    viewModel: viewModel,
+                    editingSource: $sheetState.editingSource,
+                    deletingSource: $sheetState.deletingSource,
+                    showAddProbeSheet: $sheetState.showAddProbeSheet
+                )
+            case .dailyValue:
+                VStack(spacing: 0) {
+                    ControlCenterFilterToolbar(
+                        activeProviders: canvasState.scopeFlags.activeProviders,
+                        provider: Binding(
+                            get: { canvasState.filter.provider },
+                            set: { viewModel.filter.provider = $0 }
+                        ),
+                        days: Binding(
+                            get: { canvasState.filter.days },
+                            set: { viewModel.filter.days = $0 }
+                        )
+                    )
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 12)
+                    if let error = canvasState.error {
+                        ControlCenterErrorBanner(message: error)
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 8)
+                    }
+                    UsageDailyValueView(
+                        filter: canvasState.filter,
+                        revision: canvasState.dailyValueRevision,
+                        load: { filter in try await viewModel.dailyValues(for: filter) }
+                    )
                 }
-                if viewModel.dashboardFilter == viewModel.filter {
-                    bentoSummarySection
-                    UsageDailyChart(days: viewModel.dashboard.days, accentColor: activeChartAccent)
-                        .padding(16)
-                        .usageCenterCard()
-                    UsageBreakdownView(groups: viewModel.dashboard.groups, grouping: $viewModel.filter.grouping)
-                        .padding(16)
-                        .usageCenterCard()
-                    valuationSections
-                    quotaSectionCard
-                    recentActivityCard
-                } else if viewModel.error == nil {
-                    ProgressView("正在汇总统计数据…")
-                        .frame(maxWidth: .infinity, minHeight: 220)
+            case .usage:
+                UsageOverviewCanvas(viewModel: viewModel, canvasState: canvasState)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(item: $sheetState.editingSource) { source in
+            UsageSourceEditor(viewModel: viewModel, source: source)
+        }
+        .alert("移除监控节点?", isPresented: Binding(
+            get: { sheetState.deletingSource != nil },
+            set: {
+                if !$0 {
+                    sheetState.deletingSource = nil
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 18)
-        }
-    }
-
-    private var activeChartAccent: Color {
-        ControlCenterPalette.providerAccent(viewModel.filter.provider)
-    }
-
-    private var filterToolbar: some View {
-        HStack(spacing: 12) {
-            if providerOptions.count > 1 {
-                ControlCenterPillPicker(options: providerOptions, selection: $viewModel.filter.provider)
+        )) {
+            Button("取消", role: .cancel) { sheetState.deletingSource = nil }
+            Button("移除", role: .destructive) {
+                if let source = sheetState.deletingSource {
+                    Task { await viewModel.remove(source) }
+                }
+                sheetState.deletingSource = nil
             }
-            Spacer(minLength: 8)
-            ControlCenterPillPicker(options: dayOptions, selection: $viewModel.filter.days)
+        } message: {
+            Text("移除此节点在本机的统计缓存和关联密钥")
         }
     }
+}
+
+// MARK: - 通用筛选与提示栏
+
+private struct ControlCenterFilterToolbar: View {
+    let activeProviders: [UsageMenuScope]
+    @Binding var provider: String
+    @Binding var days: Int
 
     private var providerOptions: [ControlCenterPillOption<String>] {
-        let providers = viewModel.activeProviders
-        let scopes: [UsageMenuScope] = providers.count <= 1 ? (providers.isEmpty ? [.codex] : providers) : ([.all] + providers)
+        let scopes: [UsageMenuScope] = activeProviders.count <= 1 ? (activeProviders.isEmpty ? [.codex] : activeProviders) : ([.all] + activeProviders)
         return scopes.map { scope in
             let dot: Color? = switch scope {
             case .all: nil
@@ -366,11 +659,6 @@ struct UsageCenterView: View {
             }
             return ControlCenterPillOption(value: scope.rawValue, title: scope.title, dotColor: dot)
         }
-    }
-
-    private var authOptions: [ControlCenterPillOption<String>] {
-        [ControlCenterPillOption(value: "", title: "全部凭据")]
-            + UsageAuthentication.allCases.map { ControlCenterPillOption(value: $0.rawValue, title: $0.title) }
     }
 
     private var dayOptions: [ControlCenterPillOption<Int>] {
@@ -383,7 +671,21 @@ struct UsageCenterView: View {
         ]
     }
 
-    private func errorBanner(_ message: String) -> some View {
+    var body: some View {
+        HStack(spacing: 12) {
+            if providerOptions.count > 1 {
+                ControlCenterPillPicker(options: providerOptions, selection: $provider)
+            }
+            Spacer(minLength: 8)
+            ControlCenterPillPicker(options: dayOptions, selection: $days)
+        }
+    }
+}
+
+private struct ControlCenterErrorBanner: View {
+    let message: String
+
+    var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
@@ -399,9 +701,65 @@ struct UsageCenterView: View {
                 .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.8)
         }
     }
+}
+
+// MARK: - 用量统计主画布
+
+private struct UsageOverviewCanvas: View {
+    let viewModel: UsageCenterViewModel
+    @ObservedObject var canvasState: ControlCenterCanvasState
+
+    private var activeChartAccent: Color {
+        ControlCenterPalette.providerAccent(canvasState.filter.provider)
+    }
+
+    var body: some View {
+        ControlCenterScrollView(scrollResetKey: canvasState.filter.sourceID) {
+            VStack(alignment: .leading, spacing: 16) {
+                ControlCenterFilterToolbar(
+                    activeProviders: canvasState.scopeFlags.activeProviders,
+                    provider: Binding(
+                        get: { canvasState.filter.provider },
+                        set: { viewModel.filter.provider = $0 }
+                    ),
+                    days: Binding(
+                        get: { canvasState.filter.days },
+                        set: { viewModel.filter.days = $0 }
+                    )
+                )
+                if let error = canvasState.error {
+                    ControlCenterErrorBanner(message: error)
+                }
+                if canvasState.dashboardFilter == canvasState.filter {
+                    bentoSummarySection
+                    UsageDailyChart(days: canvasState.dashboard.days, accentColor: activeChartAccent)
+                        .equatable()
+                        .padding(16)
+                        .usageCenterCard()
+                    UsageBreakdownView(
+                        groups: canvasState.dashboard.groups,
+                        grouping: Binding(
+                            get: { canvasState.filter.grouping },
+                            set: { viewModel.filter.grouping = $0 }
+                        )
+                    )
+                    .padding(16)
+                    .usageCenterCard()
+                    valuationSections
+                    UsageQuotaSectionCard(viewModel: viewModel, filter: canvasState.filter)
+                    recentActivityCard
+                } else if canvasState.error == nil {
+                    ProgressView("正在汇总统计数据…")
+                        .frame(maxWidth: .infinity, minHeight: 220)
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 18)
+        }
+    }
 
     private var bentoSummarySection: some View {
-        let metrics = viewModel.dashboard.totals
+        let metrics = canvasState.dashboard.totals
         let cachedTotal = metrics.cacheRead + metrics.cacheWrite
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
@@ -422,7 +780,7 @@ struct UsageCenterView: View {
                 ControlCenterBentoMetricCard(
                     title: "对话总轮次",
                     value: metrics.turns.formatted(.number.notation(.compactName)),
-                    detail: viewModel.dashboard.longestTurnMs.map { "最长单轮 \($0 / 1000)s" } ?? "自动剔除重复事件",
+                    detail: canvasState.dashboard.longestTurnMs.map { "最长单轮 \($0 / 1000)s" } ?? "自动剔除重复事件",
                     symbol: "arrow.triangle.2.circlepath.circle.fill",
                     tint: Color(hex: 0x8B5CF6)
                 )
@@ -434,21 +792,26 @@ struct UsageCenterView: View {
                     tint: Color(hex: 0xF59E0B)
                 )
             }
+            .fixedSize(horizontal: false, vertical: true)
             secondaryMetricsDrawer(metrics)
         }
     }
 
     private func secondaryMetricsDrawer(_ metrics: UsageMetrics) -> some View {
         UsageDisclosure(title: "展开详细 Token 构成与运行细分指标") {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 4), spacing: 14) {
-                secondaryMetricItem("输入 Token", metrics.input)
-                secondaryMetricItem("输出 Token", metrics.output)
-                secondaryMetricItem("缓存读取", metrics.cacheRead)
-                secondaryMetricItem("缓存写入", metrics.cacheWrite)
-                secondaryMetricItem("子智能体启动", metrics.subagents)
-                secondaryMetricItem("上下文压缩", metrics.compactions)
-                secondaryMetricItem("权限审批请求", metrics.permissions > 0 ? metrics.permissions : nil)
-                secondaryMetricItem("最长单轮秒数", viewModel.dashboard.longestTurnMs.map { $0 / 1000 })
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 14) {
+                GridRow {
+                    secondaryMetricItem("输入 Token", metrics.input)
+                    secondaryMetricItem("输出 Token", metrics.output)
+                    secondaryMetricItem("缓存读取", metrics.cacheRead)
+                    secondaryMetricItem("缓存写入", metrics.cacheWrite)
+                }
+                GridRow {
+                    secondaryMetricItem("子智能体启动", metrics.subagents)
+                    secondaryMetricItem("上下文压缩", metrics.compactions)
+                    secondaryMetricItem("权限审批请求", metrics.permissions > 0 ? metrics.permissions : nil)
+                    secondaryMetricItem("最长单轮秒数", canvasState.dashboard.longestTurnMs.map { $0 / 1000 })
+                }
             }
             .padding(.top, 10)
         }
@@ -467,144 +830,47 @@ struct UsageCenterView: View {
                 .monospacedDigit()
                 .foregroundStyle(.primary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
     private var valuationSections: some View {
-        if viewModel.filter.authentication.isEmpty || viewModel.filter.authentication == UsageAuthentication.oauth.rawValue {
-            let selected = viewModel.filter.provider
-            if selected.isEmpty || selected == "codex", showsCodexSubscription {
+        if canvasState.filter.authentication.isEmpty || canvasState.filter.authentication == UsageAuthentication.oauth.rawValue {
+            let selected = canvasState.filter.provider
+            if selected.isEmpty || selected == "codex", canvasState.scopeFlags.showsCodexSubscription {
                 UsageAnalyticsView(model: viewModel.analytics)
             }
-            if selected.isEmpty || selected == "claude", viewModel.isProviderEnabledInSelection(.claude) {
+            if selected.isEmpty || selected == "claude", canvasState.scopeFlags.showsClaudeValuation {
                 ProviderValuationView(
                     provider: "claude",
                     title: "Claude 订阅区间价值",
                     subtitle: "跨节点会话去重 · Claude 7d 额度锚定 · API 标准单价外推",
                     pricingURL: URL(string: viewModel.geminiPriceBook.claudeApiSource ?? "https://docs.anthropic.com/en/docs/about-claude/pricing")!,
-                    periods: viewModel.claudePeriods,
+                    periods: canvasState.claudePeriods,
                     priceBook: viewModel.geminiPriceBook,
-                    hasOfflineNodes: viewModel.hasOfflineClaudeNodes,
-                    isRefreshing: viewModel.isRefreshing,
+                    hasOfflineNodes: canvasState.scopeFlags.hasOfflineClaudeNodes,
+                    isRefreshing: canvasState.isRefreshing,
                     onRefresh: { viewModel.refresh() }
                 )
             }
-            if selected.isEmpty || selected == "gemini", viewModel.isProviderEnabledInSelection(.gemini) {
+            if selected.isEmpty || selected == "gemini", canvasState.scopeFlags.showsGeminiValuation {
                 ProviderValuationView(
                     provider: "gemini",
                     title: "Gemini 订阅区间价值",
                     subtitle: "当前登录 Google 账号隔离 · Gemini 7d 额度锚定 · API 标准单价外推",
                     pricingURL: URL(string: viewModel.geminiPriceBook.geminiApiSource ?? "https://ai.google.dev/gemini-api/docs/pricing")!,
-                    periods: viewModel.geminiPeriods,
+                    periods: canvasState.geminiPeriods,
                     priceBook: viewModel.geminiPriceBook,
-                    hasOfflineNodes: viewModel.hasOfflineGeminiNodes,
-                    isRefreshing: viewModel.isRefreshing,
+                    hasOfflineNodes: canvasState.scopeFlags.hasOfflineGeminiNodes,
+                    isRefreshing: canvasState.isRefreshing,
                     onRefresh: { viewModel.refresh() }
                 )
             }
         }
     }
 
-    // MARK: - 额度快照与最近任务
-
-    private var showsCodexSubscription: Bool {
-        if !viewModel.filter.sourceID.isEmpty {
-            return viewModel.dashboard.hasCodexOAuthUsage
-        }
-        return viewModel.effectiveSources.contains { $0.isEnabled && $0.includesCodex && $0.allowsCodexSubscriptionHistory }
-    }
-
-    private var quotaSectionCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button { isQuotaExpanded.toggle() } label: {
-                ControlCenterSectionHeader(
-                    title: "实时额度快照",
-                    subtitle: "优先采用最新带重置时间的记录, 跨机器同账号额度不相加",
-                    symbol: "gauge.with.dots.needle.33percent",
-                    tint: .teal
-                ) {
-                    Image(systemName: isQuotaExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 12)
-                }
-                .padding(16)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("实时额度快照")
-            .accessibilityValue(isQuotaExpanded ? "已展开" : "已收起")
-            if isQuotaExpanded {
-                quotaGrid
-                    .padding([.horizontal, .bottom], 16)
-                    .transition(.identity)
-            }
-        }
-        .clipped()
-        .animation(.codexStatus, value: isQuotaExpanded)
-        .usageCenterCard()
-    }
-
-    @ViewBuilder private var quotaGrid: some View {
-        let entries = visibleQuotas
-        if entries.isEmpty {
-            Text("当前筛选范围内暂无额度观测记录")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-        } else {
-            let names = UsageQuotaTile.windowNames(for: entries.map(\.quota))
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible())], spacing: 10) {
-                ForEach(entries) { entry in
-                    UsageQuotaTile(
-                        providerTitle: groupName(entry.quota.provider),
-                        sourceName: entry.source.name,
-                        quota: entry.quota,
-                        windowNames: names,
-                        isPrimary: entries.first { $0.quota.provider == entry.quota.provider }?.id == entry.id
-                    )
-                }
-            }
-        }
-    }
-
-    private var visibleQuotas: [QuotaEntry] {
-        var entries: [QuotaEntry] = []
-        for source in viewModel.effectiveSources where source.isEnabled {
-            guard viewModel.filter.sourceID.isEmpty || viewModel.filter.sourceID == source.id else { continue }
-            for quota in viewModel.statuses[source.id]?.quotas ?? [] {
-                guard viewModel.filter.provider.isEmpty || viewModel.filter.provider == quota.provider else { continue }
-                if source.includesProvider(quota.provider) {
-                    entries.append(QuotaEntry(source: source, quota: quota))
-                }
-            }
-        }
-        let now = Date().timeIntervalSince1970
-        let newest = Dictionary(grouping: entries, by: { $0.quota.provider }).mapValues {
-            $0.max { $1.quota.isPreferred(over: $0.quota, at: now) }?.id
-        }
-        return entries.sorted { lhs, rhs in
-            let lhsLatest = newest[lhs.quota.provider] == lhs.id
-            let rhsLatest = newest[rhs.quota.provider] == rhs.id
-            if lhsLatest != rhsLatest {
-                return lhsLatest
-            }
-            if lhs.quota.observedAt != rhs.quota.observedAt {
-                return lhs.quota.observedAt > rhs.quota.observedAt
-            }
-            return lhs.id < rhs.id
-        }
-    }
-
-    private struct QuotaEntry: Identifiable {
-        let source: UsageSource
-        let quota: UsageQuotaObservation
-        var id: String {
-            source.id + ":" + quota.provider
-        }
-    }
-
     private var recentActivityCard: some View {
-        let items = Array(viewModel.dashboard.activities.prefix(10))
+        let items = Array(canvasState.dashboard.activities.prefix(10))
         return UsageDisclosure(title: "最近记录的任务动态 (\(items.count))") {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(items) { task in
@@ -627,7 +893,7 @@ struct UsageCenterView: View {
         let stateInfo = activityStateInfo(task)
         return HStack(spacing: 10) {
             Circle().fill(accent).frame(width: 7, height: 7)
-            Text(groupName(task.provider))
+            Text(controlCenterGroupName(task.provider))
                 .font(.system(size: 11.5, weight: .semibold))
                 .frame(width: 88, alignment: .leading)
             Text(task.project)
@@ -661,17 +927,126 @@ struct UsageCenterView: View {
         default: ("状态未知", .secondary)
         }
     }
+}
 
-    private func groupName(_ name: String) -> String {
-        switch name {
-        case "codex": "Codex"
-        case "claude": "Claude Code"
-        case "gemini": "Gemini (agy)"
-        case "oauth": "OAuth"
-        case "api": "API"
-        case "unknown", "": "未知"
-        default: name
+// MARK: - 实时额度快照 (仅展开时订阅实时状态)
+
+private struct UsageQuotaSectionCard: View {
+    let viewModel: UsageCenterViewModel
+    let filter: UsageFilter
+    @State private var isQuotaExpanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { isQuotaExpanded.toggle() } label: {
+                ControlCenterSectionHeader(
+                    title: "实时额度快照",
+                    subtitle: "优先采用最新带重置时间的记录, 跨机器同账号额度不相加",
+                    symbol: "gauge.with.dots.needle.33percent",
+                    tint: .teal
+                ) {
+                    Image(systemName: isQuotaExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                }
+                .padding(16)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("实时额度快照")
+            .accessibilityValue(isQuotaExpanded ? "已展开" : "已收起")
+            if isQuotaExpanded {
+                UsageQuotaGridObserver(viewModel: viewModel, filter: filter)
+                    .padding([.horizontal, .bottom], 16)
+            }
         }
+        .usageCenterCard()
+    }
+}
+
+private struct UsageQuotaGridObserver: View {
+    @ObservedObject var viewModel: UsageCenterViewModel
+    let filter: UsageFilter
+
+    private struct QuotaEntry: Identifiable {
+        let source: UsageSource
+        let quota: UsageQuotaObservation
+        var id: String {
+            source.id + ":" + quota.provider
+        }
+    }
+
+    private var visibleQuotas: [QuotaEntry] {
+        var entries: [QuotaEntry] = []
+        for source in viewModel.effectiveSources where source.isEnabled {
+            guard filter.sourceID.isEmpty || filter.sourceID == source.id else { continue }
+            for quota in viewModel.statuses[source.id]?.quotas ?? [] {
+                guard filter.provider.isEmpty || filter.provider == quota.provider else { continue }
+                if source.includesProvider(quota.provider) {
+                    entries.append(QuotaEntry(source: source, quota: quota))
+                }
+            }
+        }
+        let now = Date().timeIntervalSince1970
+        let newest = Dictionary(grouping: entries, by: { $0.quota.provider }).mapValues {
+            $0.max { $1.quota.isPreferred(over: $0.quota, at: now) }?.id
+        }
+        return entries.sorted { lhs, rhs in
+            let lhsLatest = newest[lhs.quota.provider] == lhs.id
+            let rhsLatest = newest[rhs.quota.provider] == rhs.id
+            if lhsLatest != rhsLatest {
+                return lhsLatest
+            }
+            if lhs.quota.observedAt != rhs.quota.observedAt {
+                return lhs.quota.observedAt > rhs.quota.observedAt
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    var body: some View {
+        let entries = visibleQuotas
+        if entries.isEmpty {
+            Text("当前筛选范围内暂无额度观测记录")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        } else {
+            let names = UsageQuotaTile.windowNames(for: entries.map(\.quota))
+            let rows = stride(from: 0, to: entries.count, by: 2).map { index in
+                Array(entries[index ..< min(index + 2, entries.count)])
+            }
+            VStack(spacing: 10) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, pair in
+                    HStack(spacing: 10) {
+                        ForEach(pair) { entry in
+                            UsageQuotaTile(
+                                providerTitle: controlCenterGroupName(entry.quota.provider),
+                                sourceName: entry.source.name,
+                                quota: entry.quota,
+                                windowNames: names,
+                                isPrimary: entries.first { $0.quota.provider == entry.quota.provider }?.id == entry.id
+                            )
+                        }
+                        if pair.count == 1 {
+                            Color.clear.frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private func controlCenterGroupName(_ name: String) -> String {
+    switch name {
+    case "codex": "Codex"
+    case "claude": "Claude Code"
+    case "gemini": "Gemini (agy)"
+    case "oauth": "OAuth"
+    case "api": "API"
+    case "unknown", "": "未知"
+    default: name
     }
 }
 
@@ -727,17 +1102,13 @@ struct UsageQuotaTile: View {
             if let window {
                 let expired = window.resetsAt.map { $0 <= Date().timeIntervalSince1970 } ?? false
                 let remaining = max(0, min(100, Int((100 - window.usedPercent).rounded())))
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.08))
-                        if !expired {
-                            Capsule()
-                                .fill(remaining <= 15 ? Color.red : remaining <= 35 ? Color.orange : accent)
-                                .frame(width: geo.size.width * Double(remaining) / 100)
-                        }
-                    }
-                }
-                .frame(height: 5)
+                let barColor = remaining <= 15 ? Color.red : remaining <= 35 ? Color.orange : accent
+                ControlCenterProportionalBar(
+                    segments: expired ? [] : [.init(fraction: Double(remaining) / 100.0, color: barColor)],
+                    trackColor: Color.primary.opacity(0.08),
+                    height: 5,
+                    segmentGap: 0
+                )
                 Text(expired ? "待刷新" : "剩 \(remaining)%")
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(expired ? .secondary : .primary)
@@ -814,13 +1185,16 @@ private struct SidebarNavRow: View {
 }
 
 private struct SidebarDeviceRow: View {
-    let source: UsageSource
-    let status: UsageSourceStatus?
+    let device: SidebarDeviceSnapshot
     let isSelected: Bool
     let canEdit: Bool
     let onSelect: () -> Void
     let onConfigure: () -> Void
     @State private var isHovered = false
+
+    private var source: UsageSource {
+        device.source
+    }
 
     private var iconName: String {
         switch source.transport {
@@ -834,7 +1208,7 @@ private struct SidebarDeviceRow: View {
         if !source.isEnabled {
             return .secondary.opacity(0.5)
         }
-        if status?.error != nil {
+        if device.errorText != nil {
             return .orange
         }
         if source.transport == .local {
@@ -843,14 +1217,14 @@ private struct SidebarDeviceRow: View {
         if source.transport == .probe {
             return source.isOnline ? .green : .orange
         }
-        return status?.lastSuccess != nil ? .green : .secondary
+        return device.hasLastSuccess ? .green : .secondary
     }
 
     private var subtitleText: String {
         if !source.isEnabled {
             return "已停用"
         }
-        if let err = status?.error, !err.isEmpty {
+        if let err = device.errorText, !err.isEmpty {
             return err
         }
         if source.transport == .local {
@@ -860,8 +1234,8 @@ private struct SidebarDeviceRow: View {
             let plat = source.platformName.isEmpty ? "" : " · \(source.platformName)"
             return (source.isOnline ? "探针在线" : "离线待连") + plat
         }
-        if let last = status?.lastSuccess {
-            return "更新于 " + last.formatted(date: .omitted, time: .shortened)
+        if let lastTime = device.lastSuccessTimeText {
+            return "更新于 " + lastTime
         }
         return "等待首次同步"
     }
@@ -888,7 +1262,7 @@ private struct SidebarDeviceRow: View {
                             .lineLimit(1)
                         Text(subtitleText)
                             .font(.system(size: 10.5))
-                            .foregroundStyle(status?.error != nil ? Color.orange : .secondary)
+                            .foregroundStyle(device.errorText != nil ? Color.orange : .secondary)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 0)

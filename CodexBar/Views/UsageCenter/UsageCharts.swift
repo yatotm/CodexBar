@@ -1,8 +1,8 @@
 import Charts
 import SwiftUI
 
-struct UsageDailyChart: View {
-    private struct Point: Identifiable {
+struct UsageDailyChart: View, Equatable {
+    private struct Point: Identifiable, Equatable {
         let date: Date
         let day: UsageDay
         var id: String {
@@ -10,20 +10,30 @@ struct UsageDailyChart: View {
         }
     }
 
+    private let days: [UsageDay]
     private let points: [Point]
-    var accentColor: Color = ControlCenterPalette.codex
+    private let pointsByID: [String: Point]
+    let accentColor: Color
     @State private var hovered: String?
     @State private var pinned: String?
+    @Environment(\.controlCenterScrollState) private var scrollState
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.days == rhs.days && lhs.accentColor == rhs.accentColor
+    }
 
     init(days: [UsageDay], accentColor: Color = ControlCenterPalette.codex) {
+        self.days = days
         self.accentColor = accentColor
-        points = days.compactMap { day in
+        let built = days.compactMap { day in
             CodexDateFormat.dayDate(from: day.day).map { Point(date: $0, day: day) }
         }
+        points = built
+        pointsByID = Dictionary(uniqueKeysWithValues: built.map { ($0.id, $0) })
     }
 
     private var selected: Point? {
-        points.first { $0.id == (hovered ?? pinned) }
+        (hovered ?? pinned).flatMap { pointsByID[$0] }
     }
 
     var body: some View {
@@ -86,9 +96,17 @@ struct UsageDailyChart: View {
             GeometryReader { geometry in
                 Rectangle().fill(.clear).contentShape(Rectangle())
                     .onContinuousHover { phase in
+                        guard scrollState?.isLiveScrolling != true else { return }
                         switch phase {
-                        case let .active(point): hovered = day(at: point, proxy: proxy, geometry: geometry)
-                        case .ended: hovered = nil
+                        case let .active(point):
+                            let next = day(at: point, proxy: proxy, geometry: geometry)
+                            if hovered != next {
+                                hovered = next
+                            }
+                        case .ended:
+                            if hovered != nil {
+                                hovered = nil
+                            }
                         }
                     }
                     .onTapGesture { point in
@@ -156,28 +174,18 @@ struct UsageTokenBar: View {
     ]
 
     var body: some View {
+        let denom = Double(max(1, maximum))
         let parts = [
             max(0, metrics.tokens - metrics.output - metrics.cacheRead - metrics.cacheWrite),
             metrics.output,
             metrics.cacheRead,
             metrics.cacheWrite
         ]
-        GeometryReader { geometry in
-            HStack(spacing: 1) {
-                ForEach(Array(parts.enumerated()), id: \.offset) { index, count in
-                    if count > 0 {
-                        Rectangle()
-                            .fill(Self.colors[index])
-                            .frame(width: max(2, geometry.size.width * Double(count) / Double(max(1, maximum))))
-                    }
-                }
-            }
-            .clipShape(Capsule())
+        let segments = parts.enumerated().compactMap { index, count -> ControlCenterProportionalBar.Segment? in
+            guard count > 0 else { return nil }
+            return ControlCenterProportionalBar.Segment(fraction: Double(count) / denom, color: Self.colors[index])
         }
-        .frame(height: 8)
-        .background(.primary.opacity(0.05), in: Capsule())
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+        ControlCenterProportionalBar(segments: segments, trackColor: .primary.opacity(0.05), height: 8, segmentGap: 1)
     }
 }
 
@@ -230,6 +238,9 @@ private struct UsageBreakdownRow: View {
 struct UsageBreakdownView: View {
     let groups: [UsageGroup]
     @Binding var grouping: UsageGrouping
+    @State private var showAllRows = false
+
+    private static let collapsedLimit = 12
 
     private var groupingOptions: [ControlCenterPillOption<UsageGrouping>] {
         UsageGrouping.allCases.map { ControlCenterPillOption(value: $0, title: $0.rawValue) }
@@ -239,6 +250,7 @@ struct UsageBreakdownView: View {
         let activeGroups = groups.filter { $0.metrics.tokens > 0 }
         let maximum = activeGroups.map(\.metrics.tokens).max() ?? 1
         let totalSum = activeGroups.reduce(Int64(0)) { $0 + $1.metrics.tokens }
+        let visibleGroups = showAllRows ? activeGroups : Array(activeGroups.prefix(Self.collapsedLimit))
         VStack(alignment: .leading, spacing: 14) {
             ControlCenterSectionHeader(
                 title: "结构与用量分布",
@@ -255,8 +267,8 @@ struct UsageBreakdownView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
             } else {
-                LazyVStack(spacing: 2) {
-                    ForEach(activeGroups) { group in
+                VStack(spacing: 2) {
+                    ForEach(visibleGroups) { group in
                         UsageBreakdownRow(
                             title: displayName(group.name),
                             metrics: group.metrics,
@@ -265,7 +277,20 @@ struct UsageBreakdownView: View {
                         )
                     }
                 }
+                if activeGroups.count > Self.collapsedLimit {
+                    Button(showAllRows ? "收起至前 \(Self.collapsedLimit) 项" : "展开其余 \(activeGroups.count - Self.collapsedLimit) 项") {
+                        showAllRows.toggle()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 2)
+                }
             }
+        }
+        .onChange(of: grouping) {
+            showAllRows = false
         }
     }
 

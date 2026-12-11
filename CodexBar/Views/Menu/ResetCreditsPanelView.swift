@@ -13,7 +13,7 @@ struct ResetCreditsPanelView: View {
             if groups.isEmpty {
                 emptyMessage
             } else {
-                ScrollView(.vertical) {
+                ControlCenterScrollView(drawsBackground: false, showsVerticalScroller: false) {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                             row(for: group)
@@ -26,7 +26,6 @@ struct ResetCreditsPanelView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
-                .scrollIndicators(.never)
             }
         }
         .padding(.horizontal, Metrics.horizontalPadding)

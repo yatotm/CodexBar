@@ -157,11 +157,8 @@ private struct ProviderPeriodCard<Content: View>: View {
                     .usageCenterInset(cornerRadius: 10)
                     .padding(.top, 6)
                     .padding(.bottom, 6)
-                    .transition(.identity)
             }
         }
-        .clipped()
-        .animation(.codexStatus, value: isExpanded)
     }
 
     private var rowContent: some View {
@@ -176,15 +173,13 @@ private struct ProviderPeriodCard<Content: View>: View {
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 7) {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.08))
-                        Capsule()
-                            .fill(accent.opacity(0.85))
-                            .frame(width: geo.size.width * (clamped / 100.0))
-                    }
-                }
-                .frame(width: 48, height: 5)
+                ControlCenterProportionalBar(
+                    segments: [.init(fraction: clamped / 100.0, color: accent.opacity(0.85))],
+                    trackColor: Color.primary.opacity(0.08),
+                    height: 5,
+                    segmentGap: 0
+                )
+                .frame(width: 48)
                 Text(period.usedPercent.map { $0.formatted(.number.precision(.fractionLength(0))) + "%" } ?? "—")
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)

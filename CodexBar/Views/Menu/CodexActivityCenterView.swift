@@ -101,7 +101,7 @@ struct CodexActivityCenterView: View {
 
             LiquidGlassDivider()
 
-            ScrollView(.vertical) {
+            ControlCenterScrollView(drawsBackground: false, showsVerticalScroller: false) {
                 VStack(alignment: .leading, spacing: Metrics.sectionSpacing) {
                     if !activityPresentation.snapshot.waitingTasks.isEmpty {
                         taskSection(
@@ -158,7 +158,6 @@ struct CodexActivityCenterView: View {
                 .padding(.horizontal, Metrics.horizontalPadding)
                 .padding(.vertical, Metrics.verticalPadding)
             }
-            .scrollIndicators(.never)
         }
     }
 

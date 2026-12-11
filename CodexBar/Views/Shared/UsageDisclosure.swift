@@ -59,10 +59,8 @@ struct UsageDisclosure<Content: View>: View {
             .buttonStyle(.plain)
             .accessibilityValue(isExpanded ? "已展开" : "已收起")
             if isExpanded {
-                content().padding(.top, 8).transition(.identity)
+                content().padding(.top, 8)
             }
         }
-        .clipped()
-        .animation(.codexStatus, value: isExpanded)
     }
 }

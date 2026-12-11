@@ -6,6 +6,7 @@ import SwiftUI
 struct AppSettingsView: View {
     @EnvironmentObject private var statusViewModel: CodexStatusViewModel
     @EnvironmentObject private var appUpdater: AppUpdater
+    @EnvironmentObject private var animationState: SettingsWindowAnimationState
     @StateObject private var loginItemSettings = LoginItemSettings()
     @StateObject private var appearanceSettings = AppearanceSettings()
     @StateObject private var codexVersions = CodexCLIVersionViewModel()
@@ -41,27 +42,29 @@ struct AppSettingsView: View {
                 .padding(.top, Metrics.padding)
                 .padding(.bottom, Metrics.tabContentSpacing)
 
-            ScrollView(.vertical) {
+            ControlCenterScrollView(drawsBackground: false, scrollResetKey: selectedTab) {
                 selectedSettingsPage
                     .frame(maxWidth: .infinity, alignment: .top)
-                    .background {
-                        GeometryReader { proxy in
-                            Color.clear.preference(
-                                key: SettingsPageHeightPreferenceKey.self,
-                                value: proxy.size.height
-                            )
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { pageHeight in
+                        guard pageHeight.isFinite, pageHeight > 0 else {
+                            return
                         }
+                        onContentHeightChanged(pageHeight + Metrics.windowChromeHeight)
                     }
                     .padding(.horizontal, Metrics.padding)
                     .padding(.bottom, Metrics.padding)
+                    .scaleEffect(
+                        isTabContentSettled ? 1 : Metrics.tabContentInitialScale,
+                        anchor: .top
+                    )
+                    .offset(y: isTabContentSettled ? 0 : Metrics.tabContentInitialOffset)
+                    .font(SettingsRowMetrics.bodyFont)
+                    .environmentObject(statusViewModel)
+                    .environmentObject(appUpdater)
+                    .environmentObject(animationState)
             }
-            .id(selectedTab)
-            .scrollIndicators(.automatic)
-            .scaleEffect(
-                isTabContentSettled ? 1 : Metrics.tabContentInitialScale,
-                anchor: .top
-            )
-            .offset(y: isTabContentSettled ? 0 : Metrics.tabContentInitialOffset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .font(SettingsRowMetrics.bodyFont)
@@ -117,12 +120,8 @@ struct AppSettingsView: View {
                 isTabContentSettled = true
             }
         }
-        .onPreferenceChange(SettingsPageHeightPreferenceKey.self) { pageHeight in
-            guard pageHeight.isFinite, pageHeight > 0 else {
-                return
-            }
-
-            onContentHeightChanged(pageHeight + Metrics.windowChromeHeight)
+        .sheet(isPresented: $showsLicenses) {
+            OpenSourceLicensesView()
         }
         .alert(
             LocalizedStringResource("workflow.rebuild.confirmation.title", defaultValue: "\(selectedRebuildDateKeys.count, specifier: "%lld")"),
@@ -335,7 +334,6 @@ private extension AppSettingsView {
                     }.contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .sheet(isPresented: $showsLicenses) { OpenSourceLicensesView() }
             }
             .padding(Metrics.panelPadding)
             .liquidGlassSurface(cornerRadius: Metrics.panelCornerRadius)
@@ -1401,14 +1399,6 @@ private enum SettingsTab: CaseIterable, Identifiable {
         case .about:
             "info.circle"
         }
-    }
-}
-
-private struct SettingsPageHeightPreferenceKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
     }
 }
 

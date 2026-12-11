@@ -1,29 +1,185 @@
+import Combine
 import SwiftUI
 
+private struct DeploymentNodeSnapshot: Identifiable, Equatable {
+    let source: UsageSource
+    let metaSummary: String
+    let errorText: String?
+    let warnings: [String]
+
+    var id: String {
+        source.id
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.source.id == rhs.source.id
+            && lhs.source.name == rhs.source.name
+            && lhs.source.transport == rhs.source.transport
+            && lhs.source.isEnabled == rhs.source.isEnabled
+            && lhs.source.includesCodex == rhs.source.includesCodex
+            && lhs.source.includesClaude == rhs.source.includesClaude
+            && lhs.source.includesGemini == rhs.source.includesGemini
+            && lhs.source.bridgeStatusLine == rhs.source.bridgeStatusLine
+            && lhs.source.isOnline == rhs.source.isOnline
+            && lhs.source.additionalDirectories == rhs.source.additionalDirectories
+            && lhs.metaSummary == rhs.metaSummary
+            && lhs.errorText == rhs.errorText
+            && lhs.warnings == rhs.warnings
+    }
+
+    static func make(source: UsageSource, status: UsageSourceStatus?) -> Self {
+        var parts: [String] = []
+        if !source.platformName.isEmpty {
+            parts.append(source.platformName)
+        }
+        if !source.probeVersion.isEmpty {
+            parts.append("探针 v" + source.probeVersion)
+        }
+        if !source.detectedProviders.isEmpty {
+            parts.append("已安装 " + source.detectedProviders.joined(separator: " / "))
+        }
+        if let seen = source.lastSeenAt {
+            parts.append("最近心跳 " + Date(timeIntervalSince1970: seen).formatted(date: .abbreviated, time: .shortened))
+        } else if let last = status?.lastSuccess {
+            parts.append("同步于 " + last.formatted(date: .abbreviated, time: .shortened))
+        }
+        let summary = parts.isEmpty
+            ? (source.transport == .local ? "本机原生目录与状态栏无感桥接" : "等待首次探针上报")
+            : parts.joined(separator: " · ")
+        return Self(
+            source: source,
+            metaSummary: summary,
+            errorText: status?.error,
+            warnings: status?.warnings ?? []
+        )
+    }
+}
+
+/// 隔离节点与部署页的订阅范围, 过滤高频轮询与秒级心跳时间戳抖动, 保持 120Hz 滚动
+@MainActor
+private final class ControlCenterDeploymentState: ObservableObject {
+    @Published private(set) var topologyMode: ControlCenterTopologyMode
+    @Published private(set) var hubHealthy: Bool?
+    @Published private(set) var hubStatusText: String
+    @Published private(set) var error: String?
+    @Published private(set) var remoteHubURL: String
+    @Published private(set) var lanPort: Int
+    @Published private(set) var localGeminiQuotaProbeEnabled: Bool
+    @Published private(set) var localGeminiQuotaProbeFailed: Bool
+    @Published private(set) var nodes: [DeploymentNodeSnapshot]
+
+    private var cancellables = Set<AnyCancellable>()
+
+    init(viewModel: UsageCenterViewModel) {
+        topologyMode = viewModel.topologyMode
+        hubHealthy = viewModel.hubHealthy
+        hubStatusText = viewModel.hubStatusText
+        error = viewModel.error
+        remoteHubURL = viewModel.remoteHubURL
+        lanPort = viewModel.lanPort
+        localGeminiQuotaProbeEnabled = viewModel.localGeminiQuotaProbeEnabled
+        localGeminiQuotaProbeFailed = viewModel.localGeminiQuotaProbeFailed
+        nodes = Self.buildNodes(sources: viewModel.effectiveSources, statuses: viewModel.statuses)
+
+        viewModel.$topologyMode.removeDuplicates().dropFirst().sink { [weak self, weak viewModel] value in
+            guard let self, let viewModel else { return }
+            topologyMode = value
+            refreshNodes(from: viewModel)
+        }.store(in: &cancellables)
+
+        viewModel.$hubHealthy.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.hubHealthy = value
+        }.store(in: &cancellables)
+
+        viewModel.$hubStatusText.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.hubStatusText = value
+        }.store(in: &cancellables)
+
+        viewModel.$error.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.error = value
+        }.store(in: &cancellables)
+
+        viewModel.$remoteHubURL.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.remoteHubURL = value
+        }.store(in: &cancellables)
+
+        viewModel.$lanPort.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.lanPort = value
+        }.store(in: &cancellables)
+
+        viewModel.$localGeminiQuotaProbeEnabled.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.localGeminiQuotaProbeEnabled = value
+        }.store(in: &cancellables)
+
+        viewModel.$localGeminiQuotaProbeFailed.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.localGeminiQuotaProbeFailed = value
+        }.store(in: &cancellables)
+
+        viewModel.$sources.dropFirst().sink { [weak self, weak viewModel] _ in
+            guard let self, let viewModel else { return }
+            refreshNodes(from: viewModel)
+        }.store(in: &cancellables)
+
+        viewModel.$statuses.dropFirst().sink { [weak self, weak viewModel] _ in
+            guard let self, let viewModel else { return }
+            refreshNodes(from: viewModel)
+        }.store(in: &cancellables)
+    }
+
+    private func refreshNodes(from viewModel: UsageCenterViewModel) {
+        let next = Self.buildNodes(sources: viewModel.effectiveSources, statuses: viewModel.statuses)
+        if nodes != next {
+            nodes = next
+        }
+    }
+
+    private static func buildNodes(
+        sources: [UsageSource],
+        statuses: [String: UsageSourceStatus]
+    ) -> [DeploymentNodeSnapshot] {
+        sources.map { DeploymentNodeSnapshot.make(source: $0, status: statuses[$0.id]) }
+    }
+}
+
 struct ControlCenterDeploymentView: View {
-    @ObservedObject var viewModel: UsageCenterViewModel
+    let viewModel: UsageCenterViewModel
     @Binding var editingSource: UsageSource?
     @Binding var deletingSource: UsageSource?
     @Binding var showAddProbeSheet: Bool
 
+    @StateObject private var state: ControlCenterDeploymentState
     @State private var hubURLDraft = ""
     @State private var readTokenDraft = ""
     @State private var lanPortDraft = "18765"
     @State private var hasSavedToken = false
     @State private var isSavingHub = false
+    @State private var localIPv4Addresses: [String] = []
     @State private var editingProbe: UsageSource?
     @State private var previewCommandTitle = ""
     @State private var previewCommandText: String?
     @State private var copiedBadgeID: String?
 
+    init(
+        viewModel: UsageCenterViewModel,
+        editingSource: Binding<UsageSource?>,
+        deletingSource: Binding<UsageSource?>,
+        showAddProbeSheet: Binding<Bool>
+    ) {
+        self.viewModel = viewModel
+        _editingSource = editingSource
+        _deletingSource = deletingSource
+        _showAddProbeSheet = showAddProbeSheet
+        _state = StateObject(wrappedValue: ControlCenterDeploymentState(viewModel: viewModel))
+    }
+
     var body: some View {
-        ScrollView {
+        ControlCenterScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if let error = viewModel.error {
+                if let error = state.error {
                     errorBanner(error)
                 }
                 topologySelectorCard
-                if viewModel.topologyMode != .localOnly {
+                if state.topologyMode != .localOnly {
                     topologyConfigCard
                 }
                 nodesSectionCard
@@ -31,9 +187,17 @@ struct ControlCenterDeploymentView: View {
             .padding(.horizontal, 22)
             .padding(.vertical, 18)
         }
-        .task { await syncDraftsFromModel() }
-        .onChange(of: viewModel.topologyMode) { _, _ in
+        .task {
+            await syncDraftsFromModel()
+            if state.topologyMode == .lanDirect {
+                localIPv4Addresses = HubCrypto.localIPv4Addresses()
+            }
+        }
+        .onChange(of: state.topologyMode) { _, mode in
             Task { await syncDraftsFromModel() }
+            if mode == .lanDirect, localIPv4Addresses.isEmpty {
+                localIPv4Addresses = HubCrypto.localIPv4Addresses()
+            }
         }
         .sheet(isPresented: $showAddProbeSheet) {
             ProbeInstallationSheet(viewModel: viewModel)
@@ -70,8 +234,8 @@ struct ControlCenterDeploymentView: View {
     }
 
     private func syncDraftsFromModel() async {
-        hubURLDraft = viewModel.remoteHubURL
-        lanPortDraft = String(viewModel.lanPort)
+        hubURLDraft = state.remoteHubURL
+        lanPortDraft = String(state.lanPort)
         hasSavedToken = await viewModel.hasSavedRemoteHubToken()
     }
 
@@ -83,7 +247,7 @@ struct ControlCenterDeploymentView: View {
                 symbol: "point.3.connected.trianglepath.dotted",
                 tint: .indigo
             ) {
-                ControlCenterStatusBadge(title: viewModel.hubStatusText, color: statusColor)
+                ControlCenterStatusBadge(title: state.hubStatusText, color: statusColor)
             }
             HStack(spacing: 12) {
                 ForEach(ControlCenterTopologyMode.allCases) { mode in
@@ -96,15 +260,15 @@ struct ControlCenterDeploymentView: View {
     }
 
     private var statusColor: Color {
-        if viewModel.topologyMode == .localOnly {
+        if state.topologyMode == .localOnly {
             return ControlCenterPalette.codex
         }
-        guard let healthy = viewModel.hubHealthy else { return .secondary }
+        guard let healthy = state.hubHealthy else { return .secondary }
         return healthy ? .green : .orange
     }
 
     private func topologyCardButton(_ mode: ControlCenterTopologyMode) -> some View {
-        let selected = viewModel.topologyMode == mode
+        let selected = state.topologyMode == mode
         return Button {
             withAnimation(.easeOut(duration: 0.15)) {
                 viewModel.topologyMode = mode
@@ -159,16 +323,15 @@ struct ControlCenterDeploymentView: View {
 
     @ViewBuilder
     private var topologyConfigCard: some View {
-        if viewModel.topologyMode == .lanDirect {
+        if state.topologyMode == .lanDirect {
             lanConfigSection
-        } else if viewModel.topologyMode == .remoteHub {
+        } else if state.topologyMode == .remoteHub {
             remoteHubConfigSection
         }
     }
 
     private var lanConfigSection: some View {
-        let addresses = HubCrypto.localIPv4Addresses()
-        return VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             ControlCenterSectionHeader(
                 title: "本机局域网 / 组网接收服务",
                 subtitle: "Mac 离线或休眠期间探针自动缓存至本地 SQLite, 唤醒后无损补齐增量",
@@ -189,8 +352,8 @@ struct ControlCenterDeploymentView: View {
                 .controlSize(.small)
                 .disabled(isSavingHub)
                 Spacer()
-                ForEach(addresses.prefix(3), id: \.self) { ip in
-                    let endpoint = "http://\(ip):\(viewModel.lanPort)"
+                ForEach(localIPv4Addresses.prefix(3), id: \.self) { ip in
+                    let endpoint = "http://\(ip):\(state.lanPort)"
                     Button {
                         copyText(endpoint, badgeID: "ip:" + ip)
                     } label: {
@@ -250,10 +413,10 @@ struct ControlCenterDeploymentView: View {
     private func saveHubConfig() async {
         isSavingHub = true
         defer { isSavingHub = false }
-        let parsedPort = Int(lanPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)) ?? viewModel.lanPort
+        let parsedPort = Int(lanPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)) ?? state.lanPort
         let safePort = (1024 ... 65535).contains(parsedPort) ? parsedPort : 18765
         if await viewModel.saveHubSettings(
-            mode: viewModel.topologyMode,
+            mode: state.topologyMode,
             hubURL: hubURLDraft,
             readToken: readTokenDraft,
             port: safePort
@@ -271,7 +434,7 @@ struct ControlCenterDeploymentView: View {
                 symbol: "cpu.fill",
                 tint: .green
             ) {
-                if viewModel.topologyMode != .localOnly {
+                if state.topologyMode != .localOnly {
                     Menu {
                         Button("添加探针节点…") { showAddProbeSheet = true }
                         Divider()
@@ -288,10 +451,13 @@ struct ControlCenterDeploymentView: View {
                 }
             }
             VStack(spacing: 10) {
-                ForEach(viewModel.effectiveSources) { source in
+                ForEach(state.nodes) { node in
+                    let source = node.source
                     NodeConsoleRowView(
                         viewModel: viewModel,
-                        source: source,
+                        node: node,
+                        localGeminiQuotaProbeEnabled: state.localGeminiQuotaProbeEnabled,
+                        localGeminiQuotaProbeFailed: state.localGeminiQuotaProbeFailed,
                         copiedBadgeID: copiedBadgeID,
                         onCopyCommand: { copyInstallCommand(for: source) },
                         onPreviewCommand: { previewInstallCommand(for: source, rotate: false) },
@@ -354,8 +520,10 @@ struct ControlCenterDeploymentView: View {
 // MARK: - 节点控制卡片与渠道胶囊开关
 
 private struct NodeConsoleRowView: View {
-    @ObservedObject var viewModel: UsageCenterViewModel
-    let source: UsageSource
+    let viewModel: UsageCenterViewModel
+    let node: DeploymentNodeSnapshot
+    let localGeminiQuotaProbeEnabled: Bool
+    let localGeminiQuotaProbeFailed: Bool
     let copiedBadgeID: String?
     let onCopyCommand: () -> Void
     let onPreviewCommand: () -> Void
@@ -363,8 +531,8 @@ private struct NodeConsoleRowView: View {
     let onEditDirectories: () -> Void
     let onDelete: () -> Void
 
-    private var status: UsageSourceStatus? {
-        viewModel.statuses[source.id]
+    private var source: UsageSource {
+        node.source
     }
 
     var body: some View {
@@ -373,17 +541,17 @@ private struct NodeConsoleRowView: View {
             Divider().opacity(0.45)
             channelPillBar
             if source.id == "local", source.transport == .local, source.isEnabled, source.includesGemini,
-               viewModel.localGeminiQuotaProbeEnabled, viewModel.localGeminiQuotaProbeFailed {
+               localGeminiQuotaProbeEnabled, localGeminiQuotaProbeFailed {
                 Label("本机 Gemini 额度查询暂不可用, 15 分钟后重试", systemImage: "exclamationmark.circle")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
-            if let error = status?.error {
+            if let error = node.errorText {
                 Label(error, systemImage: "exclamationmark.circle")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.orange)
             }
-            ForEach(status?.warnings ?? [], id: \.self) { warning in
+            ForEach(node.warnings, id: \.self) { warning in
                 Text(warning).font(.system(size: 11.5)).foregroundStyle(.orange)
             }
         }
@@ -413,7 +581,7 @@ private struct NodeConsoleRowView: View {
                         .background(Color.primary.opacity(0.055), in: Capsule())
                     onlineBadge
                 }
-                Text(metaSummary)
+                Text(node.metaSummary)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -445,25 +613,6 @@ private struct NodeConsoleRowView: View {
         } else {
             ControlCenterStatusBadge(title: source.transport.rawValue.uppercased(), color: ControlCenterPalette.codex)
         }
-    }
-
-    private var metaSummary: String {
-        var parts: [String] = []
-        if !source.platformName.isEmpty {
-            parts.append(source.platformName)
-        }
-        if !source.probeVersion.isEmpty {
-            parts.append("探针 v" + source.probeVersion)
-        }
-        if !source.detectedProviders.isEmpty {
-            parts.append("已安装 " + source.detectedProviders.joined(separator: " / "))
-        }
-        if let seen = source.lastSeenAt {
-            parts.append("最近心跳 " + Date(timeIntervalSince1970: seen).formatted(date: .abbreviated, time: .shortened))
-        } else if let last = status?.lastSuccess {
-            parts.append("同步于 " + last.formatted(date: .abbreviated, time: .shortened))
-        }
-        return parts.isEmpty ? (source.transport == .local ? "本机原生目录与状态栏无感桥接" : "等待首次探针上报") : parts.joined(separator: " · ")
     }
 
     private var actionControls: some View {
@@ -554,13 +703,13 @@ private struct NodeConsoleRowView: View {
                 ChannelToggleChip(
                     label: "额外主动探测",
                     tint: ControlCenterPalette.gemini,
-                    isOn: viewModel.localGeminiQuotaProbeEnabled,
+                    isOn: localGeminiQuotaProbeEnabled,
                     isDisabled: !source.isEnabled || !source.includesGemini
                 ) {
                     viewModel.localGeminiQuotaProbeEnabled.toggle()
                 }
                 .accessibilityLabel("额外主动探测")
-                .accessibilityValue(viewModel.localGeminiQuotaProbeEnabled ? "已开启" : "已关闭")
+                .accessibilityValue(localGeminiQuotaProbeEnabled ? "已开启" : "已关闭")
                 .help("每 15 分钟通过本机 agy /usage 查询 Gemini 额度, 休眠时暂停")
             }
             if source.transport == .local || source.transport == .probe {
@@ -678,7 +827,7 @@ private struct HubBootstrapGuideView: View {
 }
 
 private struct ProbeInstallationSheet: View {
-    @ObservedObject var viewModel: UsageCenterViewModel
+    let viewModel: UsageCenterViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var source: UsageSource
     @State private var directoryDraft: UsageDirectoryDraft
@@ -704,32 +853,53 @@ private struct ProbeInstallationSheet: View {
 
     private var form: some View {
         let directoryError = UsageDataDirectory.validationError(for: directoryDraft.directories)
-        return VStack(alignment: .leading, spacing: 16) {
+        return VStack(alignment: .leading, spacing: 14) {
             ControlCenterSectionHeader(
                 title: isNew ? "添加外部探针节点" : source.name + " · 采集目录",
                 subtitle: isNew ? "生成独立单写密钥与一键安装命令, 无需配置 SSH 入站权限" : "路径在目标机器解析",
                 symbol: "antenna.radiowaves.left.and.right",
                 tint: .accentColor
             )
-            Form {
-                if isNew {
-                    TextField("显示名称", text: $source.name, prompt: Text("节点名称"))
-                        .onChange(of: source.name) { previous, name in
-                            if source.id.isEmpty || source.id == sanitizedID(from: previous) {
-                                source.id = sanitizedID(from: name)
+            ControlCenterScrollView(drawsBackground: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if isNew {
+                        ControlCenterFormGroup("节点信息") {
+                            ControlCenterFormRow(label: "显示名称", labelWidth: 110) {
+                                TextField("", text: $source.name, prompt: Text("节点名称"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .onChange(of: source.name) { previous, name in
+                                        if source.id.isEmpty || source.id == sanitizedID(from: previous) {
+                                            source.id = sanitizedID(from: name)
+                                        }
+                                    }
+                            }
+                            Divider().opacity(0.45)
+                            ControlCenterFormRow(label: "节点唯一标识", labelWidth: 110) {
+                                TextField("", text: $source.id, prompt: Text("字母, 数字, 点, - 或 _"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
                             }
                         }
-                    TextField("节点唯一标识", text: $source.id, prompt: Text("字母, 数字, 点, - 或 _"))
-                    Section("初始监控渠道 (后续可在控制台随时远程切换)") {
-                        Toggle("采集 Codex", isOn: $source.includesCodex)
-                        Toggle("采集 Claude Code", isOn: $source.includesClaude)
-                        Toggle("采集 Gemini (agy)", isOn: $source.includesGemini)
-                        Toggle("启用状态栏无感桥接 (采集 5h/7d 额度与实时状态, 零 Hooks)", isOn: $source.bridgeStatusLine)
+                        ControlCenterFormGroup("初始监控渠道 (后续可在控制台随时远程切换)") {
+                            ControlCenterFormToggleRow(title: "采集 Codex", isOn: $source.includesCodex)
+                            Divider().opacity(0.45)
+                            ControlCenterFormToggleRow(title: "采集 Claude Code", isOn: $source.includesClaude)
+                            Divider().opacity(0.45)
+                            ControlCenterFormToggleRow(title: "采集 Gemini (agy)", isOn: $source.includesGemini)
+                            Divider().opacity(0.45)
+                            ControlCenterFormToggleRow(
+                                title: "启用状态栏无感桥接 (采集 5h/7d 额度与实时状态, 零 Hooks)",
+                                isOn: $source.bridgeStatusLine
+                            )
+                        }
                     }
+                    UsageDirectorySection(draft: $directoryDraft, isProbe: true)
                 }
-                UsageDirectorySection(draft: $directoryDraft, isProbe: true)
+                .padding(.vertical, 2)
+                .padding(.trailing, 4)
             }
-            .formStyle(.grouped)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             if let message = directoryError ?? localError {
                 Text(message).font(.caption).foregroundStyle(.orange)
             }
@@ -743,7 +913,7 @@ private struct ProbeInstallationSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 560, height: isNew ? 535 : 420)
+        .frame(width: 560, height: isNew ? 560 : 420)
     }
 
     private func sanitizedID(from raw: String) -> String {
@@ -790,14 +960,14 @@ private struct ProbeCommandPreviewSheet: View {
                 symbol: "terminal.fill",
                 tint: .accentColor
             )
-            ScrollView {
+            ControlCenterScrollView(drawsBackground: false) {
                 Text(command)
                     .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 260)
+            .frame(height: 220)
             .usageCenterInset(cornerRadius: 10)
             Text("安全说明: CODEXBAR_TOKEN 通过环境变量传给安装脚本并写入 0600 权限配置文件, 不会出现在 URL 查询参数或常驻进程命令行中")
                 .font(.system(size: 11))

@@ -27,13 +27,13 @@ struct OpenSourceLicensesView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            ScrollView {
+            ControlCenterScrollView(drawsBackground: false, scrollResetKey: selection) {
                 Text(verbatim: content ?? "")
                     .font(.callout)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.trailing, 4)
             }
-            .id(selection)
             HStack {
                 Spacer()
                 Button("settings.licenses.done") { dismiss() }.keyboardShortcut(.cancelAction)

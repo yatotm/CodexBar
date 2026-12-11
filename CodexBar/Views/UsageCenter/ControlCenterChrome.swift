@@ -6,6 +6,25 @@ enum ControlCenterPalette {
     static let claude = Color(hex: 0xD97757)
     static let gemini = Color(hex: 0x6366F1)
 
+    static let oauth = Color(hex: 0x6366F1)
+    static let api = Color(hex: 0x14B8A6)
+    static let unknownAuth = Color(hex: 0x94A3B8)
+
+    static let seriesPalette: [Color] = [
+        Color(hex: 0x3B82F6),
+        Color(hex: 0xE07A5F),
+        Color(hex: 0x8B5CF6),
+        Color(hex: 0x10B981),
+        Color(hex: 0xF59E0B),
+        Color(hex: 0xEC4899),
+        Color(hex: 0x06B6D4),
+        Color(hex: 0x94A3B8)
+    ]
+
+    static func seriesColor(at index: Int) -> Color {
+        seriesPalette[index % seriesPalette.count]
+    }
+
     static func providerAccent(_ provider: String) -> Color {
         switch provider.lowercased() {
         case "codex": codex
@@ -15,8 +34,31 @@ enum ControlCenterPalette {
         }
     }
 
+    static func authAccent(_ auth: UsageAuthentication) -> Color {
+        switch auth {
+        case .oauth: oauth
+        case .api: api
+        case .unknown: unknownAuth
+        }
+    }
+
     static func canvasBackground(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(hex: 0x101217) : Color(hex: 0xF4F5F8)
+    }
+
+    static func canvasNSColor(for appearance: NSAppearance) -> NSColor {
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0x10 / 255.0, green: 0x12 / 255.0, blue: 0x17 / 255.0, alpha: 1)
+            : NSColor(srgbRed: 0xF4 / 255.0, green: 0xF5 / 255.0, blue: 0xF8 / 255.0, alpha: 1)
+    }
+
+    static func borderNSColor(for appearance: NSAppearance, subtle: Bool = false) -> NSColor {
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if isDark {
+            return NSColor(white: 1, alpha: subtle ? 0.055 : 0.075)
+        }
+        return NSColor(white: 0, alpha: subtle ? 0.045 : 0.065)
     }
 
     static func cardBackground(_ scheme: ColorScheme) -> Color {
@@ -41,6 +83,336 @@ enum ControlCenterPalette {
 
     static func subtleBorder(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.045)
+    }
+}
+
+/// 非响应式实时滚动状态, 避免开始或结束滚动时触发 SwiftUI 视图树重算
+@MainActor
+final class ControlCenterScrollState {
+    var isLiveScrolling = false
+}
+
+extension EnvironmentValues {
+    @Entry var controlCenterScrollState: ControlCenterScrollState?
+}
+
+/// 原生 AppKit 响应式滚动容器, 绕过 SwiftUI HostingScrollView 禁用 Responsive Scrolling 与逐帧 layout 的开销
+struct ControlCenterScrollView<Content: View>: NSViewRepresentable {
+    var drawsBackground = true
+    var showsVerticalScroller = true
+    var scrollResetKey: AnyHashable?
+    @ViewBuilder let content: () -> Content
+
+    func makeCoordinator() -> ControlCenterScrollCoordinator {
+        ControlCenterScrollCoordinator()
+    }
+
+    func makeNSView(context: Context) -> ControlCenterResponsiveScrollView {
+        let scrollView = ControlCenterResponsiveScrollView(
+            drawsOpaqueCanvas: drawsBackground,
+            showsVerticalScroller: showsVerticalScroller
+        )
+        let documentView = ControlCenterFlippedDocumentView()
+        let hosted = AnyView(
+            content().environment(\.controlCenterScrollState, context.coordinator.scrollState)
+        )
+        let hostingView = ControlCenterResponsiveHostingView(rootView: hosted)
+        hostingView.translatesAutoresizingMaskIntoConstraints = false
+        documentView.translatesAutoresizingMaskIntoConstraints = false
+        documentView.addSubview(hostingView)
+        scrollView.documentView = documentView
+
+        NSLayoutConstraint.activate([
+            documentView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            documentView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
+            documentView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            hostingView.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
+            hostingView.trailingAnchor.constraint(equalTo: documentView.trailingAnchor),
+            hostingView.topAnchor.constraint(equalTo: documentView.topAnchor),
+            hostingView.bottomAnchor.constraint(equalTo: documentView.bottomAnchor)
+        ])
+
+        context.coordinator.attach(scrollView: scrollView, hostingView: hostingView, initialResetKey: scrollResetKey)
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: ControlCenterResponsiveScrollView, context: Context) {
+        if scrollView.drawsOpaqueCanvas != drawsBackground {
+            scrollView.drawsOpaqueCanvas = drawsBackground
+            scrollView.applyCanvasAppearance()
+        }
+        if scrollView.hasVerticalScroller != showsVerticalScroller {
+            scrollView.hasVerticalScroller = showsVerticalScroller
+        }
+        context.coordinator.updateContent(
+            AnyView(content().environment(\.controlCenterScrollState, context.coordinator.scrollState))
+        )
+        if context.coordinator.lastResetKey != scrollResetKey {
+            context.coordinator.lastResetKey = scrollResetKey
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
+
+    static func dismantleNSView(_: ControlCenterResponsiveScrollView, coordinator: ControlCenterScrollCoordinator) {
+        coordinator.detach()
+    }
+}
+
+/// 独立非泛型协调器, 避免 Swift 6 WMO 下泛型嵌套类析构优化触发编译器异常
+@MainActor
+final class ControlCenterScrollCoordinator {
+    let scrollState = ControlCenterScrollState()
+    private weak var hostingView: ControlCenterResponsiveHostingView?
+    var lastResetKey: AnyHashable?
+    private var startObserver: (any NSObjectProtocol)?
+    private var endObserver: (any NSObjectProtocol)?
+    private var cooldownTask: Task<Void, Never>?
+
+    fileprivate func attach(
+        scrollView: NSScrollView,
+        hostingView: ControlCenterResponsiveHostingView,
+        initialResetKey: AnyHashable?
+    ) {
+        detach()
+        self.hostingView = hostingView
+        lastResetKey = initialResetKey
+        let center = NotificationCenter.default
+        startObserver = center.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification,
+            object: scrollView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cooldownTask?.cancel()
+                self?.scrollState.isLiveScrolling = true
+            }
+        }
+        endObserver = center.addObserver(
+            forName: NSScrollView.didEndLiveScrollNotification,
+            object: scrollView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cooldownTask?.cancel()
+                self?.cooldownTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(90))
+                    guard !Task.isCancelled else { return }
+                    self?.scrollState.isLiveScrolling = false
+                }
+            }
+        }
+    }
+
+    func updateContent(_ content: AnyView) {
+        hostingView?.rootView = content
+    }
+
+    func detach() {
+        if let startObserver {
+            NotificationCenter.default.removeObserver(startObserver)
+            self.startObserver = nil
+        }
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        cooldownTask?.cancel()
+        cooldownTask = nil
+        scrollState.isLiveScrolling = false
+    }
+}
+
+final class ControlCenterResponsiveScrollView: NSScrollView {
+    var drawsOpaqueCanvas: Bool
+
+    override static var isCompatibleWithResponsiveScrolling: Bool {
+        true
+    }
+
+    init(drawsOpaqueCanvas: Bool, showsVerticalScroller: Bool = true) {
+        self.drawsOpaqueCanvas = drawsOpaqueCanvas
+        super.init(frame: .zero)
+        hasVerticalScroller = showsVerticalScroller
+        hasHorizontalScroller = false
+        autohidesScrollers = true
+        borderType = .noBorder
+        verticalScrollElasticity = .automatic
+        wantsLayer = true
+        contentView.wantsLayer = true
+        applyCanvasAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyCanvasAppearance()
+    }
+
+    func applyCanvasAppearance() {
+        drawsBackground = drawsOpaqueCanvas
+        contentView.drawsBackground = drawsOpaqueCanvas
+        if drawsOpaqueCanvas {
+            let color = ControlCenterPalette.canvasNSColor(for: effectiveAppearance)
+            backgroundColor = color
+            contentView.backgroundColor = color
+        } else {
+            backgroundColor = .clear
+            contentView.backgroundColor = .clear
+        }
+    }
+}
+
+private final class ControlCenterFlippedDocumentView: NSView {
+    override var isFlipped: Bool {
+        true
+    }
+
+    override static var isCompatibleWithResponsiveScrolling: Bool {
+        true
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+}
+
+private final class ControlCenterResponsiveHostingView: NSHostingView<AnyView> {
+    override static var isCompatibleWithResponsiveScrolling: Bool {
+        true
+    }
+
+    /// 卡片内容不含嵌套滚动容器, 直接将滚轮事件交给外层 NSScrollView 保持 120Hz 响应式滚动
+    override func scrollWheel(with event: NSEvent) {
+        if let scrollView = enclosingScrollView {
+            scrollView.scrollWheel(with: event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+}
+
+/// 供分栏宿主使用的非泛型外层 NSHostingView, 兼顾 AppKit Responsive Scrolling 与 Swift 6 Release WMO 稳定编译
+final class ControlCenterContainerHostingView: NSHostingView<AnyView> {
+    override static var isCompatibleWithResponsiveScrolling: Bool {
+        true
+    }
+}
+
+/// 替代 SwiftUI grouped Form 的原生分组卡片容器, 配合 ControlCenterScrollView 实现 120Hz 表单弹窗滚动
+struct ControlCenterFormGroup<Content: View>: View {
+    let title: String?
+    @ViewBuilder let content: () -> Content
+
+    init(_ title: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let title, !title.isEmpty {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                content()
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .usageCenterCard(cornerRadius: 11)
+        }
+    }
+}
+
+/// 表单单行标签与控件对齐行, 用于替代 grouped Form 自动两栏排版
+struct ControlCenterFormRow<Control: View>: View {
+    let label: String
+    var labelWidth: CGFloat = 152
+    @ViewBuilder let control: () -> Control
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(label)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.primary)
+                .frame(width: labelWidth, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            control()
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+}
+
+/// 表单单行开关控件, 保持与 macOS 设置页一致的右对齐开关风格
+struct ControlCenterFormToggleRow: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(title)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Toggle("", isOn: $isOn)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+        }
+    }
+}
+
+/// 单次 Canvas 绘制的分段比例条, 消除列表行内大量 GeometryReader 与多子图层开销
+struct ControlCenterProportionalBar: View {
+    struct Segment {
+        let fraction: Double
+        let color: Color
+    }
+
+    let segments: [Segment]
+    var trackColor: Color = .primary.opacity(0.065)
+    var height: CGFloat = 6
+    var segmentGap: CGFloat = 1
+
+    var body: some View {
+        Canvas { context, size in
+            let fullRect = CGRect(origin: .zero, size: size)
+            let radius = size.height / 2
+            let trackPath = Path(roundedRect: fullRect, cornerRadius: radius)
+            context.fill(trackPath, with: .color(trackColor))
+
+            var x: CGFloat = 0
+            context.clip(to: trackPath)
+            for segment in segments where segment.fraction > 0 {
+                let rawWidth = size.width * CGFloat(min(max(segment.fraction, 0), 1))
+                let width = max(rawWidth > 0 ? 2 : 0, min(size.width - x, rawWidth))
+                guard width > 0 else { continue }
+                let drawWidth = x + width < size.width ? max(1, width - segmentGap) : width
+                context.fill(Path(CGRect(x: x, y: 0, width: drawWidth, height: size.height)), with: .color(segment.color))
+                x += width
+                if x >= size.width {
+                    break
+                }
+            }
+        }
+        .frame(height: height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
@@ -222,7 +594,7 @@ struct ControlCenterBentoMetricCard: View {
                 .lineLimit(1)
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(ControlCenterPalette.cardBackground(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
