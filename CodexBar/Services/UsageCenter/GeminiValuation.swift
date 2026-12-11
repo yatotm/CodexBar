@@ -206,9 +206,11 @@ nonisolated struct GeminiModelPeriodBreakdown: Identifiable, Equatable {
 }
 
 nonisolated struct GeminiValuationPeriod: Identifiable, Equatable {
+    let id: Double
     let start: Date
     let end: Date
     let scheduledEnd: Date
+    let usageRange: Range<Date>
     let quotaSample: UsageQuotaPoint?
     var usedPercent: Double? {
         quotaSample?.used
@@ -227,10 +229,6 @@ nonisolated struct GeminiValuationPeriod: Identifiable, Equatable {
     let earlyReset: Bool
     let planTitle: String?
     var unknownModels: [String] = []
-
-    var id: Double {
-        scheduledEnd.timeIntervalSince1970
-    }
 }
 
 nonisolated enum GeminiValuationCalculator {
@@ -349,7 +347,115 @@ nonisolated enum GeminiValuationCalculator {
         return UsageAnalyticsValuation.merge(clipped, acrossSources: true).first
     }
 
-    private static func periodTotals(_ rawWindows: [UsageObservedWindow], originals: [UsageObservedWindow], isGemini: Bool, now: Double) -> [PeriodTotals] {
+    private static func claudeResets(_ points: [UsageQuotaPoint]) -> [ClosedRange<Double>] {
+        var resets: [ClosedRange<Double>] = []
+        var peak = UsageQuotaPoint(at: 0, used: 0)
+        var i = 0
+        while i < points.count {
+            let point = points[i]
+            i += 1
+            if point.used > peak.used {
+                peak = point
+            }
+            guard point.used == 0, peak.used > 0, point.at > peak.at else { continue }
+            while i < points.count, points[i].used == 0 {
+                i += 1
+            }
+            let sustained = points[i - 1].at - point.at >= 120
+            let advanced = i < points.count && points[i].at > point.at && points[i].used < peak.used
+            // 短暂归零后很快恢复原峰值的回执沿用抖动处理
+            let recovered = points[i...].prefix { $0.at <= point.at + 120 }.contains { $0.used >= peak.used }
+            if sustained || advanced, !recovered {
+                resets.append(peak.at ... point.at)
+                peak = point
+            }
+        }
+        return resets
+    }
+
+    private static func claudeSegments(
+        _ period: PeriodTotals, window: UsageObservedWindow, sources: [UsageObservedWindow], live: UsageObservedWindow?, now: Double
+    ) -> [PeriodTotals] {
+        guard window.decreased else { return [period] }
+        let livePoint = live.flatMap { sample in
+            abs(sample.resetsAt - window.resetsAt) <= 2 ? sample.observations.last : nil
+        }
+        let samples = sources.compactMap { source -> (points: [UsageQuotaPoint], resets: [ClosedRange<Double>])? in
+            let delta = abs(window.resetsAt - source.resetsAt)
+            guard delta <= 2 || (delta <= 60 && source.firstAt <= window.lastAt && window.firstAt <= source.lastAt) else { return nil }
+            var points = source.observations.filter {
+                $0.at >= period.start && $0.at < period.end && $0.at <= now && (0 ... 100).contains($0.used)
+            }.sorted { ($0.at, $0.used) < ($1.at, $1.used) }
+            guard let last = points.last else { return nil }
+            if last.used == 0, let livePoint, livePoint.at > last.at, livePoint.at <= now, livePoint.at < period.end {
+                points.append(livePoint)
+            }
+            return (points, claudeResets(points))
+        }
+        // 不同设备看到同一次归零的时间可能不同, 用清零前最后一档首次出现到归零的区间对齐
+        var resets: [ClosedRange<Double>] = []
+        for reset in samples.flatMap(\.resets).sorted(by: { $0.upperBound < $1.upperBound }) {
+            if let previous = resets.last, previous.overlaps(reset) {
+                continue
+            }
+            resets.append(reset)
+        }
+        guard !resets.isEmpty else { return [period] }
+
+        var result: [PeriodTotals] = []
+        let bounds = [period.start] + resets.map(\.upperBound) + [period.end]
+        for (index, start) in bounds.dropLast().enumerated() {
+            let end = bounds[index + 1]
+            let reset = index > 0 ? resets[index - 1] : nil
+            var witnesses: [[UsageQuotaPoint]] = []
+            var otherSources: [[UsageQuotaPoint]] = []
+            for source in samples {
+                let ownReset = reset.flatMap { boundary in
+                    source.resets.first { $0.overlaps(boundary) && $0.upperBound < end }
+                }
+                let lower = ownReset?.upperBound ?? start
+                let points = source.points.filter { $0.at >= lower && $0.at < end }
+                if reset == nil || ownReset != nil {
+                    witnesses.append(points)
+                } else {
+                    otherSources.append(points)
+                }
+            }
+            let anchor = witnesses.compactMap { $0.map(\.used).max() }.max() ?? 0
+            // 未见清零的设备可能仍在重绘前一段余额, 从能对齐的新读数或新一轮推进开始采用
+            let previousPeak = result.last?.sample?.used ?? 0
+            for points in otherSources {
+                if let join = points.indices.first(where: { i in
+                    points[i].used <= anchor + 1 || (i + 1 < points.count && points[i].used < previousPeak
+                        && points[i + 1].at > points[i].at && points[i + 1].used > points[i].used && points[i + 1].used < previousPeak)
+                }) {
+                    witnesses.append(Array(points[join...]))
+                }
+            }
+            let unreliable = witnesses.contains { points in
+                zip(points, points.dropFirst()).contains { $1.used + 1 < $0.used }
+            }
+            guard var peak = witnesses.compactMap({ $0.max { ($0.used, $0.at) < ($1.used, $1.at) } })
+                .max(by: { ($0.used, $0.at) < ($1.used, $1.at) }) else { return [period] }
+            let closed = index < resets.count
+            if !closed, let latest = livePoint, latest.at >= peak.at, latest.at <= now, latest.at < end, latest.used >= peak.used {
+                let oldBalance = samples.contains { $0.points.last(where: { $0.at < start })?.used == latest.used }
+                if !oldBalance || latest.used <= peak.used + 1 {
+                    peak = latest
+                }
+            }
+            let sample = closed ? UsageQuotaPoint(at: end, used: peak.used) : peak
+            result.append(PeriodTotals(
+                start: start, end: end, reset: period.reset, sample: sample, unreliable: unreliable,
+                provisional: false, displayRange: period.start ..< period.end, recordedThrough: sample.at
+            ))
+        }
+        return result
+    }
+
+    private static func periodTotals(
+        _ rawWindows: [UsageObservedWindow], originals: [UsageObservedWindow], isGemini: Bool, live: UsageObservedWindow?, now: Double
+    ) -> [PeriodTotals] {
         let merged = UsageAnalyticsValuation.settledWindows(rawWindows, acrossSources: true)
         var windows: [UsageObservedWindow] = []
         var confirmed: [UsageObservedWindow] = []
@@ -364,7 +470,7 @@ nonisolated enum GeminiValuationCalculator {
         }
         var coveredThrough = -Double.infinity
         var nextConfirmed = confirmed.startIndex
-        return windows.compactMap { window in
+        return windows.flatMap { window -> [PeriodTotals] in
             let pending = provisional.contains(window.resetsAt)
             if !pending {
                 nextConfirmed += 1
@@ -373,7 +479,7 @@ nonisolated enum GeminiValuationCalculator {
             let start = pending ? max(nominalStart, coveredThrough) : nominalStart
             let nextStart = confirmed.indices.contains(nextConfirmed) ? confirmed[nextConfirmed].resetsAt - 604800 : window.resetsAt
             let end = min(nextStart, window.resetsAt)
-            guard start < now, start < end else { return nil }
+            guard start < now, start < end else { return [] }
             // 只有可信窗口能提前结束上一期, 未确认窗口只接收已知周期以外的实录
             coveredThrough = end
             let early = isGemini && end < window.resetsAt
@@ -392,7 +498,7 @@ nonisolated enum GeminiValuationCalculator {
                 let through = source.lastAt >= start ? min(limit, source.lastAt) : limit
                 return UsageQuotaPoint(at: through, used: early ? source.lastUsed : max(source.lastUsed, source.maxUsed))
             }
-            return PeriodTotals(
+            let period = PeriodTotals(
                 start: start,
                 end: end,
                 reset: window.resetsAt,
@@ -401,6 +507,7 @@ nonisolated enum GeminiValuationCalculator {
                 provisional: pending,
                 recordedThrough: sample?.at ?? start
             )
+            return isGemini ? [period] : claudeSegments(period, window: window, sources: originals, live: live, now: now)
         }
     }
 
@@ -424,10 +531,19 @@ nonisolated enum GeminiValuationCalculator {
         var rawWindows = originals
         if isGemini {
             rawWindows = rawWindows.compactMap { reconcileGeminiWindow($0, asOf: nowTs) }
+        } else {
+            rawWindows = rawWindows.compactMap { source in
+                guard source.lastAt > nowTs else { return source }
+                var clipped = source
+                clipped.observations.removeAll { $0.at > nowTs }
+                clipped.decreased = false
+                return clipped.observations.isEmpty ? nil : UsageAnalyticsValuation.merge([clipped]).first
+            }
         }
+        var live: UsageObservedWindow?
         if let obs = liveWeeklyObservation,
-           obs.provider == provider,
-           !isGemini || (obs.accountKey == account && obs.observedAt <= nowTs),
+           obs.provider == provider, obs.observedAt <= nowTs,
+           !isGemini || obs.accountKey == account,
            let win = obs.windows.first(where: { $0.name == "7d" }),
            let reset = win.resetsAt,
            reset > obs.observedAt - 60 {
@@ -435,16 +551,18 @@ nonisolated enum GeminiValuationCalculator {
                 ? rawWindows.filter { abs($0.resetsAt - reset) <= 2 }.map(\.maxUsed).max() ?? 0
                 : 0
             let raw = sampleWindow(reset: reset, at: obs.observedAt, used: win.usedPercent)
+            live = raw
             originals.append(raw)
             rawWindows.append(matchingPeak <= win.usedPercent ? raw : sampleWindow(reset: reset, at: obs.observedAt, used: win.usedPercent, previousPeak: matchingPeak))
         }
-        var periods = periodTotals(rawWindows, originals: originals, isGemini: isGemini, now: nowTs)
+        var periods = periodTotals(rawWindows, originals: originals, isGemini: isGemini, live: live, now: nowTs)
         guard let firstStart = periods.first?.start else { return [] }
         var rates: [String: (rate: GeminiPriceBook.Rate, unknown: Bool)] = [:]
         func accumulate(_ record: GeminiStepUsageRecord) {
             guard record.tokens.input > 0 || record.tokens.cached > 0 || record.tokens.cw > 0 || record.tokens.output > 0 else { return }
             guard record.at <= nowTs, let index = periods.lastIndex(where: { $0.start <= record.at }),
-                  record.at < periods[index].end, isGemini || record.at <= (periods[index].sample?.at ?? -.infinity) else { return }
+                  record.at < periods[index].end,
+                  isGemini || periods[index].displayRange != nil || record.at <= (periods[index].sample?.at ?? -.infinity) else { return }
             let resolved: (rate: GeminiPriceBook.Rate, unknown: Bool) = if let cached = rates[record.model] {
                 cached
             } else if let known = priceBook.knownRate(for: record.model, provider: provider) {
@@ -475,7 +593,8 @@ nonisolated enum GeminiValuationCalculator {
             accumulate(item)
         }
         let plan = selected.compactMap(\.planTier).first { !$0.isEmpty }
-        return periods.reversed().compactMap { $0.result(plan: plan) }
+        // Gemini 的窗口身份是原定截止时间, Claude 在同一周内按每份额度的实际起点区分
+        return periods.reversed().compactMap { $0.result(plan: plan, id: isGemini ? $0.reset : $0.start) }
     }
 
     private struct PeriodTotals {
@@ -485,6 +604,7 @@ nonisolated enum GeminiValuationCalculator {
         let sample: UsageQuotaPoint?
         let unreliable: Bool
         let provisional: Bool
+        var displayRange: Range<Double>?
         var recordedThrough: Double
         var tokens = GeminiStepTokens.zero
         var dollars = 0.0
@@ -512,16 +632,19 @@ nonisolated enum GeminiValuationCalculator {
             }
         }
 
-        func result(plan: String?) -> GeminiValuationPeriod? {
+        func result(plan: String?, id: Double) -> GeminiValuationPeriod? {
             guard !provisional || !models.isEmpty else { return nil }
             let projected = sample.flatMap { point in
                 !unreliable && point.used >= 1 && sampledDollars >= 0.03 ? sampledDollars * 100 / point.used : nil
             }
+            let range = displayRange ?? start ..< end
             return GeminiValuationPeriod(
-                start: Date(timeIntervalSince1970: start), end: Date(timeIntervalSince1970: end), scheduledEnd: Date(timeIntervalSince1970: reset),
+                id: id,
+                start: Date(timeIntervalSince1970: range.lowerBound), end: Date(timeIntervalSince1970: range.upperBound), scheduledEnd: Date(timeIntervalSince1970: reset),
+                usageRange: Date(timeIntervalSince1970: start) ..< Date(timeIntervalSince1970: end),
                 quotaSample: sample, recordedThrough: Date(timeIntervalSince1970: recordedThrough), tokens: tokens, dollars: dollars,
                 projectedDollars: projected, models: models.values.sorted { $0.dollars > $1.dollars }, unreliable: unreliable,
-                earlyReset: !provisional && end < reset - 2, planTitle: plan,
+                earlyReset: end < range.upperBound || (!provisional && end < reset - 2), planTitle: plan,
                 unknownModels: unknownModels.sorted()
             )
         }

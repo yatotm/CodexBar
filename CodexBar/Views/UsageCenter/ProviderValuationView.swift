@@ -239,8 +239,14 @@ private struct ProviderPeriodDetails: View {
                 metricCell("缓存读取", tokensText(period.tokens.cached))
                 metricCell("缓存写入", tokensText(period.tokens.cw))
             }
-            Text("\(provider == "gemini" ? "外推对齐" : "日志对齐")至 \(sampleTime), 对应已用 \(percent) 周限")
-                .foregroundStyle(.secondary)
+            if period.usageRange != period.start ..< period.end {
+                let from = period.usageRange.lowerBound.formatted(date: .abbreviated, time: .shortened)
+                Text("本行自 \(from) 计入用量, \(period.earlyReset ? "提前重置于" : "额度采样至") \(sampleTime)")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("\(provider == "gemini" ? "外推对齐" : "日志对齐")至 \(sampleTime), 对应已用 \(percent) 周限")
+                    .foregroundStyle(.secondary)
+            }
             if period.unreliable {
                 Text("同一窗口内额度出现回落, 暂停周限外推").foregroundStyle(.orange)
             } else if period.projectedDollars == nil {

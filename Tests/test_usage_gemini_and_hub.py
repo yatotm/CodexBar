@@ -145,6 +145,27 @@ class GeminiAndHubTests(unittest.TestCase):
                 f.write(json.dumps(item) + "\n")
         return path
 
+    def test_claude_cards_survive_redraws_daily_compaction_and_probe_transfer(self):
+        reset = 604800
+        samples = [
+            ("a", 100, 0), ("a", 1000, 50), ("b", 1500, 50),
+            ("a", 2000, 0), ("b", 2150, 50), ("a", 2200, 1), ("a", 2500, 17),
+            ("a", 3000, 0), ("a", 3300, 1), ("a", 3500, 7),
+        ]
+        rows = [(s, reset, at, used) for s, at, used in samples]
+        window, = collector.ClaudeWeeklyLedger.build_windows(rows, preserve_resets=True)
+        self.assertTrue(window["decreased"])
+        self.assertEqual(window["lastUsed"], 7)
+        self.assertNotIn({"at": 2150, "used": 50}, window["observations"])
+        large = dict(window, decreased=False, observations=[{"at": i, "used": 3} for i in range(4000)])
+        compact = probe_mod.wire_windows([large, window], preserve_resets=True)[-1]
+        self.assertEqual([p["at"] for p in compact["observations"] if p["used"] == 0], [100, 2000, 3000])
+        self.assertEqual(collector.ClaudeWeeklyLedger.quota_reset_times(
+            [("a", reset, p["at"], p["used"]) for p in compact["observations"]]), [2000, 3000])
+        rebound = [("a", reset, t, v) for t, v in [(10, 50), (40, 0), (70, 1), (100, 50)]]
+        self.assertEqual(collector.ClaudeWeeklyLedger.quota_reset_times(rebound), [])
+        self.assertFalse(collector.ClaudeWeeklyLedger.build_windows(rebound, preserve_resets=True)[0]["decreased"])
+
     def test_gemini_transcript_parsing_and_cache_accounting(self):
         cid = "897555b6-9af4-49a0-963f-fd00c05a1c7b"
         sub_cid = "11111111-2222-3333-4444-555555555555"

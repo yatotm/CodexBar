@@ -264,6 +264,74 @@ struct ControlCenterAndValuationTests {
         #expect(abs((cPeriod.projectedDollars ?? 0) - 25.0) < 0.01)
     }
 
+    @Test func claudeResetCardFreezesTheOldRowAndStartsNewUsageAtTheBoundary() throws {
+        let start = 1800000000.0
+        let end = start + 604800
+        let cut = start + 10000
+        func window(_ values: [(Double, Double)], decreased: Bool) -> UsageObservedWindow {
+            let points = values.map { UsageQuotaPoint(at: cut + $0.0, used: $0.1) }
+            return .init(
+                resetsAt: end,
+                firstAt: points[0].at,
+                firstUsed: points[0].used,
+                lastAt: points.last!.at,
+                lastUsed: points.last!.used,
+                maxUsed: points.map(\.used).max()!,
+                decreased: decreased,
+                observations: points
+            )
+        }
+        let confirmed = window([(-900, 50), (-300, 50), (0, 0), (300, 1), (600, 12)], decreased: true)
+        let delayed = window([(-800, 50), (30, 50), (90, 0), (330, 2), (610, 12)], decreased: true)
+        let stale = window([(-500, 49), (700, 49)], decreased: false)
+        let records = [-800, -1, 0, 750, 1000].map { offset in
+            GeminiStepUsageRecord(
+                id: String(offset),
+                at: cut + Double(offset),
+                model: "claude-sonnet-5-5",
+                tokens: .init(input: 1000000, cached: 0, cacheWrite: 0, output: 0)
+            )
+        }
+        func periods(_ windows: [UsageObservedWindow], now: Double, live: Double? = nil) -> [GeminiValuationPeriod] {
+            GeminiValuationCalculator.computePeriods(
+                provider: "claude", evidences: [.init(windows: windows, records: records)],
+                liveWeeklyObservation: live.map { .init(provider: "claude", observedAt: cut + 900, windows: [.init(name: "7d", usedPercent: $0, resetsAt: end)]) },
+                priceBook: .fallback, now: Date(timeIntervalSince1970: now)
+            ) { _, _ in }
+        }
+        let rows = periods([confirmed, delayed, stale], now: cut + 1200, live: 17)
+        try #require(rows.count == 2)
+        #expect(Set(rows.map(\.id)).count == 2)
+        #expect(rows.map(\.start) == Array(repeating: Date(timeIntervalSince1970: start), count: 2))
+        #expect(rows.map(\.end) == Array(repeating: Date(timeIntervalSince1970: end), count: 2))
+        #expect(rows.map(\.earlyReset) == [false, true])
+        #expect(rows.map(\.usedPercent) == [17, 50])
+        #expect(rows.map(\.unreliable) == [false, false])
+        #expect(rows.map(\.tokens.input) == [3000000, 2000000])
+        #expect(rows.map(\.dollars) == [6, 4])
+        #expect(rows[0].usageRange.lowerBound == rows[1].usageRange.upperBound)
+        #expect(rows[0].usageRange.lowerBound == Date(timeIntervalSince1970: cut))
+        #expect(rows[1].projectedDollars == 8)
+        #expect(try abs(#require(rows[0].projectedDollars) - 400 / 17.0) < 0.001)
+        #expect(periods([confirmed, delayed, stale], now: cut + 1500, live: 49)[1] == rows[1])
+        #expect(periods([confirmed, delayed, stale], now: cut + 1500, live: 49)[0].usedPercent == 12)
+        #expect(periods([confirmed], now: cut - 1).map(\.unreliable) == [false])
+
+        let twice = window([(-900, 50), (0, 0), (200, 1), (320, 17), (500, 0), (750, 1), (900, 7)], decreased: true)
+        let three = periods([twice, twice], now: cut + 1200)
+        #expect(three.map(\.usedPercent) == [7, 17, 50])
+        #expect(three.map(\.earlyReset) == [false, true, true])
+        #expect(Set(three.map(\.id)).count == 3)
+        let partial = window([(-9500, 0), (-900, 50), (600, 17)], decreased: true)
+        #expect(periods([partial], now: cut + 1200).map(\.unreliable) == [true])
+        let rebound = window([(-900, 50), (0, 0), (20, 1), (80, 50)], decreased: true)
+        #expect(periods([rebound], now: cut + 1200).count == 1)
+        let zero = window([(-900, 50), (0, 0), (180, 0)], decreased: true)
+        #expect(periods([zero], now: cut + 200).map(\.usedPercent) == [0, 50])
+        let justCleared = window([(-900, 50), (0, 0)], decreased: true)
+        #expect(periods([justCleared], now: cut + 900, live: 3).map(\.usedPercent) == [3, 50])
+    }
+
     @Test
     func storeMigratesLegacyV1DatabaseAndAppliesHubBatch() async throws {
         let tempDir = try TestDirectory()

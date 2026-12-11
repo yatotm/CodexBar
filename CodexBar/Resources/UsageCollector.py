@@ -1680,7 +1680,7 @@ class ValuationLedger:
         return kept, False
 
     @classmethod
-    def build_windows(cls, rows, decline_filter=None):
+    def build_windows(cls, rows, decline_filter=None, preserve_resets=False):
         groups = []
         for row in rows:
             if not groups or abs(groups[-1][0][1] - row[1]) > 2:
@@ -1694,8 +1694,13 @@ class ValuationLedger:
             group, decreased = checker(group)
             first, last = group[0], group[-1]
             points = {}
+            segment = 0
+            previous = 0
             for _, _, at, used in group:
-                key = (int(at // 86400), used)
+                if preserve_resets and used == 0 and previous > 0:
+                    segment += 1
+                previous = used
+                key = (segment, int(at // 86400), used)
                 values = points.setdefault(key, [])
                 if not values:
                     values.append({"at": at, "used": used})
@@ -2951,7 +2956,53 @@ class ClaudeWeeklyLedger(ValuationLedger):
             runs.append([at, at, used])
 
     @staticmethod
-    def without_transient_declines(rows):
+    def quota_reset_times(rows):
+        # 同一会话重绘旧余额时只续原读数的时间, 不产生跨越清零点的新读数
+        last_by_session = {}
+        runs = []
+        for session, _, at, used in rows:
+            if last_by_session.get(session) == used and runs and runs[-1][2] != used:
+                continue
+            last_by_session[session] = used
+            if runs and runs[-1][2] == used:
+                runs[-1][1] = at
+            else:
+                runs.append([at, at, used])
+        resets = []
+        peak = 0
+        for i, (at, last, used) in enumerate(runs):
+            if used or peak <= 0:
+                peak = max(peak, used)
+                continue
+            following = i + 1
+            while following < len(runs) and runs[following][0] <= at + 120 and runs[following][2] < peak:
+                following += 1
+            if following < len(runs) and runs[following][0] <= at + 120:
+                continue
+            if last - at >= 120 or (i + 1 < len(runs) and 0 < runs[i + 1][2] < peak):
+                resets.append(at)
+                peak = 0
+        return resets
+
+    @classmethod
+    def without_transient_declines(cls, rows):
+        resets = cls.quota_reset_times(rows)
+        if not resets:
+            return cls.segment_rows(rows)
+        segments = [[] for _ in range(len(resets) + 1)]
+        last_by_session = {}
+        for row in rows:
+            session, _, at, used = row
+            index = bisect.bisect_right(resets, at)
+            previous = last_by_session.get(session)
+            if previous is not None and previous[0] == used and previous[1] != index:
+                continue
+            last_by_session[session] = (used, index)
+            segments[index].append(row)
+        return [row for segment in segments for row in cls.segment_rows(segment)[0]], True
+
+    @staticmethod
+    def segment_rows(rows):
         sessions = {}
         for row in rows:
             sessions.setdefault(row[0], []).append(row)
@@ -3015,7 +3066,7 @@ class ClaudeWeeklyLedger(ValuationLedger):
                         rows.append(("ccline", reset, at, used))
             except (OSError, ValueError, AttributeError, TypeError):
                 pass
-        return self.build_windows(sorted(rows, key=lambda r: (r[1], r[2], r[3])))
+        return self.build_windows(sorted(rows, key=lambda r: (r[1], r[2], r[3])), preserve_resets=True)
 
 
 def scan_claude_weekly_windows(claude_home, budget=4, directory=None):

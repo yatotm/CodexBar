@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROBE_VERSION = "2.2.0"
+PROBE_VERSION = "2.3.1"
 VALID_PROVIDERS = ("codex", "claude", "gemini")
 
 
@@ -1245,17 +1245,39 @@ def read_gemini_live_tasks(gemini_home, collector_mod, now_ts):
     return result[:120]
 
 
-def wire_windows(windows):
+def wire_windows(windows, preserve_resets=False):
     windows = windows[-128:]
     if len(json.dumps(windows, separators=(",", ":"))) <= 48 * 1024:
         return windows
-    # 周限只使用首末值及峰值, 真实回落已在节点单独标记
     result = []
     for win in windows:
         points = win["observations"]
-        if len(points) > 3:
+        if len(points) > 3 and preserve_resets and win["decreased"]:
+            peak = max(range(len(points)), key=lambda i: points[i]["used"])
+            keep = {0, peak, len(points) - 1}
+            # 保留每段峰值和归零前后回执, 同一天再次归零也能按原时间拆分
+            segment_peak = 0
+            for i in range(1, len(points)):
+                used, previous = points[i]["used"], points[i - 1]["used"]
+                if used < previous or (previous == 0 and used > 0):
+                    keep.update((i - 1, i, segment_peak))
+                if used == 0 or used > points[segment_peak]["used"]:
+                    segment_peak = i
+            keep.add(segment_peak)
+            points = [points[i] for i in sorted(keep)]
+        elif len(points) > 3:
             points = [points[0], max(points, key=lambda p: p["used"]), points[-1]]
         result.append(dict(win, observations=points))
+    if preserve_resets:
+        size = len(json.dumps(result, separators=(",", ":")))
+        for win in sorted(result, key=lambda item: len(item["observations"]), reverse=True):
+            if size <= 48 * 1024 or len(win["observations"]) <= 3:
+                break
+            # 仅将超出预算的长曲线退回旧摘要, 保留其他周的清零证据
+            points = win["observations"]
+            short = [points[0], max(points, key=lambda point: point["used"]), points[-1]]
+            size -= len(json.dumps(points, separators=(",", ":"))) - len(json.dumps(short, separators=(",", ":")))
+            win["observations"] = short
     return result
 
 
@@ -1545,7 +1567,7 @@ class ProbeAgent:
                     try:
                         c_export = self.collector_mod.scan_claude_weekly_windows(self.homes["claude"], budget=2, directory=usage_dir)
                         if c_export.get("windows"):
-                            claude_val = {"windows": wire_windows(c_export["windows"])}
+                            claude_val = {"windows": wire_windows(c_export["windows"], preserve_resets=True)}
                     except Exception:
                         pass
 
