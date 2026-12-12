@@ -15,6 +15,8 @@ CodexBar 是面向 macOS 15+ 的 `LSUIElement` 菜单栏应用，使用 Swift 6,
 
 `Scripts/build.sh` `dmg.sh` 和 `appcast.sh` 需要 Developer ID 与公证凭据，不用于日常验证。
 
+每次完成 CodexBar 更新并通过本地验证后，使用 `CODEXBAR_BUILD_CONFIGURATION=Release bash Scripts/build-local.sh` 构建正式版。沿用本机开发签名，验签后替换并重启 `/Applications/CodexBar.app`，核对运行路径、版本和受影响的功能。重启时沿用图形登录会话的 `CODEX_HOME`。本机安装不包含推送、打 tag 或发布 Release。
+
 ## 写作风格
 
 代码、代码注释和项目文档使用彼此独立的规则，不得把一类内容的标点约定直接套用到另一类内容。提交信息由 Git 规范单独约束。
