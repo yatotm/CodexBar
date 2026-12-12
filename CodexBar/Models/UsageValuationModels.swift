@@ -77,10 +77,22 @@ nonisolated struct UsagePriceBook: Decodable {
     struct TokenRates: Decodable {
         let input: Double
         let cachedInput: Double
+        let cacheWrite: Double?
+        let cacheWrite12h: Double?
         let output: Double
 
         func dollars(for tokens: AnalyticsTokens) -> Double {
             (Double(tokens.input) * input + Double(tokens.cached) * cachedInput + Double(tokens.output) * output) / 1000000
+        }
+
+        func dollars(for tokens: AnalyticsTokens, cacheWriteTokens: Int64) -> ClosedRange<Double>? {
+            let base = dollars(for: tokens)
+            guard cacheWriteTokens > 0 else { return base ... base }
+            // 日志未记录缓存保留时长, 用两档写入价给出范围
+            guard let cacheWrite else { return nil }
+            let written = Double(cacheWriteTokens) / 1000000
+            let extended = cacheWrite12h ?? cacheWrite
+            return (base + written * min(cacheWrite, extended)) ... (base + written * max(cacheWrite, extended))
         }
     }
 
@@ -109,7 +121,7 @@ nonisolated struct UsagePriceBook: Decodable {
         let shortOnlyAPISpeeds: [String]?
 
         var shortContext: TokenRates {
-            TokenRates(input: input, cachedInput: cachedInput, output: output)
+            TokenRates(input: input, cachedInput: cachedInput, cacheWrite: cacheWrite, cacheWrite12h: cacheWrite12h, output: output)
         }
 
         func apiMultiplier(for speed: String, start: Date, end: Date) -> ClosedRange<Double>? {
@@ -141,28 +153,27 @@ nonisolated struct UsagePriceBook: Decodable {
             return modes
         }
 
-        func apiCost(for record: UsageTokenRecord, plan: UsageQuotaReference?) -> ClosedRange<Double>? {
+        func apiCost(for record: UsageTokenRecord, plan: UsageQuotaReference?, cacheWriteTokens: Int64 = 0) -> ClosedRange<Double>? {
             let tokens = record.tokens
-            let short = shortContext.dollars(for: tokens)
-            let canBeLong = longThreshold.map { tokens.input + tokens.cached > $0 } ?? false
+            guard let short = shortContext.dollars(for: tokens, cacheWriteTokens: cacheWriteTokens) else { return nil }
+            let canBeLong = longThreshold.map { tokens.input + tokens.cached + cacheWriteTokens > $0 } ?? false
+            var cost = short
+            if canBeLong {
+                guard let long = longContext?.dollars(for: tokens, cacheWriteTokens: cacheWriteTokens) else { return nil }
+                // 累计差值可跨多次请求, 无逐请求凭证时保留短价至长价的范围
+                cost = record.requestInputTokens == nil ? short.lowerBound ... long.upperBound : long
+            }
             let date = Date(timeIntervalSince1970: record.at)
             let modes = record.speed.map { [$0.lowercased()] } ?? unrecordedSpeeds(at: record.at, plan: plan)
             var low = Double.infinity
             var high = 0.0
             for mode in modes {
-                guard let factors = apiMultiplier(for: mode, start: date, end: date) else { return nil }
-                var minimum = short
-                var maximum = short
-                if canBeLong {
-                    guard let longContext, shortOnlyAPISpeeds?.contains(mode == "priority" ? "fast" : mode) != true else { return nil }
-                    maximum = longContext.dollars(for: tokens)
-                    // 累计差值可跨多次请求, 无逐请求凭证时保留短价至长价的范围
-                    if record.requestInputTokens != nil {
-                        minimum = maximum
-                    }
+                if canBeLong, shortOnlyAPISpeeds?.contains(mode == "priority" ? "fast" : mode) == true {
+                    return nil
                 }
-                low = min(low, minimum * factors.lowerBound)
-                high = max(high, maximum * factors.upperBound)
+                guard let factors = apiMultiplier(for: mode, start: date, end: date) else { return nil }
+                low = min(low, cost.lowerBound * factors.lowerBound)
+                high = max(high, cost.upperBound * factors.upperBound)
             }
             return low ... high
         }

@@ -67,12 +67,15 @@ nonisolated enum UsageLogValuationSmoke {
             precondition(priced.dollars == 17 ... 17 && priced.projected == 34 ... 34 && priced.credits == 425 ... 425)
             precondition(priced.apiDollars == 31.5 ... 31.5 && priced.projectedAPI == 63 ... 63)
         }
-        let astra = prices.rate(for: "gpt-6.2-astra")!
-        for count: Int64 in [272000, 272001] {
-            let t = AnalyticsTokens(input: 1, cached: count - 1, output: 1000)
-            let r = UsageTokenRecord(id: "bound", at: start, model: astra.model, speed: "priority", tokens: t, requestInputTokens: count)
-            let standard = (count > 272000 ? astra.longContext! : astra.shortContext).dollars(for: t)
-            precondition(astra.apiCost(for: r, plan: nil) == (2 * standard) ... (2 * standard))
+        for model in ["gpt-6.2-astra", "gpt-6.3-astra"] {
+            for count: Int64 in [272000, 272001] {
+                let tokens = AnalyticsTokens(input: count - 100000, cached: 100000, output: 1000)
+                let request = UsageTokenRecord(id: "bound", at: start, model: model, speed: "priority", tokens: tokens, requestInputTokens: count)
+                let result = periods(snapshot(), sources: [source([request])])[0].logEstimate!
+                let expected = count == 272000 ? 2.912 : 5.784032
+                precondition(result.apiDollars == expected ... expected)
+                precondition(result.credits == (count == 272000 ? 72.8 ... 72.8 : 72.8004 ... 72.8004))
+            }
         }
         let solar = prices.rate(for: "gpt-6.2-sol")!
         let promoEnd = solar.apiUltrafastPromo!.endExclusive

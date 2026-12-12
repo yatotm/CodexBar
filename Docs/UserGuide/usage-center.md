@@ -123,13 +123,18 @@ Mac 每十五分钟读取所选设备的额度历史，手动刷新也会触发�
 
 使用 ChatGPT 登录 Codex 时，超过 272K 输入仍按订阅原费率计算。独立 API Key 适用 API 价目表中的上下文和速度档位。[订阅费率说明](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing) · [API 定价](https://developers.openai.com/api/docs/pricing.md)
 
-`2026-11-26` 核对的短上下文标准 API 价格以美元／百万 Token 计。
+`2026-12-12` 核对的短上下文标准 API 价格以美元／百万 Token 计。
 
 | 模型 | 未缓存输入 | 缓存读取 | 30 分钟缓存写入 | 输出 | 订阅 Fast | 订阅 Ultrafast |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GPT-6.3 Astra | 8 | 0.40 | 10 | 40 | 2× | — |
 | GPT-6.2 Astra | 8 | 0.40 | 10 | 40 | 2× | 6× |
 | GPT-6.2 Sol | 2 | 0.10 | 2.50 | 10 | 2× | 6× |
 | GPT-6.1 Terra | 1 | 0.05 | 1.25 | 5 | 2.5× | — |
+
+GPT-6.3 Astra（`gpt-6.3-astra`）支持标准和 Fast 两档。单次输入超过 272,000 个 Token 时，整笔请求按长上下文 API 价格估算。每日价值将缓存读写计入输入长度，缺少缓存保留时长时按 30 分钟和 12 小时两档写入价显示区间。[GPT-6.3 Astra 定价](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+
+表中 Fast 倍率采用通用费率。ChatGPT Business 在 `2026-12-31`（含）前享受 Fast 按标准价计费的优惠，设备日志估值未计入这项优惠。[订阅速度倍率](https://learn.chatgpt.com/docs/pricing#speed-multipliers)
 
 GPT-6.2 的 API Ultrafast 在太平洋时间 `2027-03-01` 零点前按标准价的 3 倍计，之后按 6 倍计。同期的订阅内额度一直按 6 倍估算。Pro 20x（$200）可用 Sol Ultrafast。设备记录中有明确速度时，按该请求的实测档位计算。[OpenAI API 价目表](https://developers.openai.com/api/docs/pricing) · [订阅倍率和 credits](https://learn.chatgpt.com/docs/pricing#speed-multipliers) · [GPT-6.2 档位说明](https://learn.chatgpt.com/docs/whats-new/gpt-62-astra-sol)
 

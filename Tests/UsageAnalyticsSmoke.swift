@@ -561,18 +561,24 @@ struct UsageAnalyticsSmoke {
 
     private static func verifyCurrentCodexPricing(_ prices: UsagePriceBook) {
         let tokens = AnalyticsTokens(input: 1000000, cached: 1000000, output: 1000000)
-        for (name, input, cached, write, output, factor) in [
-            ("gpt-6.2-astra", 8.0, 0.4, 10.0, 40.0, 2.0),
-            ("gpt-6.2-sol", 2.0, 0.1, 2.5, 10.0, 2.0),
-            ("gpt-6.1-terra", 1.0, 0.05, 1.25, 5.0, 2.5)
+        for (name, input, cached, write, output, factor, supportsUltrafast) in [
+            ("gpt-6.3-astra", 8.0, 0.4, 10.0, 40.0, 2.0, false),
+            ("gpt-6.2-astra", 8.0, 0.4, 10.0, 40.0, 2.0, true),
+            ("gpt-6.2-sol", 2.0, 0.1, 2.5, 10.0, 2.0, true),
+            ("gpt-6.1-terra", 1.0, 0.05, 1.25, 5.0, 2.5, false)
         ] {
-            let rate = prices.rate(for: name + "-2026-11-17")!
+            let rate = prices.rate(for: name + "-2026-12-12")!
             precondition(rate.model == name && rate.input == input && rate.cachedInput == cached && rate.cacheWrite == write && rate.output == output)
             precondition(rate.cacheWrite12h == write * 2)
             precondition(prices.rate(for: name + "-preview") == nil && rate.subscriptionMultiplier(for: "priority") == factor)
-            let modes = name == "gpt-6.1-terra" ? [("standard", 1.0), ("priority", factor)] : [("default", 1.0), ("fast", factor), ("ultrafast", 6.0)]
+            var modes = [("default", 1.0), ("fast", factor)]
+            if supportsUltrafast {
+                modes.append(("ultrafast", 6.0))
+            } else {
+                precondition(rate.subscriptionMultiplier(for: "ultrafast") == nil && rate.apiSpeed?["ultrafast"] == nil)
+            }
             let total = modes.reduce(AnalyticsTokens.zero) { sum, _ in sum + tokens }
-            let day = AnalyticsDay(date: "2026-11-17", tokens: total, models: modes.map {
+            let day = AnalyticsDay(date: "2026-12-12", tokens: total, models: modes.map {
                 AnalyticsModel(model: name, speed: $0.0, weight: $0.1 * (input + cached + output) * 25)
             })
             let rows = UsageModelAllocation.estimate(day: day, prices: prices)!
@@ -582,8 +588,11 @@ struct UsageAnalyticsSmoke {
                 precondition(abs(row.credits! - row.dollars * 25) < 0.000001)
             }
             precondition(rate.subscriptionMultiplier(for: "unrecognized") == nil)
-            precondition(rate.unrecordedSpeedRange(at: 1794960000) == 1 ... (modes.last!.1))
+            precondition(rate.unrecordedSpeedRange(at: 1797033600) == 1 ... (modes.last!.1))
         }
+        let latest = prices.rate(for: "gpt-6.3-astra")!
+        precondition(latest.creditInput == 200 && latest.creditCachedInput == 10 && latest.creditOutput == 1000)
+        precondition(latest.subscriptionMultiplier(for: "flex") == nil && latest.apiSpeed?["flex"] == nil)
         let change = ISO8601DateFormatter().date(from: "2027-03-01T08:00:00Z")!
         let astra = prices.rate(for: "gpt-6.2-astra")!
         precondition(astra.unrecordedSpeedRange(at: change.timeIntervalSince1970, plan: .pro20x) == 1 ... 2)

@@ -142,13 +142,7 @@ nonisolated struct UsageDailyValuation {
                 tokens: .init(input: tokens.input - tokens.cached - tokens.cw, cached: tokens.cached, output: tokens.output),
                 requestInputTokens: requestInputTokens == tokens.input ? tokens.input : nil
             )
-            guard tokens.cw > 0 else { return rate.apiCost(for: record, plan: nil) }
-            // 写入凭证没有缓存时长. 长上下文价格表缺少独立写入价格
-            guard let write = rate.cacheWrite, rate.longThreshold.map({ tokens.input <= $0 }) ?? true else { return nil }
-            let base = rate.shortContext.dollars(for: record.tokens)
-            let written = Double(tokens.cw) / 1000000
-            let extended = rate.cacheWrite12h ?? write
-            return (base + written * min(write, extended)) ... (base + written * max(write, extended))
+            return rate.apiCost(for: record, plan: nil, cacheWriteTokens: tokens.cw)
         }
 
         private static func providerDollars(rate: GeminiPriceBook.Rate, at: Double, tokens: GeminiStepTokens) -> ClosedRange<Double> {

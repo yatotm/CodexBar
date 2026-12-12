@@ -174,6 +174,25 @@ struct UsageDailyValueTests {
         #expect(abs(cost.lowerBound - 0.0224) < 1e-8 && cost.lowerBound == cost.upperBound)
     }
 
+    @Test func astraCacheWritesCountTowardTheContextThreshold() throws {
+        func estimate(input: Int64, requestInput: Int64?) throws -> ClosedRange<Double> {
+            var valuation = UsageDailyValuation(prices: .init(bundle: Bundle(for: UsageCenterStore.self)))
+            valuation.add(
+                day: "2026-12-12", provider: "codex", model: "gpt-6.3-astra", auth: "api", at: 1797033600,
+                tokens: .init(input: input, cached: 100000, cacheWrite: 100000, output: 10000),
+                requestInputTokens: requestInput
+            )
+            return try #require(valuation.days.first?.rows.first?.dollars)
+        }
+
+        let short = try estimate(input: 272000, requestInput: 272000)
+        #expect(abs(short.lowerBound - 2.016) < 1e-8 && abs(short.upperBound - 3.016) < 1e-8)
+        let long = try estimate(input: 300000, requestInput: 300000)
+        #expect(abs(long.lowerBound - 4.28) < 1e-8 && abs(long.upperBound - 6.28) < 1e-8)
+        let cumulative = try estimate(input: 300000, requestInput: nil)
+        #expect(abs(cumulative.lowerBound - 2.24) < 1e-8 && cumulative.upperBound == long.upperBound)
+    }
+
     @Test func dailyPricingUsesRequestDateAndPreservesMissingCacheDuration() throws {
         var valuation = UsageDailyValuation(prices: .init(bundle: Bundle(for: UsageCenterStore.self)))
         let promotionEnds: Double = 1796083200

@@ -1,9 +1,34 @@
 {
   "schema": 1,
-  "asOf": "2026-11-26",
+  "asOf": "2026-12-12",
   "apiSource": "https://developers.openai.com/api/docs/pricing",
   "creditSource": "https://learn.chatgpt.com/docs/pricing",
   "rates": [
+    {
+      "model": "gpt-6.3-astra",
+      "input": 8,
+      "cachedInput": 0.4,
+      "cacheWrite": 10,
+      "cacheWrite12h": 20,
+      "output": 40,
+      "longThreshold": 272000,
+      "longContext": {
+        "input": 16,
+        "cachedInput": 0.8,
+        "cacheWrite": 20,
+        "cacheWrite12h": 40,
+        "output": 60
+      },
+      "creditInput": 200,
+      "creditCachedInput": 10,
+      "creditOutput": 1000,
+      "includedSpeed": {
+        "fast": 2
+      },
+      "apiSpeed": {
+        "fast": 2
+      }
+    },
     {
       "model": "gpt-6.2-astra",
       "cacheWrite12h": 20,
