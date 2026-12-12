@@ -66,15 +66,23 @@ nonisolated enum UsageAnalyticsValuation {
         return result
     }
 
-    static func settledWindows(_ windows: [UsageObservedWindow], acrossSources: Bool = false) -> [UsageObservedWindow] {
+    static func settledWindows(
+        _ windows: [UsageObservedWindow], acrossSources: Bool = false, sortedDeviceTimes: [Double] = []
+    ) -> [UsageObservedWindow] {
         var result: [UsageObservedWindow] = []
         for window in merge(windows, acrossSources: acrossSources) {
+            let start = window.resetsAt - 604800
             // 未锚定的零用量窗口截止时间会随空闲或休眠顺延, 原始证据保留在缓存中
             if let previous = result.last, previous.maxUsed == 0,
                window.firstUsed == 0 || previous.firstAt <= window.firstAt,
                window.resetsAt - previous.resetsAt < 604800 {
+                // 百分比为整数, 旧窗口在新起点前已有回执和请求时仍要独立记账
+                if previous.firstAt < start, hasDeviceActivity(in: (previous.resetsAt - 604800) ..< start, times: sortedDeviceTimes) {
+                    result.append(window)
+                    continue
+                }
                 var settled = window
-                let earliestCarry = window.resetsAt - 604800 - 300
+                let earliestCarry = start - 300
                 settled.observations += previous.observations.filter {
                     $0.at >= earliestCarry && (window.maxUsed == 0 || $0.at <= window.firstAt)
                 }
@@ -96,9 +104,8 @@ nonisolated enum UsageAnalyticsValuation {
         let end: Double
     }
 
-    private static func periodWindows(_ source: [UsageObservedWindow], acrossSources: Bool) -> [PeriodWindow] {
-        let windows = settledWindows(source, acrossSources: acrossSources)
-        return windows.enumerated().map { index, window in
+    private static func periodWindows(_ windows: [UsageObservedWindow]) -> [PeriodWindow] {
+        windows.enumerated().map { index, window in
             let next = windows.indices.contains(index + 1) ? windows[index + 1].resetsAt - 604800 : window.resetsAt
             return PeriodWindow(window: window, start: window.resetsAt - 604800, end: min(window.resetsAt, next))
         }
@@ -109,7 +116,12 @@ nonisolated enum UsageAnalyticsValuation {
         tokenSources: [UsageTokenSource] = [], expectedTokenSources: Int = 0, plans: [UsagePlanObservation] = []
     ) -> [UsageAnalyticsPeriod] {
         let cutoff = min(now.timeIntervalSince1970, snapshot.fetchedAt.timeIntervalSince1970)
-        let contexts = periodWindows(snapshot.windows + sourceWindows, acrossSources: !sourceWindows.isEmpty)
+        let deviceTimes = tokenSources.filter(\.evidence.ready).flatMap { source in
+            let through = min(source.evidence.scannedAt, now.timeIntervalSince1970)
+            return source.evidence.records.compactMap { $0.at <= through && $0.tokens.total > 0 ? $0.at : nil }
+        }.sorted()
+        let windows = settledWindows(snapshot.windows + sourceWindows, acrossSources: !sourceWindows.isEmpty, sortedDeviceTimes: deviceTimes)
+        let contexts = periodWindows(windows)
         let days = indexedDays(snapshot.days)
         let estimates = days.mapValues { UsageModelAllocation.estimate(day: $0, prices: prices) }
         let officialDays = days.filter { key, day in (day.tokens?.total ?? 0) > 0 && (estimates[key] ?? nil) != nil }
@@ -123,10 +135,6 @@ nonisolated enum UsageAnalyticsValuation {
             )
             return period
         }
-        let deviceTimes = tokenSources
-            .filter(\.evidence.ready)
-            .flatMap { $0.evidence.records.map(\.at) }
-            .sorted()
         let ledger = CreditLedger(.init(
             days: days,
             estimates: estimates,
@@ -251,6 +259,20 @@ nonisolated enum UsageAnalyticsValuation {
         let deviceTimes: [Double]
         let fetchedAt: Double
         let now: Double
+    }
+
+    private static func hasDeviceActivity(in range: Range<Double>, times: [Double]) -> Bool {
+        var low = 0
+        var high = times.count
+        while low < high {
+            let mid = (low + high) / 2
+            if times[mid] < range.lowerBound {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low < times.count && times[low] < range.upperBound
     }
 
     private struct CreditLedger {
@@ -468,6 +490,10 @@ nonisolated enum UsageAnalyticsValuation {
             var weights: [Double: Double] = [:]
             for context in windows {
                 guard let change = delta(context, from: day.lowerBound, to: day.upperBound) else { return [:] }
+                // 整期未达到 1% 但已有消费时, 日报不能仅按百分比分给相邻周期
+                if context.window.maxUsed == 0, let part = parts[context.window.resetsAt], part.credits.upperBound > 0 {
+                    return [:]
+                }
                 weights[context.window.resetsAt] = change
             }
             let sum = weights.values.reduce(0, +)
@@ -488,21 +514,6 @@ nonisolated enum UsageAnalyticsValuation {
                 return false
             }
             return !hasDeviceActivity(in: previous.end ..< nextStart, times: deviceTimes)
-        }
-
-        private static func hasDeviceActivity(in range: Range<Double>, times: [Double]) -> Bool {
-            guard !times.isEmpty, range.lowerBound < range.upperBound else { return false }
-            var low = 0
-            var high = times.count
-            while low < high {
-                let mid = (low + high) / 2
-                if times[mid] < range.lowerBound {
-                    low = mid + 1
-                } else {
-                    high = mid
-                }
-            }
-            return low < times.count && times[low] < range.upperBound
         }
 
         private static func delta(_ context: PeriodWindow, from start: Double, to end: Double) -> Double? {

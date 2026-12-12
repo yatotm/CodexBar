@@ -980,6 +980,22 @@ struct ControlCenterAndValuationTests {
     }
 
     @Test
+    func repeatedZeroWithFixedDeadlineSurvivesUntilUsageHistoryArrives() throws {
+        let start = 1797033600.0
+        let reset = start + 604800
+        let first = UsageObservedWindow(
+            resetsAt: reset, firstAt: start, firstUsed: 0, lastAt: start, lastUsed: 0, maxUsed: 0,
+            decreased: false, observations: [.init(at: start, used: 0)]
+        )
+        #expect(first.canAdvanceZero(to: reset + 60, at: start + 60))
+        #expect(!first.canAdvanceZero(to: reset, at: start + 60))
+        var second = first
+        second.observations = [.init(at: start + 60, used: 0)]
+        let fixed = try #require(UsageAnalyticsValuation.merge([first, second]).first)
+        #expect(!fixed.canAdvanceZero(to: reset + 43200, at: start + 43200))
+    }
+
+    @Test
     func settledWindowsCollapsesUnanchoredZeroPlaceholdersAcrossSleepGap() {
         let baseReset = 1795960519.0
         let finishedWeek = UsageObservedWindow(

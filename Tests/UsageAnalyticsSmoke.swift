@@ -548,6 +548,27 @@ struct UsageAnalyticsSmoke {
         )
         precondition(busyGap.allSatisfy { $0.creditEstimate?.hasOfficial == false }, "间隙内出现设备活动时不能视为空闲间隙")
 
+        // 自然到期后已有请求但周限仍显示 0%, 随后的重置不能吞掉这段用量
+        let idle = window(0.45 * day, [(0.45 * day, 0)])
+        let small = window(0.5 * day, [(0.5 * day + 5, 0), (0.6 * day, 0)])
+        let midday = window(1.2 * day, [(1.2 * day + 10, 0), (1.3 * day, 1)])
+        let windows = [naturalEnd, idle, small, midday]
+        let usage: [(Double, Int64)] = [(100, 900000), (0.5 * day + 5, 100000), (1.2 * day, 300000)]
+        let lowUsage = periods([daily(0, 200)], windows, logs: usage, fetched: 1.5 * day)
+        precondition(lowUsage.count == 3 && !lowUsage[2].earlyReset && lowUsage[1].earlyReset)
+        precondition(lowUsage[1].start.timeIntervalSince1970 == start + 0.5 * day && lowUsage[1].end == lowUsage[0].start)
+        precondition(lowUsage.map { $0.creditEstimate?.recorded.credits.lowerBound } == [60, 20, 180])
+        precondition(lowUsage[1].usedPercent == 0 && lowUsage[1].creditEstimate?.projected == nil)
+        precondition(lowUsage[1].creditEstimate?.hasOfficial == true && lowUsage[0].creditEstimate?.projected == 240 ... 240)
+        let unmatched = periods([daily(0, 300, 2000000)], windows, logs: usage, fetched: 1.5 * day)
+        precondition(unmatched[1].creditEstimate?.recorded.credits == 20 ... 20 && unmatched[1].creditEstimate?.hasOfficial == false)
+        precondition(unmatched[2].creditEstimate?.recorded.credits == 180 ... 180, "未对齐日报不能按 0% 把已知消费转给上一周")
+        let noSpend = periods([], windows, logs: [usage[0], usage[2]], fetched: 1.5 * day)
+        precondition(noSpend.count == 2, "新周期起点的请求不属于之前的空闲窗口")
+        let lateZero = window(1.2 * day - 14, [(1.2 * day + 9, 0)])
+        let jitter = periods([], [lateZero, midday], logs: [(1.2 * day - 5, 100000)], fetched: 1.5 * day)
+        precondition(jitter.count == 1, "新周期开始后才到的零值回执不能单独切出几秒的周期")
+
         // Token 接近 (<= 2%) 且积分对齐 (<= 5%) 时允许按设备请求份额拆分跨期日
         let closeLogs: [(Double, Int64)] = [(100, 1980000), (day / 2 + 100, 7920000)]
         let closeSplit = periods([daily(0, 2000, 10000000)], [early, restarted], logs: closeLogs, fetched: 2 * day)

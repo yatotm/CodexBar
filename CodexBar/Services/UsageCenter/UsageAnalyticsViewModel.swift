@@ -113,9 +113,7 @@ final class UsageAnalyticsViewModel: ObservableObject {
                     if let snapshot, snapshot.accountKey == latest.accountKey {
                         var previousWindows = snapshot.windows
                         if let incoming = latest.windows.first, latest.windows.count == 1, incoming.maxUsed == 0,
-                           let last = previousWindows.last, last.maxUsed == 0,
-                           incoming.resetsAt >= last.resetsAt - 2, incoming.resetsAt - last.resetsAt < 604800,
-                           incoming.firstAt >= last.firstAt {
+                           previousWindows.last?.canAdvanceZero(to: incoming.resetsAt, at: incoming.firstAt) == true {
                             previousWindows.removeLast()
                         }
                         latest.windows = UsageAnalyticsValuation.merge(previousWindows + latest.windows)
@@ -159,8 +157,7 @@ final class UsageAnalyticsViewModel: ObservableObject {
               let reset = window.resetsAt?.timeIntervalSince1970, let used = window.usedPercent else { return }
         let at = quota.generatedAt.timeIntervalSince1970
         let trailingZero = current.windows.last.flatMap { last -> UsageObservedWindow? in
-            guard last.maxUsed == 0, reset >= last.resetsAt - 2, reset - last.resetsAt < 604800, at >= last.firstAt else { return nil }
-            return last
+            last.canAdvanceZero(to: reset, at: at) ? last : nil
         }
         if let plan = quota.planType ?? quota.account.planType, let activeAccountKey {
             var updated = planHistory
@@ -172,7 +169,8 @@ final class UsageAnalyticsViewModel: ObservableObject {
         }
         if let previous = current.windows.last(where: { abs($0.resetsAt - reset) <= 2 }),
            previous.lastUsed == Double(used), Int(previous.lastAt / 86400) == Int(at / 86400) {
-            return
+            // 多保留一次相同截止时间的零值回执, 区分固定窗口和逐次顺延的占位
+            guard previous.maxUsed == 0, previous.firstAt == previous.lastAt, at > previous.lastAt else { return }
         }
         let sample = UsageObservedWindow(
             resetsAt: reset,

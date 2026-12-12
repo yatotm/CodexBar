@@ -233,6 +233,11 @@ nonisolated struct UsageObservedWindow: Codable, Equatable {
     var maxUsed: Double
     var decreased: Bool
     var observations: [UsageQuotaPoint]
+
+    func canAdvanceZero(to reset: Double, at time: Double) -> Bool {
+        // 同一截止时间已出现多次时保留窗口, 等设备请求到齐后再判定是否空闲
+        maxUsed == 0 && firstAt == lastAt && time >= lastAt && reset - resetsAt > 2 && reset - resetsAt < 604800
+    }
 }
 
 nonisolated struct UsageValueEvidence: Decodable {
