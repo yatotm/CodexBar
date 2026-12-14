@@ -166,13 +166,12 @@ final class CodexActivityMonitor: ObservableObject {
         stopReaderAndClearState()
     }
 
-    func updateSharedSourceHealth(_ requested: Bool) -> Bool {
-        let available = requested && !isSystemSleeping
-        if isMonitoringAvailable != available {
-            isMonitoringAvailable = available
+    func updateSharedSourceHealth(_ requested: Bool, reconciliationComplete: Bool) -> Bool {
+        isActivitySourceHealthy = requested && !isSystemSleeping
+        if isMonitoringAvailable, !isActivitySourceHealthy || !reconciliationComplete {
+            isMonitoringAvailable = false
         }
-        isActivitySourceHealthy = available
-        return available
+        return isActivitySourceHealthy
     }
 
     private func requestMonitoringEnabled(_ isEnabled: Bool) {
@@ -1226,6 +1225,11 @@ final class CodexActivityMonitor: ObservableObject {
         if didChange {
             snapshot = newSnapshot
         }
+        // 先提交对账及异常保护后的快照, 避免重连时短暂使用旧任务申请租约
+        if usesSharedBackend, isActivitySourceHealthy, !isActivityProtectionRecoveryInProgress,
+           isActivityProtectionStateLoaded, !isMonitoringAvailable {
+            isMonitoringAvailable = true
+        }
         if didChange || !events.isEmpty {
             presentationSubject.send(CodexActivityPresentationUpdate(snapshot: newSnapshot, terminalEvents: events))
         }
@@ -1350,7 +1354,7 @@ private extension CodexActivityMonitor {
     }
 
     func sortedTasks(in state: CodexActivityTaskState) -> [CodexActivityTask] {
-        guard !usesSharedBackend || isMonitoringAvailable else { return [] }
+        guard !usesSharedBackend || isActivitySourceHealthy else { return [] }
         return tasks.values
             .filter { $0.state == state }
             .sorted(by: Self.recentFirst(\.lastActivityAt, \.displayID))

@@ -2,7 +2,7 @@
 
 简体中文 | [English](../en/UserGuide/activity-and-hook.md)
 
-Codex 任务来自每台机器自己的官方共享后台；本机、SSH 设备和 Claude 合并到原有任务卡片。Claude 继续使用本地日志和被动 Hook，不主动请求 Anthropic。按任务防睡眠仍只跟随本机 Codex。
+Codex 任务来自每台机器自己的官方共享后台；本机、SSH 设备和 Claude 合并到原有任务卡片。Claude 继续使用本地日志和被动 Hook，不主动请求 Anthropic。随任务防睡眠跟随已启用的本机 Codex、Claude Code 和 Gemini（agy），包括附加目录。
 
 ## 接入方法
 

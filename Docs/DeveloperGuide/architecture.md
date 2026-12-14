@@ -19,7 +19,8 @@ CodexBar 使用 Swift 6、SwiftUI、AppKit，运行于 macOS 15+。唯一 scheme
 Mac CodexBar
   本机共享 socket ─ CodexStatusService ─ 账号 / 额度 / 重置卡
   本机管道 / SSH ─ RemoteActivityController ─ 合并任务显示
-                           └ 本机 Codex ─ CodexActivityMonitor ─ 通知 / 防睡眠
+                           ├ 主目录 Codex ─ CodexActivityMonitor ─ 通知 / 防睡眠
+                           └ 本机探针 ─ Claude Code / agy / 附加目录 ─ 通知 / 防睡眠
   日志统计 / SSH / HTTPS ─ UsageCenterStore ─ 热力图 / 用量中心
   官方账号日明细 + 同账号日志 ─ 周期价值估算
   签名 XPC ─ root Helper ─ 固定睡眠控制 / 自动重置 wake 计划

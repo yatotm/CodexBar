@@ -680,7 +680,7 @@ class ClaudeCodexExecTracker:
             if terminal and ended_at is None and previous[0]["state"] in ("completed", "ended"):
                 ended_at = previous[0]["updatedAt"]
             begin = start or (previous[0]["startedAt"] if previous else now)
-            updated = begin if active else (ended_at or now)
+            updated = max(begin, rollout_progress_time((path,), now) or begin) if active else (ended_at or now)
             if terminal and now - updated >= 600:
                 continue
             task_id = hashlib.sha256("\0".join(("codex", thread, turn)).encode()).hexdigest()
@@ -1271,6 +1271,13 @@ def read_claude_live_tasks(claude_home, collector_mod, now_ts, clocks=None):
             "stateChangedAt": changed or session_time(base.get("stateChangedAt"), now_ts) or started,
             "modelName": model_name
         }
+        if state == "running":
+            # 状态栏重绘不代表进展, 原生会话只采信状态变化和转录事件
+            if proc_status in ("busy", "shell"):
+                progress = max(proc_info["startedAt"] or 0, changed or 0, run_start or 0, evidence.get("last", 0))
+                row["lastProgressAt"] = progress or memo["firstSeen"]
+            else:
+                row["lastProgressAt"] = updated
         if stage:
             row["stage"] = stage
         if event_name:
@@ -1468,9 +1475,15 @@ def read_gemini_live_tasks(gemini_home, collector_mod, now_ts):
         )
         if (is_db_running and now_ts - latest_act < 14400) or is_tail_inflight:
             existing = tasks_by_id.get(sid, {})
+            # 数据库的运行标记可能覆盖整个审批期, 仅有额度的状态栏刷新也可能写成 completed
+            if existing.get("state") in ("waiting", "ended") and float(existing["updatedAt"]) + 2 >= latest_act:
+                continue
             start_ts = existing.get("startedAt") or (tail["startedAt"] if tail else None) or info["modTs"] or (now_ts - 5)
             prev_changed = existing.get("stateChangedAt") if existing.get("state") == "running" else start_ts
             merged = dict(existing)
+            if existing.get("state") != "running":
+                for key in ("hasBlockingInputRequest", "stage", "eventName"):
+                    merged.pop(key, None)
             merged.update({
                 "id": sid,
                 "provider": "gemini",
@@ -1478,6 +1491,7 @@ def read_gemini_live_tasks(gemini_home, collector_mod, now_ts):
                 "project": existing.get("project") if existing.get("project") not in (None, "", "未知", "Gemini") else info["project"],
                 "startedAt": start_ts,
                 "updatedAt": now_ts,
+                "lastProgressAt": min(now_ts, max(latest_act, prev_changed or start_ts)),
                 "stateChangedAt": prev_changed or start_ts,
                 "stage": existing.get("stage") or "thinking",
                 "eventName": existing.get("eventName") or "UserPromptSubmit"
@@ -1519,6 +1533,8 @@ def read_gemini_live_tasks(gemini_home, collector_mod, now_ts):
             "updatedAt": max(started, updated),
             "stateChangedAt": float(item.get("stateChangedAt", min(started, updated)))
         }
+        if state == "running":
+            row["lastProgressAt"] = item.get("lastProgressAt") or row["stateChangedAt"]
         if isinstance(model_val, str) and model_val:
             row["modelName"] = collector_mod.text(model_val, 100)
         if isinstance(effort_val, str) and effort_val:
@@ -1652,6 +1668,9 @@ class LiveTaskReader:
                     continue
         unique = {}
         for task in tasks:
+            if include_primary_codex and task["provider"] != "codex":
+                # Claude 和 agy 的进展时间仅供本机防睡眠使用
+                task.pop("lastProgressAt", None)
             if task["state"] in ("completed", "ended") and now - task["updatedAt"] >= 600:
                 continue
             # 日志副本和重复订阅沿用同一任务 ID, 优先采用可确认的最新状态

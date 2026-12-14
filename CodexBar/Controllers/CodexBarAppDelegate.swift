@@ -64,6 +64,9 @@ final class CodexBarAppDelegate: NSObject, NSApplicationDelegate {
                 codexHookSettings.retireInstalledHooks()
             }
         }
+        usageCenterViewModel.remoteActivity.onLocalProbeUpdate = { [weak self] tasks in
+            self?.keepAliveController.receiveLocalProbeTasks(tasks)
+        }
         observeRefreshSleepState()
         let controller = StatusItemController(
             viewModel: viewModel,
@@ -149,15 +152,13 @@ final class CodexBarAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func observeRefreshSleepState() {
-        connectionGate.start { [weak self] allowed, localAllowed in
+        connectionGate.start(followsActiveTasks: keepAliveController.$followsActiveTasks.eraseToAnyPublisher()) { [weak self] allowed, localAllowed in
             guard let self else { return }
-            usageCenterViewModel.remoteActivity.setConnectionAllowed(allowed, localAllowed: localAllowed)
+            usageCenterViewModel.setConnectionAllowed(allowed, localAllowed: localAllowed)
             if allowed {
                 viewModel.resumeAfterWake()
-                usageCenterViewModel.resumeAfterWake()
             } else {
                 viewModel.pauseForSleep()
-                usageCenterViewModel.pauseForSleep()
             }
             statusItemController?.setWorkflowMaintenanceAllowed(allowed)
         }

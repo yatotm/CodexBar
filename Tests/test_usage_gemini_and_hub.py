@@ -756,6 +756,37 @@ class GeminiAndHubTests(unittest.TestCase):
             thread.join()
             store.close()
 
+    def test_local_progress_ignores_redraws_and_gemini_preserves_explicit_approval(self):
+        now = int(time.time())
+        cid = "agy-test"
+        self.create_gemini_summary_db(cid, "file:///work", status="CASCADE_RUN_STATUS_RUNNING")
+        uid = collector.digest("gemini-session", cid)
+        state = self.gemini / "codexbar-usage/live-state.json"
+        state.parent.mkdir()
+        sessions = self.claude / "sessions"
+        sessions.mkdir()
+        worker = dict(pid=os.getpid(), sessionId="claude-test", status="busy", startedAt=now-7200, statusUpdatedAt=now-300)
+        (sessions / f"{os.getpid()}.json").write_text(json.dumps(worker))
+        homes = dict(codex=self.codex, claude=self.claude, gemini=self.gemini)
+        reader = probe_mod.LiveTaskReader(collector, homes, [], self.root / "state")
+        self.addCleanup(reader.close)
+        for offset in (0, 60):
+            with patch.object(probe_mod.time, "time", return_value=now+offset):
+                collector.capture_claude(json.dumps({"session_id": "claude-test"}), self.claude, statusline=True)
+                snapshot = reader.read_local_snapshot(["claude", "gemini"])
+            tasks = {row["provider"]: row for row in snapshot["tasks"]}
+            self.assertEqual(tasks["claude"]["lastProgressAt"], now-300)
+            self.assertAlmostEqual(tasks["gemini"]["lastProgressAt"], self.now.timestamp(), places=3)
+            self.assertEqual(tasks["gemini"]["updatedAt"], now+offset)
+        for status in ("waiting", "ended"):
+            state.write_text(json.dumps({"tasks": {uid: dict(state=status, startedAt=now-200, updatedAt=now)}}))
+            row, = reader.read_local_snapshot(["gemini"])["tasks"]
+            self.assertEqual(row["state"], status)
+        self.create_gemini_summary_db(cid, "file:///work", status="CASCADE_RUN_STATUS_IDLE")
+        state.write_text(json.dumps({"tasks": {uid: dict(state="completed", startedAt=now-200, updatedAt=now)}}))
+        self.assertEqual(reader.read_local_snapshot(["gemini"])["tasks"][0]["state"], "completed")
+        self.assertNotIn("lastProgressAt", reader.read(["claude"])[0])
+
     def test_live_tasks_merge_quota_and_bad_block_recovery(self):
         now_ts = time.time()
         # 1. Gemini 即使已有旧 live-state, 只要数据库仍为 RUNNING 就持续刷新并从转录尾部补齐模型和 token

@@ -150,13 +150,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hide inactive tasks and exclude them from keep-awake"
+            "value" : "Stalled tasks stop keeping your Mac awake"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "任务长时间没有进展时隐藏并停止参与防睡眠"
+            "value" : "任务长时间没有进展时停止参与防睡眠"
           }
         }
       }
@@ -2630,13 +2630,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "When enabled, CodexBar prevents system sleep while Codex tasks are running and restores normal sleep afterward."
+            "value" : "Local Codex, Claude Code and Gemini (agy) tasks keep your Mac awake even with the lid closed. Normal sleep settings return when the last eligible task finishes."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "开启后, CodexBar 会在 Codex 任务运行时防止系统睡眠, 任务结束后自动恢复"
+            "value" : "本机 Codex, Claude Code 和 Gemini (agy) 任务运行时, Mac 合盖也会保持唤醒. 最后一个符合条件的任务结束后恢复原有睡眠设置"
           }
         }
       }
@@ -4790,13 +4790,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connect the shared service from Codex 0.162.0 or later, or add Claude or remote tasks in Usage Center"
+            "value" : "Connect the local Codex service or enable Claude Code or Gemini (agy) on this Mac in Usage Center. Remote tasks cannot keep this Mac awake."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请连接 Codex 0.162.0 或更新版本的共享后台，或在用量中心接入 Claude、远端任务"
+            "value" : "请连接本机 Codex 共享后台, 或在用量中心启用本机 Claude Code 或 Gemini (agy). 远端任务不参与防睡眠"
           }
         }
       }
@@ -4806,13 +4806,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Task Source Required"
+            "value" : "Local Task Source Required"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要任务来源"
+            "value" : "需要可用的本机任务来源"
           }
         }
       }

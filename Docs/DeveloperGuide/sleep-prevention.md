@@ -7,7 +7,7 @@
 普通 App 进程负责策略和用户界面，CodexBarHelper 只执行受限的系统睡眠与唤醒操作：
 
 ```text
-CodexActivityMonitor
+CodexActivityMonitor + 本机探针快照
   -> KeepAliveController
       -> App IOKit assertion
       -> XPC lease
@@ -104,12 +104,12 @@ App 和 helper 都使用单调递增 generation：
 
 设置提供“关闭、手动、随任务”三种选择，继续使用 `KeepAlive.isEnabled` 和 `KeepAlive.mode`。新安装默认手动模式，但主开关默认关闭；旧安装保留原有按任务行为。
 
-手动模式不依赖 Hook、活动连接或任务数量，任务变化也不重置手动时长。随任务模式只跟随本机 Codex；远端任务和 Claude 展示不直接接管本机电源策略。
+手动模式不依赖任务，任务变化也不重置手动时长。随任务模式合并两路本机状态。主目录 Codex 使用 `CodexActivityMonitor` 对账和保护后的快照，Claude Code、Gemini（agy）和附加目录使用本机探针排除主目录重复任务后的快照。远端任务和面板筛选不参与判定。
 
 [`KeepAliveController.swift`](../../CodexBar/Services/KeepAlive/KeepAliveController.swift) 只有在以下条件全部成立时才建立防睡眠：
 
 - 防睡眠主开关已开启
-- 随任务模式下，活动源已恢复且连接健康，即 `CodexActivityMonitor.isMonitoringAvailable == true`
+- 随任务模式下，至少一个本机来源可用。探针离线时传入 `nil`，在线但没有任务时传入空数组
 - 随任务模式下，至少存在一个符合设置的实时任务
 - CodexBarHelper 已安装并可连接
 - 未触发低电量阈值
@@ -118,7 +118,9 @@ App 和 helper 都使用单调递增 generation：
 
 审批和明确阻塞的提问默认不计入有效任务，用户可以单独开启等待时防睡眠。非阻塞提问和仍有子 Agent 工作的任务继续按运行任务处理。异常会话保护抑制的任务不再维持防睡眠。
 
-活动源断线、休眠或尚未完成恢复时，随任务模式释放防睡眠效果但保留用户开关；恢复可信快照后再按当前任务求值。不能拿旧任务快照继续保持唤醒。
+每一路断线时只撤掉该来源的任务。探针按实际进展时间和已有的静默阈值排除停滞的运行任务，不写入主目录 Codex 的保护记录。等待任务沿用用户选项。全部来源不可用时，释放防睡眠并保留用户开关。
+
+合盖且无工作外屏时，`SystemConnectionGate` 暂停联网刷新和远端连接。在跟随有效任务期间，保留已有的本机监控，以便及时处理任务结束、等待和断线。系统睡眠仍断开本机监控，DarkWake 不会凭旧任务恢复连接。
 
 `KeepAliveController` 会先从运行中和等待批准快照中排除 `isAnonymous` 任务。只有非匿名任务能够进入运行任务集合，启动新一轮最长时长计时或维持防睡眠。
 
@@ -425,11 +427,11 @@ Helper 身份、现有签名授权、`Contents/Resources/CodexBarHelper`、Launc
 
 - 合盖、接电并使用外接显示器时，解除防睡眠不主动熄屏或锁屏
 - 开盖时，解除防睡眠后恢复系统设定的闲置睡眠
-- 无外接显示器且合盖运行时，记录解除防睡眠后系统实际睡眠的时机
+- 逐一用本机 Codex、Claude Code 和 agy 运行任务，确认生效后无外屏合盖。检查任务执行期间持续防睡眠，最后一个任务结束后恢复系统电源管理
 - 手动关闭、任务结束、低电量和时长上限均正确释放租约与断言
 - 运行任务开始和结束时，App assertion 与 CodexBarHelper 租约同步切换
 - 等待设置关闭和开启时，审批、阻塞提问、非阻塞提问及子 Agent 等待分类正确
-- 活动源断开后随任务模式释放，恢复后按新快照重新判断，手动模式不受该门槛影响
+- 两路任务并行时断开一路，确认另一路继续维持防睡眠。断开最后一路后释放，恢复时只使用新快照，手动模式不受影响
 - 显示断言释放失败后有限重试，重新开启不会被旧释放任务关闭
 - 外部先设置 `disablesleep 1` 时，CodexBar 不声明所有权也不恢复为 `0`
 - App 正常退出时恢复 owned 状态

@@ -80,12 +80,27 @@ struct RefreshSleepSmoke {
             ("DarkWake 保留屏幕睡眠门槛", false, true, true, true, false)
         ]
         for scenario in cases {
-            let localAllowed = SystemConnectionGate.allowsLocalActivity(
+            let permissions = SystemConnectionGate.permissions(
                 isSleeping: scenario.sleeping, lidClosed: scenario.closed,
                 areDisplaysSleeping: scenario.screensSleeping,
-                hasAwakeExternalDisplay: scenario.external
+                hasAwakeExternalDisplay: scenario.external,
+                hasNetwork: true, followsActiveTasks: false, wasLocalAllowed: true
             )
-            precondition(localAllowed == scenario.expected, scenario.name)
+            precondition(permissions == (scenario.expected, scenario.expected), scenario.name)
+        }
+        for network in [false, true] {
+            func closedLid(sleeping: Bool, following: Bool, previous: Bool) -> (refresh: Bool, local: Bool) {
+                SystemConnectionGate.permissions(
+                    isSleeping: sleeping, lidClosed: true, areDisplaysSleeping: true, hasAwakeExternalDisplay: false,
+                    hasNetwork: network, followsActiveTasks: following, wasLocalAllowed: previous
+                )
+            }
+            let running = closedLid(sleeping: false, following: true, previous: true)
+            precondition(running == (false, true), "合盖后只保留本机任务监控")
+            precondition(closedLid(sleeping: false, following: false, previous: running.local) == (false, false), "最后一个任务结束后暂停")
+            let asleep = closedLid(sleeping: true, following: true, previous: running.local)
+            precondition(asleep == (false, false), "真正睡眠时必须断开")
+            precondition(closedLid(sleeping: false, following: true, previous: asleep.local) == (false, false), "DarkWake 不恢复旧任务")
         }
     }
 }

@@ -62,9 +62,9 @@ Haptic feedback does not require macOS notification permission, but it does requ
 
 Check in this order:
 
-1. Follow Tasks has a connected local Codex shared service; Manual mode needs no task source
+1. Follow Tasks has a connected local Codex, Claude Code or Gemini (agy) source. Manual mode needs no task source
 2. `Prevent System Sleep` is enabled
-3. Follow Tasks has an eligible local Codex task
+3. Follow Tasks has an eligible local task. Remote and unconfirmed tasks are excluded
 4. If only waiting tasks exist, `Keep Awake While Waiting` is enabled
 5. Settings does not report that CodexBar needs approval to run in the background
 6. Low Battery Protection is not active

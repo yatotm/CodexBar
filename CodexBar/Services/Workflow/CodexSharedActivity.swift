@@ -11,7 +11,7 @@ extension CodexActivityMonitor {
         // 与协议同用 Unix 秒, 避免 Date 往返转换把零间隔舍入为负数
         let receivedAt = now.timeIntervalSince1970
         let recovering = bootstrap || !isMonitoringAvailable || isActivityProtectionRecoveryInProgress || !reconciliationComplete
-        let healthy = updateSharedSourceHealth(available)
+        let healthy = updateSharedSourceHealth(available, reconciliationComplete: reconciliationComplete)
         if !healthy {
             sharedUnconfirmedTasks = tasks.values.filter { $0.state != .suppressed }.map(\.snapshot)
             _ = beginActivityProtectionRecovery()

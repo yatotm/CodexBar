@@ -460,7 +460,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             .combineLatest(usageCenterViewModel.remoteActivity.$enabledSourceIDs)
             .sink { [weak self] sources, sourceIDs in
                 guard !sources.isEmpty else { return }
-                let local = sources.contains { $0.transport == .local && $0.isEnabled && $0.includesCodex && $0.validationError == nil }
+                let local = sources.contains { $0.transport == .local && $0.isEnabled && $0.validationError == nil }
                 let remote = sources.contains { $0.isEnabled && $0.transport != .https && sourceIDs.contains($0.id) && $0.validationError == nil }
                 self?.mainPanelSettings.updateActivitySources(local: local, hasRemote: remote)
             }

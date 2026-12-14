@@ -1,20 +1,22 @@
 # Prevent System Sleep
 
-Builds with an authorized power service provide Manual and Follow Tasks modes. Follow Tasks uses local Codex activity; remote and Claude tasks do not control Mac sleep. Ad-hoc signed builds cannot use the power service.
-
 [简体中文](../../UserGuide/sleep-prevention.md) | English
 
-CodexBar can keep your Mac awake manually or while eligible local Codex tasks run. Disabling the feature, finishing tasks, or triggering protection releases sleep prevention and restores macOS power policy; the app does not explicitly put the Mac to sleep.
+Follow Tasks automatically includes enabled local Codex, Claude Code and Gemini (agy) tasks, including additional directories. Existing users keep their setting. Remote tasks do not control sleep. Manual mode works independently of tasks. Both modes require an authorized power service. Ad-hoc signed builds cannot use it.
 
 ## Enable and Activate
 
-1. In `Settings > Advanced > Prevent System Sleep`, select Manual or Follow Tasks; Follow Tasks needs a connected local Codex shared service
+1. In `Settings > Advanced > Prevent System Sleep`, select Manual or Follow Tasks
 2. Confirm enabling sleep prevention
 3. If background approval is required, click `Open System Settings` and allow CodexBar to run in the background
 
-Sleep prevention requires CodexBar and its authorized background service to be running. Follow Tasks also requires a connected local Codex shared service and an eligible task. Low battery or the duration limit stops it; when conditions recover, task state determines whether it resumes. The keep-awake indicator in the main panel indicates that sleep prevention is active.
+Sleep prevention requires CodexBar and its authorized background service to be running. Follow Tasks needs an eligible task from at least one healthy local source. Other local sources keep working if one disconnects. Low battery or the duration limit stops it; when conditions recover, task state determines whether it resumes. The keep-awake indicator in the main panel indicates that sleep prevention is active.
 
 Anonymous tasks and tasks hidden by Stalled Task Protection do not prevent sleep.
+
+## Working with the lid closed
+
+Once the main panel shows that sleep prevention is active, you can close the lid even without an external display. CodexBar continues checking local tasks while network refreshes and remote sync pause. When the last eligible task finishes, enters an excluded wait, or loses its verified status, CodexBar restores normal power management. macOS determines when to sleep.
 
 ## Options
 
@@ -25,7 +27,7 @@ Click the options button beside the sleep-prevention setting:
 | Keep Awake While Waiting | Remain awake while waiting for your approval | Off | On or off |
 | Keep Display Awake | Prevent display sleep, screen saver, and idle locking | Off | On or off |
 | Keep-Awake Limit | Limit cumulative sleep prevention in one cycle | 12 hours | 1, 2, 4, 8, 12, or 24 hours; unlimited |
-| Stalled Task Protection | Hide running tasks that stop making progress | 1 hour | 30 minutes; 1, 2, or 4 hours |
+| Stalled Task Protection | Exclude stalled tasks from sleep prevention | 1 hour | 30 minutes; 1, 2, or 4 hours |
 | Low Battery Protection | Restore sleep at low charge while on battery | Off | Off; 5%, 10%, 15%, 20%, or 25% |
 
 Low Battery Protection is hidden on Macs without a built-in battery.
@@ -42,11 +44,11 @@ Only time actually preventing sleep is counted; pauses and system sleep are excl
 
 ## Stalled Task Protection
 
-A running task with no progress for the selected duration is hidden from the activity card and Task Center and stops preventing sleep. New progress restores it. Increasing the threshold also restores tasks that no longer exceed it.
+A running task with no progress for the selected duration stops preventing sleep. New progress or a longer threshold can restore eligibility. The activity card and Task Center also hide stalled tasks from the primary Codex directory. Other local tasks remain visible.
 
 Protection follows the main sleep-prevention switch and evaluates only non-anonymous running tasks, not tasks waiting for approval. Evaluation pauses during startup recovery, system sleep, and temporary task-data unavailability.
 
-If notifications are enabled and authorized, CodexBar attempts an alert. Notification failure does not block protection.
+If notifications are enabled and authorized, CodexBar attempts an alert for stalled tasks from the primary Codex directory. Notification failure does not block protection.
 
 ## Low Battery Protection
 
@@ -66,4 +68,4 @@ Back to the [User Guide](README.md).
 
 ## Fork behavior
 
-Sleep prevention uses local Codex tasks, not remote or Claude history. The independent Helper requires fresh authorization and matching signing. Its root recovery state and scheduled-wake owner are isolated from upstream; see the [migration guide](../../UserGuide/migration.md).
+The independent Helper requires fresh authorization and matching signing. Its root recovery state and scheduled-wake owner are isolated from upstream; see the [migration guide](../../UserGuide/migration.md).

@@ -38,7 +38,7 @@ extension KeepAliveController {
         case manual
 
         var title: String {
-            self == .manual ? "手动保持唤醒" : "跟随本机 Codex 任务"
+            self == .manual ? "手动保持唤醒" : "跟随本机任务"
         }
     }
 

@@ -23,7 +23,7 @@ Claude 的 `ActivityCollector.py` 与历史采集器独立。原生 Hook 写入 
 
 Mac 使用独立 SSH 子进程，保留系统主机校验，不使用用户的 SSH 复用连接。快照包含 schema、epoch、revision，最多 500 个会话和 512 KiB；消费后确认版本。重连重新读取完整当前快照，不需要迁移历史游标，也不补发旧通知。断线保留显示但标记未知，重试采用指数退避和随机抖动。
 
-`SystemConnectionGate` 汇合系统与显示器睡眠通知、显示配置变化、IOKit 合盖事件和 `NWPathMonitor`。合盖后，只要有未睡眠且处于活跃或镜像状态的非内置显示器，就允许继续采集；物理屏和虚拟屏使用相同条件，不以显示器数量判断。显示枚举失败、仅注册但未工作、所有外屏熄灭时保持合盖暂停。系统睡眠优先，DarkWake 不清除显示器睡眠状态。网络可用仅允许尝试，SSH 是否接通由真实连接判断；本机 Claude 的任务状态不依赖网络。取消管道唤醒阻塞的后台读取，关闭采集进程，不影响用户终端。
+`SystemConnectionGate` 汇合系统与显示器睡眠通知、显示配置变化、IOKit 合盖事件和 `NWPathMonitor`。合盖后，未睡眠且活跃或处于镜像状态的外屏允许继续采集，物理屏和虚拟屏使用相同条件。没有工作外屏或枚举失败时暂停联网刷新和 SSH，只保留随任务防睡眠所需的本机监控。系统睡眠优先，DarkWake 不清除显示器睡眠状态。取消管道唤醒阻塞的后台读取，关闭采集进程，不影响用户终端。
 
 来源启用状态独立保存在 `RemoteActivity.enabledSourceIDs`，不改变历史数据库或原 Hook 聚合 schema。源编辑页管理共享监听器与 Claude handler，保留其他配置。本机 Codex 自动接入，旧 CodexBar handler 在新来源健康后撤除。远程事件不输入本机 `CodexActivityMonitor`，不参与防睡眠和异常会话保护。
 

@@ -18,11 +18,11 @@ Root thread and turn identify a task. Subagents remain under the parent; waiting
 
 ## Side effects and sleep
 
-Local Codex frames feed the existing monitor for notifications, haptics and local power control. Merged remote/Claude presentation does not feed power decisions. Replayed or reconnected terminal snapshots never generate old notifications or glows. Optional `reconciliationComplete` distinguishes a healthy socket from completed thread checks. Protection and notifications wait for full recovery; failed threads use bounded backoff. Explicit `thread_title` internal threads are excluded. Missing fields retain the prior behavior without changing schema, identity, or storage paths.
+Primary Codex frames feed the existing monitor for notifications, haptics and local power control. The local probe supplies Claude Code, Gemini (agy) and additional directory tasks separately. Power decisions exclude duplicates, remote tasks and panel filters. Replayed or reconnected terminal snapshots never generate old notifications or glows. Optional `reconciliationComplete` distinguishes a healthy socket from completed thread checks. Power control, protection and notifications wait for full recovery of the primary source. Failed threads use bounded backoff. Explicit `thread_title` internal threads are excluded. Missing fields retain the prior behavior without changing schema, identity, or storage paths.
 
 Completed and terminated tasks remain visible for 10 minutes. An explicit backend end time takes precedence; otherwise the first observed terminal time is retained. Repeated polls and late token counts do not extend retention. A later explicit end time may correct the fallback. Historical terminal rows without an existing task or end time are ignored.
 
-Sleep and lid closure without a working external display suspend Mac streams. Physical, virtual and mirrored displays use the same active-state rules; DarkWake does not clear display-sleep gating. Disconnected tasks are uncertain, not terminated.
+Closing the lid without a working external display suspends network refreshes and SSH. Follow Tasks can keep existing local streams open until the last eligible task stops qualifying. System sleep suspends all streams. DarkWake cannot reopen them based on tasks seen before sleep. Disconnected tasks remain unconfirmed.
 
 Protection only considers healthy local running tasks. Heartbeats renew coverage without moving progress timestamps. The existing protection hash and schema 1 file are preserved. Unknown token baselines and incomplete durations remain unavailable.
 

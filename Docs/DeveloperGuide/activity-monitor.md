@@ -44,7 +44,7 @@ Claude 的 `Stop` 和 `SubagentStop` 可通过 `background_tasks` 报告仍在�
 
 ## 本机状态与副作用
 
-本机 Codex 帧交给 `CodexActivityMonitor.receiveSharedTasks`，统一发布通知、触觉和电源状态。`ActivityPresentationModel` 只合并展示，不重复计算本机任务，也不把远端任务交给本机防睡眠。
+主目录 Codex 帧交给 `CodexActivityMonitor.receiveSharedTasks`，完整对账并应用异常保护后才参与防睡眠。本机探针单独提供 Claude Code、Gemini（agy）及附加目录的任务，去掉与主目录重复的任务后交给 `KeepAliveController`。`ActivityPresentationModel` 只合并展示，远端任务和面板标签不影响用电决策。
 
 共享帧的可选 `reconciliationComplete` 区分连接健康与线程核对完成。核对未完成时暂停异常任务判定和实时通知，按线程退避重试；明确标记为 `thread_title` 的内部线程不参与任务。旧帧缺少该字段时沿用原行为，schema、身份和存储位置不变。
 
@@ -56,9 +56,9 @@ Claude 的 `Stop` 和 `SubagentStop` 可通过 `background_tasks` 报告仍在�
 
 ## 休眠与异常保护
 
-`SystemConnectionGate` 在睡眠或合盖且无活跃外屏时关闭 Mac 管道和 SSH；外屏、虚拟屏、镜像屏按工作状态判断。DarkWake 不解除显示睡眠门槛。远端采集器继续记录；Mac 恢复后的第一帧静默对账。
+`SystemConnectionGate` 在合盖且无工作外屏时暂停联网刷新和 SSH。随任务模式仍有符合条件的任务时，保留已有的本机监控，直到最后一个任务不再符合条件。系统睡眠会关闭全部任务连接，DarkWake 不能凭睡前状态重开本机监控。远端采集器继续记录，Mac 恢复后的第一帧静默对账。
 
-断线时本机任务转为待确认，停止按任务防睡眠和异常静默判定，不制造终止记录。恢复只有新健康帧才能解除暂停，旧代次回调一律丢弃。
+断线时该来源的任务转为待确认，暂停其防睡眠和静默判定，不制造终止记录。恢复后只有新健康帧才能解除暂停，旧代次回调一律丢弃。
 
 保护阈值仍为 30 分钟、1、2、4 小时。只有可信的本机运行任务参与，审批等待不参与。心跳只刷新覆盖时间，不改变 `lastProgressAt`。保护哈希沿用旧公式，`ActivityProtection/state.json` schema 保持为 `1`，最长保存 24 小时。
 

@@ -47,11 +47,11 @@ Debug 与 Release 的 bundle ID 分别为 `io.github.yatotm.codexbar.debug` 和 
 
 `RemoteActivityController` 按机器及提供方维护独立连接与健康状态。一台机器的 Codex 断线不能影响 Claude。
 
-本机 Codex 交给 `CodexActivityMonitor.receiveSharedTasks`，统一驱动本机通知、触觉与防睡眠。`ActivityPresentationModel` 合并所有来源，标签只过滤面板，菜单栏图标始终汇总全部任务。远端任务不控制本机电源。
+主目录 Codex 交给 `CodexActivityMonitor.receiveSharedTasks`。防睡眠合并主目录可信快照和本机探针采集的 Claude Code、Gemini（agy）及附加目录任务。`ActivityPresentationModel` 合并所有来源，标签只过滤面板，菜单栏图标始终汇总全部任务。远端任务不控制本机电源。
 
 主任务等待子 Agent 时仍为运行中；审批或明确阻塞的提问才进入等待状态，异步问题只显示待回应数量。元数据顺序为模型、思考深度、机器名。未知 Token 不填零，恢复的历史终态不重播提醒。
 
-`SystemConnectionGate` 在睡眠或合盖且无工作外屏时断开连接，物理屏、虚拟屏和镜像屏统一处理。DarkWake 不解除显示器恢复门槛。远端继续记录，Mac 恢复后静默对账。
+`SystemConnectionGate` 在合盖且无工作外屏时暂停联网刷新和远端连接，只保留随任务防睡眠所需的本机监控。系统睡眠断开全部连接，DarkWake 不解除显示器恢复门槛。远端继续记录，Mac 恢复后静默对账。
 
 ### 历史与价值
 

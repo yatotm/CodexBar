@@ -607,7 +607,7 @@ private extension AppSettingsView {
             keepAliveController.setEnabled(false)
             return
         }
-        if choice == .tasks, !mainPanelSettings.hasActivitySource {
+        if choice == .tasks, !keepAliveController.isActivityMonitoringAvailable {
             needsTaskSource = true
             return
         }
@@ -663,7 +663,7 @@ private extension AppSettingsView {
         if let errorMessage = keepAliveController.errorMessage {
             return SettingsStatusCaption(message: errorMessage, isError: true)
         }
-        guard keepAliveController.mode == .manual || mainPanelSettings.hasActivitySource else {
+        guard keepAliveController.mode == .manual || keepAliveController.isActivityMonitoringAvailable else {
             return SettingsStatusCaption(message: String(localized: "settings.activity-source.required-title"))
         }
 

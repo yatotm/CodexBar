@@ -5,12 +5,45 @@ import IOKit
 import os
 import ServiceManagement
 
+struct KeepAliveTasks: Equatable {
+    private(set) var running = Set<UUID>()
+    private(set) var waiting = Set<UUID>()
+
+    init() {}
+
+    init(codex: CodexActivitySnapshot?, probe: [RemoteActivityTask]?, inactivity: TimeInterval, now: Date = .now) {
+        if let codex {
+            running = KeepAliveController.keepAliveTaskIDs(in: codex.runningTasks)
+            waiting = KeepAliveController.keepAliveTaskIDs(in: codex.waitingTasks)
+        }
+        let timestamp = now.timeIntervalSince1970
+        for task in probe ?? [] where task.isActive && task.isHistoricalTerminal != true {
+            guard task.id.count == 64, task.updatedAt <= timestamp + 60,
+                  timestamp - task.updatedAt < CodexActivityRetention.window else { continue }
+            // agy 和缺少起点的会话可能用最近一次写入时间代替起点, 不能让刷新重置时长上限
+            let start = task.provider == "gemini" || task.lifecycleComplete == false ? 0 : task.startedAt
+            let id = ActivityPresentationModel.taskID(source: "local", task: task.id, startedAt: start)
+            if task.state == "waiting" || task.hasBlockingInputRequest == true {
+                waiting.insert(id)
+            } else if timestamp - (task.lastProgressAt ?? task.updatedAt) < inactivity {
+                running.insert(id)
+            }
+        }
+    }
+
+    func qualifies(whileWaiting: Bool) -> Bool {
+        !running.isEmpty || (whileWaiting && !waiting.isEmpty)
+    }
+}
+
 @MainActor
 final class KeepAliveController: ObservableObject {
     @Published private(set) var mode: Mode
     @Published private(set) var isEnabled: Bool
     @Published private(set) var helperStatus = HelperStatus.notRegistered
     @Published private(set) var isPreventingSleep = false
+    @Published private(set) var followsActiveTasks = false
+    @Published private(set) var isActivityMonitoringAvailable = false
     @Published private(set) var sleepPreventionSource = CodexBarSleepPreventionSource.none
     @Published private(set) var lowBatteryThreshold: LowBatteryThreshold
     /// 是否将审批等待和明确阻塞的提问计入防睡眠
@@ -93,14 +126,8 @@ final class KeepAliveController: ObservableObject {
     private let systemSleepService = SystemSleepService()
     private let powerSourceMonitor = PowerSourceMonitor()
     private let durationLimiter: KeepAliveDurationLimiter
-    /// 不加 @Published: 设置页在根上观察整个控制器, 任务每起停一次都会重算整页 body
-    /// 需要跟着它刷新的只有派生出去的 isLowBatteryBlocking 与 canShowOptions
-    private var hasRunningTasks = false
-    /// 保留仍活跃且已经进入过运行态的任务, 避免普通快照刷新被误判成新任务
-    private var startedRunningTaskIDs = Set<UUID>()
-    /// 最近一份快照中的等待任务, 用于识别等待批准后恢复运行的状态转换
-    /// 开着 keepsAwakeWhileWaiting 时它同时是"有没有任务撑着防睡眠"的另一半输入
-    private var waitingTaskIDs = Set<UUID>()
+    private var localProbeTasks: [RemoteActivityTask]?
+    private var activeTasks = KeepAliveTasks()
     /// 同一 App 进程内跨 XPC 重连保持不变, helper 据此把连接变化与租约所有权分开
     private let helperClientSessionID = UUID().uuidString
     private var connection: NSXPCConnection?
@@ -116,7 +143,7 @@ final class KeepAliveController: ObservableObject {
     private var sleepRetry = SleepPreventionRetry()
     private var helperRegistrationTask: Task<Void, Never>?
     private let helperPackageValidation = HelperPackageValidation()
-    /// 与 hasRunningTasks 同理: 只经由派生状态影响 UI, 自己不发信号
+    /// 只经由派生状态影响 UI, 自己不发信号
     private var isRefreshingHelper = false
     private var isAutoResetRequested = false
     private let autoResetWakeScheduler = AutoResetWakeScheduler()
@@ -133,8 +160,6 @@ final class KeepAliveController: ObservableObject {
     private var isStarted = false
     private var isPreparingForTermination = false
     private var lastLoggedSleepConditions: SleepConditions?
-    /// 订阅参数是发布后的可用状态, 不能在 willSet 回读监控器的旧值
-    private var isActivityMonitoringAvailable: Bool
 
     // MARK: - 生命周期
 
@@ -148,7 +173,6 @@ final class KeepAliveController: ObservableObject {
         mode = defaults.string(forKey: "KeepAlive.mode").flatMap(Mode.init(rawValue:))
             ?? (defaults.object(forKey: Self.enabledKey) == nil ? .manual : .tasks)
         durationLimiter = KeepAliveDurationLimiter(defaults: defaults)
-        isActivityMonitoringAvailable = activityMonitor.isMonitoringAvailable
         isEnabled = KeepAliveHelperConfiguration.supportsHelper && defaults.bool(forKey: Self.enabledKey)
         // 默认关闭: 老版本升上来的用户不该多出一条中断任务的路径
         lowBatteryThreshold = (defaults.object(forKey: Self.lowBatteryThresholdKey) as? Int)
@@ -172,18 +196,10 @@ final class KeepAliveController: ObservableObject {
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
-        // 仅在来源已恢复且连接健康时跟随任务, 临时断线不改写用户开关
-        activityMonitor.$isMonitoringAvailable
-            .removeDuplicates()
-            .sink { [weak self] available in
-                self?.isActivityMonitoringAvailable = available
-                self?.reconcileSleepState(trigger: .statusRefresh)
-            }
-            .store(in: &cancellables)
-
-        activityMonitor.$snapshot
-            .sink { [weak self] snapshot in
-                self?.handleActivitySnapshot(snapshot)
+        // @Published 在 willSet 发值, 必须使用订阅参数判断这一帧的来源健康状态
+        Publishers.CombineLatest3(activityMonitor.$snapshot, activityMonitor.$isMonitoringAvailable, activityMonitor.activityProtectionSettings.$inactivityDuration)
+            .sink { [weak self] snapshot, available, duration in
+                self?.updateTasks(codex: available ? snapshot : nil, inactivity: duration.timeInterval)
             }
             .store(in: &cancellables)
 
@@ -223,8 +239,10 @@ final class KeepAliveController: ObservableObject {
         helperPackageValidation.cancel()
         autoResetWakeScheduler.stop()
         cancelExternalObservation()
-        startedRunningTaskIDs.removeAll()
-        waitingTaskIDs.removeAll()
+        localProbeTasks = nil
+        activeTasks = KeepAliveTasks()
+        assign(false, to: \.isActivityMonitoringAvailable)
+        assign(false, to: \.followsActiveTasks)
         durationLimiter.stop()
         powerSourceMonitor.stop()
         assign(false, to: \.isLowBatteryActive)
@@ -505,28 +523,28 @@ final class KeepAliveController: ObservableObject {
         hasNotifiedLowBattery = false
     }
 
-    private func handleActivitySnapshot(_ snapshot: CodexActivitySnapshot) {
-        let runningTaskIDs = Self.keepAliveTaskIDs(in: snapshot.runningTasks)
-        let currentWaitingTaskIDs = Self.keepAliveTaskIDs(in: snapshot.waitingTasks)
-        let activeTaskIDs = runningTaskIDs.union(currentWaitingTaskIDs)
+    func receiveLocalProbeTasks(_ tasks: [RemoteActivityTask]?) {
+        localProbeTasks = tasks
+        updateTasks(
+            codex: activityMonitor.isMonitoringAvailable ? activityMonitor.snapshot : nil,
+            inactivity: activityMonitor.activityProtectionSettings.inactivityDuration.timeInterval
+        )
+    }
 
-        startedRunningTaskIDs.formIntersection(activeTaskIDs)
-        let newRunningTaskIDs = runningTaskIDs.subtracting(startedRunningTaskIDs)
-        let resumedRunningTaskIDs = runningTaskIDs
-            .intersection(waitingTaskIDs)
-            .subtracting(currentWaitingTaskIDs)
-        startedRunningTaskIDs.formUnion(runningTaskIDs)
-        waitingTaskIDs = currentWaitingTaskIDs
-
-        hasRunningTasks = !runningTaskIDs.isEmpty
-        if mode == .manual {
-            reconcileSleepState(trigger: .taskChanged)
-            return
-        }
-        if activeTaskIDs.isEmpty {
-            durationLimiter.reset()
-        } else if !newRunningTaskIDs.isEmpty || !resumedRunningTaskIDs.isEmpty {
-            restartMaximumDurationPeriod()
+    private func updateTasks(codex: CodexActivitySnapshot?, inactivity: TimeInterval) {
+        let available = codex != nil || localProbeTasks != nil
+        let next = KeepAliveTasks(codex: codex, probe: localProbeTasks, inactivity: inactivity)
+        guard next != activeTasks || available != isActivityMonitoringAvailable else { return }
+        let previous = activeTasks
+        activeTasks = next
+        assign(available, to: \.isActivityMonitoringAvailable)
+        if mode == .tasks {
+            if next.running.isEmpty, next.waiting.isEmpty {
+                durationLimiter.reset()
+            } else if !next.running.isSubset(of: previous.running) {
+                // 新任务和等待后恢复的任务都只在首次进入运行集合时重新计时
+                restartMaximumDurationPeriod()
+            }
         }
         reconcileSleepState(trigger: .taskChanged)
     }
@@ -781,6 +799,8 @@ final class KeepAliveController: ObservableObject {
     /// 让它们各自 @Published 会把整个设置页拖着一起重算
     /// 新增阻断条件时 allowsOptions 那个 switch 必须表态, 于是不会出现"入口亮着却点不动"
     private func publishDerivedState(blockReason: SleepBlockReason?) {
+        // 申请租约期间也要接收任务终态, 不能等 helper 回包才保留监控
+        assign(isEnabled && mode == .tasks && helperStatus == .enabled && hasKeepAliveTasks, to: \.followsActiveTasks)
         assign(blockReason == .lowBattery, to: \.isLowBatteryBlocking)
         assign(Self.allowsOptions(blockReason), to: \.canShowOptions)
         publishNotificationDependencies()
@@ -1434,7 +1454,7 @@ final class KeepAliveController: ObservableObject {
 
     /// 等待回应算不算"有任务"由用户开关决定, 快照与设置两条路径共用这一份规则
     private var hasKeepAliveTasks: Bool {
-        mode == .manual || hasRunningTasks || (keepsAwakeWhileWaiting && !waitingTaskIDs.isEmpty)
+        mode == .manual || activeTasks.qualifies(whileWaiting: keepsAwakeWhileWaiting)
     }
 
     /// 按顺序返回第一个不满足的条件, 全部满足时为 nil

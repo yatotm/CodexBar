@@ -131,7 +131,7 @@ final class UsageCenterViewModel: ObservableObject {
     private var hubLiveRevision: Int64 = 0
     private var failures: [String: Int] = [:]
     private var nextAttempts: [String: Date] = [:]
-    private var isSleeping = false
+    private var isRefreshAllowed = true
     private var isStarted = false
 
     init(refreshDefaults: UserDefaults = .standard) {
@@ -296,31 +296,31 @@ final class UsageCenterViewModel: ObservableObject {
         analytics.stop()
     }
 
-    func pauseForSleep() {
-        guard !isSleeping else { return }
-        isSleeping = true
+    func setConnectionAllowed(_ allowed: Bool, localAllowed: Bool) {
+        remoteActivity.setConnectionAllowed(allowed, localAllowed: localAllowed)
+        // 断网和合盖会暂停刷新, 本机任务管道有独立的开关
+        updateLocalLiveReader()
+        guard isRefreshAllowed != allowed else { return }
+        isRefreshAllowed = allowed
+        if allowed {
+            restartTopologyLoops()
+            refresh(manual: false)
+            scheduleRefresh()
+            analytics.resumeAfterWake()
+            return
+        }
         localQuotaPolling.suspend()
         cancelRefresh()
         timerTask?.cancel()
         timerTask = nil
         hubEventTask?.cancel()
         hubEventTask = nil
-        updateLocalLiveReader()
         Task { await hubClient.stopLanHub() }
         analytics.pauseForSleep()
     }
 
-    func resumeAfterWake() {
-        guard isSleeping else { return }
-        isSleeping = false
-        restartTopologyLoops()
-        refresh(manual: false)
-        scheduleRefresh()
-        analytics.resumeAfterWake()
-    }
-
     func refresh(manual: Bool = true) {
-        guard refreshTask == nil, !isRefreshing, !isSleeping else { return }
+        guard refreshTask == nil, !isRefreshing, isRefreshAllowed else { return }
         isRefreshing = true
         error = nil
         refreshTask = Task { [weak self] in
@@ -477,7 +477,7 @@ final class UsageCenterViewModel: ObservableObject {
         let existingByID = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0) })
         var mappedNodes: [UsageSource] = []
         var mappedStatuses: [String: UsageSourceStatus] = [:]
-        for remote in pulled.nodes {
+        for remote in pulled.nodes where remote.id != "local" {
             var source = existingByID[remote.id] ?? UsageSource(id: remote.id, name: remote.name, transport: .probe)
             source.transport = .probe
             source.name = remote.name.isEmpty ? source.name : remote.name
@@ -539,7 +539,7 @@ final class UsageCenterViewModel: ObservableObject {
         hubEventTask?.cancel()
         hubEventTask = nil
         updateLocalLiveReader()
-        guard !isSleeping else { return }
+        guard isRefreshAllowed else { return }
         guard topologyMode != .localOnly else {
             Task { await hubClient.stopLanHub() }
             hubHealthy = nil
@@ -577,16 +577,18 @@ final class UsageCenterViewModel: ObservableObject {
 
     private func updateLocalLiveReader() {
         let local = sources.first { source in
-            source.id == "local" && source.transport == .local && source.isEnabled
+            source.id == "local" && source.transport == .local && source.isEnabled && source.validationError == nil
                 && (source.includesClaude || source.includesGemini
                     || (source.includesCodex && source.additionalDirectories?.contains { $0.provider == .codex } == true))
         }
-        let target = isStarted && !isSleeping ? local : nil
+        let target = isStarted && remoteActivity.canReadLocal ? local : nil
         guard target != localLiveSource else { return }
         let previous = localLiveTask
         previous?.cancel()
         localLiveSource = target
-        remoteActivity.invalidateLocalProbe(clearTasks: !isSleeping)
+        if !isStarted || remoteActivity.canReadLocal {
+            remoteActivity.invalidateLocalProbe(clearTasks: true)
+        }
         guard let target else { return }
         localLiveTask = Task { [weak self] in
             // 先等旧进程关闭套接字, 防止配置切换后同时订阅同一目录
@@ -616,6 +618,7 @@ final class UsageCenterViewModel: ObservableObject {
 
     private func applyLocalSnapshot(_ snapshot: UsageCollectorClient.LocalActivitySnapshot, accountAtRead: String?) {
         remoteActivity.applyProbeSnapshot(sourceID: "local", tasks: snapshot.tasks, isOnline: true, emitLiveNotifications: true)
+        guard isRefreshAllowed else { return }
         // 主动额度查询可能在读取快照期间切换账号
         let staleGemini = accountAtRead != localLiveGeminiAccount && snapshot.geminiAccountKey != localLiveGeminiAccount
         if !staleGemini, let account = snapshot.geminiAccountKey, account != localLiveGeminiAccount {
@@ -627,13 +630,13 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     private func updateLocalGeminiQuotaPolling() {
-        guard localGeminiQuotaProbeEnabled, isStarted, !isSleeping else {
+        guard localGeminiQuotaProbeEnabled, isStarted, isRefreshAllowed else {
             localQuotaPolling.suspend()
             return
         }
         let local = sources.first { $0.id == "local" && $0.transport == .local }
         localQuotaPolling.update(source: local, account: currentLocalGeminiAccount) { [weak self] observation, account in
-            guard let self, !Task.isCancelled, isStarted, !isSleeping, localGeminiQuotaProbeEnabled else { return }
+            guard let self, !Task.isCancelled, isStarted, isRefreshAllowed, localGeminiQuotaProbeEnabled else { return }
             if localGeminiQuotaProbeFailed {
                 localGeminiQuotaProbeFailed = false
             }
@@ -646,7 +649,7 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     private func acceptActiveGeminiQuota(_ observation: UsageQuotaObservation, for account: String) async {
-        guard localGeminiQuotaProbeEnabled, !isSleeping, !Task.isCancelled, observation.accountKey == account,
+        guard localGeminiQuotaProbeEnabled, isRefreshAllowed, !Task.isCancelled, observation.accountKey == account,
               let local = sources.first(where: { $0.id == "local" && $0.transport == .local && UsageMenuScope.gemini.includes($0) }) else { return }
         do {
             guard try await client.recordLocalGeminiQuota(observation, source: local) else { return }
@@ -705,7 +708,7 @@ final class UsageCenterViewModel: ObservableObject {
                 refresh(manual: false)
             }
         }
-        for remote in events.nodes {
+        for remote in events.nodes where remote.id != "local" {
             var st = statuses[remote.id] ?? UsageSourceStatus()
             st.lastSuccess = remote.lastSeenAt.map { Date(timeIntervalSince1970: $0) } ?? st.lastSuccess
             st.quotas = remote.quotas
@@ -1094,7 +1097,7 @@ final class UsageCenterViewModel: ObservableObject {
 
     private func scheduleRefresh() {
         timerTask?.cancel()
-        guard automaticRefresh, !isSleeping else { return }
+        guard automaticRefresh, isRefreshAllowed else { return }
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }

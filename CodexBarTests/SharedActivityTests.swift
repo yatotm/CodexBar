@@ -112,16 +112,20 @@ struct SharedActivityTests {
         }
         monitor.receiveSharedTasks([], available: true, bootstrap: true, reconciliationComplete: false, now: now)
         #expect(monitor.isActivityProtectionRecoveryInProgress)
+        #expect(!monitor.isMonitoringAvailable)
         var oldTask = task(at: now.addingTimeInterval(-7200))
         oldTask.protectionIdentifier = CodexActivityTaskKey.turn(session: "recovering", turn: "turn").activityProtectionIdentifier
         for offset in [0.0, 5] {
             monitor.receiveSharedTasks([oldTask], available: true, bootstrap: false, reconciliationComplete: false, now: now.addingTimeInterval(offset))
             #expect(monitor.snapshot.runningTasks.count == 1)
+            #expect(!monitor.isMonitoringAvailable)
             #expect(monitor.inactivityCheckTask == nil)
             #expect(monitor.activityProtectionRecords.isEmpty)
         }
         monitor.receiveSharedTasks([oldTask], available: true, bootstrap: false, reconciliationComplete: true, now: now.addingTimeInterval(10))
         #expect(!monitor.isActivityProtectionRecoveryInProgress)
+        #expect(monitor.isMonitoringAvailable)
+        #expect(monitor.snapshot.runningTasks.isEmpty)
         #expect(monitor.tasks.values.first?.state == .suppressed)
         #expect(notices == 0)
         await monitor.activityProtectionPersistenceTask?.value

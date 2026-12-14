@@ -2,7 +2,7 @@
 
 [简体中文](../../UserGuide/activity-and-hook.md) | English
 
-Codex tasks come from the official shared service on each machine. Local, SSH, and Claude tasks share the original task card. Claude continues using local logs and passive Hooks without Anthropic requests. Task-based sleep prevention still follows local Codex only.
+Codex tasks come from the official shared service on each machine. Local, SSH, and Claude tasks share the original task card. Claude continues using local logs and passive Hooks without Anthropic requests. Follow Tasks includes enabled local Codex, Claude Code and Gemini (agy) tasks from primary and additional directories.
 
 ## Connect Tasks
 

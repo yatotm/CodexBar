@@ -317,6 +317,8 @@ nonisolated enum ActivityStreamClient {
 final class RemoteActivityController: ObservableObject {
     var onTransition: ((String, RemoteActivityTask) -> Void)?
     var onLocalCodexUpdate: (([RemoteActivityTask], Bool, Bool, Bool) -> Void)?
+    /// nil 表示本机探针不可用, 空数组表示在线且没有任务
+    var onLocalProbeUpdate: (([RemoteActivityTask]?) -> Void)?
     private let terminalSubject = PassthroughSubject<(String, RemoteActivityTask), Never>()
     var terminalPublisher: AnyPublisher<(String, RemoteActivityTask), Never> {
         terminalSubject.eraseToAnyPublisher()
@@ -335,7 +337,7 @@ final class RemoteActivityController: ObservableObject {
     private var preparedBackends: Set<String> = []
     private var reconciledBackends: Set<String> = []
     private var canConnect = false
-    private var canReadLocal = false
+    private(set) var canReadLocal = false
     private static let settingsKey = "RemoteActivity.enabledSourceIDs"
 
     init(defaults: UserDefaults = .standard) {
@@ -365,6 +367,9 @@ final class RemoteActivityController: ObservableObject {
     func setConnectionAllowed(_ allowed: Bool, localAllowed: Bool) {
         canConnect = allowed
         canReadLocal = localAllowed
+        if !localAllowed, probeConnected.contains("local") {
+            invalidateLocalProbe(clearTasks: false)
+        }
         reconcile()
     }
 
@@ -382,6 +387,7 @@ final class RemoteActivityController: ObservableObject {
         canConnect = false
         canReadLocal = false
         probeConnected.removeAll()
+        onLocalProbeUpdate?(nil)
         reconcile()
     }
 
@@ -463,6 +469,14 @@ final class RemoteActivityController: ObservableObject {
         if tasks[sourceID] != merged {
             tasks[sourceID] = merged
         }
+        guard sourceID == "local" else { return }
+        // 仅传递本机读取进程的快照, 主目录已由 CodexActivityMonitor 负责过滤和保护
+        guard canReadLocal, probeConnected.contains(sourceID),
+              let local = sources.first(where: { $0.id == sourceID && $0.transport == .local && $0.isEnabled }) else {
+            onLocalProbeUpdate?(nil)
+            return
+        }
+        onLocalProbeUpdate?(probeItems.filter { local.includesProvider($0.provider) })
     }
 
     nonisolated static func taskConnectionState(sourceID: String, provider: String, states: [String: String]) -> String? {

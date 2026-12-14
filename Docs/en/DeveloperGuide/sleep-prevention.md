@@ -7,7 +7,7 @@
 The regular app process owns policy and UI. CodexBarHelper executes only constrained system sleep and wake operations:
 
 ```text
-CodexActivityMonitor
+CodexActivityMonitor + local probe snapshot
   -> KeepAliveController
       -> App IOKit assertion
       -> XPC lease
@@ -104,12 +104,12 @@ Both app and helper use monotonically increasing generations:
 
 Settings offers Off, Manual, and Follow Tasks, retaining `KeepAlive.isEnabled` and `KeepAlive.mode`. New installations default to Manual mode with the feature off; existing installations retain task-following behavior.
 
-Manual mode does not depend on Hooks, activity connectivity, or task count, and task changes do not restart its duration. Follow Tasks uses local Codex activity; remote and Claude task presentation does not directly control the Mac's power policy.
+Manual mode works independently of tasks, and task changes do not restart its timer. Follow Tasks combines reconciled primary Codex activity with local Claude Code, Gemini (agy) and additional directory tasks from the local probe. Remote tasks and tab selection have no effect on power decisions.
 
 [`KeepAliveController.swift`](../../../CodexBar/Services/KeepAlive/KeepAliveController.swift) establishes sleep prevention only when all conditions hold:
 
 - Prevent System Sleep is enabled
-- In Follow Tasks mode, the activity source has recovered and is healthy: `CodexActivityMonitor.isMonitoringAvailable == true`
+- In Follow Tasks mode, at least one local source is healthy. The probe reports `nil` when offline and an empty array when online without tasks
 - In Follow Tasks mode, at least one live task qualifies under settings
 - CodexBarHelper is installed and connectable
 - The low-battery threshold is not active
@@ -118,7 +118,9 @@ Manual mode does not depend on Hooks, activity connectivity, or task count, and 
 
 Approval waits and explicitly blocking questions do not qualify by default; the waiting option can include them. Nonblocking questions and tasks with working subagents remain running. Tasks suppressed by Activity Protection do not maintain sleep prevention.
 
-Disconnected, sleeping, or recovering activity sources release task-based prevention without rewriting user intent. Resume only after trusted snapshots recover; an old task snapshot cannot justify keeping the Mac awake.
+Each disconnected source loses eligibility independently. The local probe uses progress timestamps and the configured inactivity interval to exclude stalled running tasks without writing primary Codex protection records. Losing all local sources releases sleep prevention and preserves the setting.
+
+When the lid closes without a working external display, `SystemConnectionGate` pauses network refreshes and remote connections. Existing local monitoring continues while following an eligible task so completion, waiting and disconnection can release the lease. System sleep suspends all streams. DarkWake cannot reopen them based on pre-sleep tasks.
 
 `KeepAliveController` first removes `isAnonymous` tasks from running and waiting snapshots. Only non-anonymous tasks can enter active sets, begin a new duration period, or keep sleep prevention alive.
 
@@ -426,10 +428,10 @@ Validation must cover:
 - App assertion and CodexBarHelper lease switch together when a running task starts and ends
 - With the lid closed, AC power connected, and external displays in use, task completion releases sleep prevention without explicitly sleeping the displays or locking the screen
 - With the lid open, task completion restores the configured system idle-sleep policy
-- With the lid closed and no external displays, record when the system actually sleeps after task completion
+- Test local Codex, Claude Code and agy separately. Close the lid without an external display after prevention takes effect and verify normal power management resumes after the last eligible task finishes
 - Disabling sleep prevention, low battery, and the duration limit release leases and assertions without requesting software sleep
 - Approval waits, blocking questions, nonblocking questions, and subagent waits are classified correctly with the waiting option off and on
-- Activity loss releases task-based prevention; recovery uses fresh state, while Manual mode remains independent
+- With two local sources active, disconnect one and check that the other keeps the Mac awake. Disconnect the last source to release prevention. Recovery uses fresh state and Manual mode remains independent
 - Failed display releases retry finitely and cannot disable a newly reenabled assertion
 - If an external source sets `disablesleep 1` first, CodexBar neither claims ownership nor restores `0`
 - Normal app exit restores owned state

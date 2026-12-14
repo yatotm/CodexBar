@@ -4,7 +4,7 @@ import CoreGraphics
 import IOKit
 import Network
 
-/// 合盖后只在外部显示器仍工作时继续采集, 系统睡眠始终优先
+/// 合盖时可以保留正在支撑防睡眠的本机任务流, 系统睡眠始终优先
 @MainActor
 final class SystemConnectionGate {
     private var observations = Set<AnyCancellable>()
@@ -15,12 +15,21 @@ final class SystemConnectionGate {
     private var isSleeping = false
     private var areDisplaysSleeping = false
     private var hasNetwork = false
+    private var followsActiveTasks = false
     private var lastAllowed: Bool?
     private var lastLocalAllowed: Bool?
     private var onChange: ((Bool, Bool) -> Void)?
 
-    func start(onChange: @escaping (Bool, Bool) -> Void) {
+    func start(followsActiveTasks: AnyPublisher<Bool, Never>, onChange: @escaping (Bool, Bool) -> Void) {
         self.onChange = onChange
+        followsActiveTasks.sink { [weak self] active in
+            guard let self, active != self.followsActiveTasks else { return }
+            self.followsActiveTasks = active
+            // 断开会同步回写来源健康状态, 等当前任务快照发布完再收起连接
+            if !active {
+                DispatchQueue.main.async { [weak self] in self?.publish() }
+            }
+        }.store(in: &observations)
         let center = NSWorkspace.shared.notificationCenter
         center.publisher(for: NSWorkspace.willSleepNotification).sink { [weak self] _ in
             MainActor.assumeIsolated {
@@ -96,26 +105,34 @@ final class SystemConnectionGate {
         let closed = rootDomain != 0
             ? (IORegistryEntryCreateCFProperty(rootDomain, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber)?.boolValue ?? false
             : false
-        let localAllowed = Self.allowsLocalActivity(
+        let (allowed, localAllowed) = Self.permissions(
             isSleeping: isSleeping,
             lidClosed: closed,
             areDisplaysSleeping: areDisplaysSleeping,
-            hasAwakeExternalDisplay: closed && !isSleeping && !areDisplaysSleeping && Self.hasAwakeExternalDisplay()
+            hasAwakeExternalDisplay: closed && !isSleeping && !areDisplaysSleeping && Self.hasAwakeExternalDisplay(),
+            hasNetwork: hasNetwork,
+            followsActiveTasks: followsActiveTasks,
+            wasLocalAllowed: lastLocalAllowed == true
         )
-        let allowed = localAllowed && hasNetwork
         guard allowed != lastAllowed || localAllowed != lastLocalAllowed else { return }
         lastAllowed = allowed
         lastLocalAllowed = localAllowed
         onChange?(allowed, localAllowed)
     }
 
-    nonisolated static func allowsLocalActivity(
+    nonisolated static func permissions(
         isSleeping: Bool,
         lidClosed: Bool,
         areDisplaysSleeping: Bool,
-        hasAwakeExternalDisplay: Bool
-    ) -> Bool {
-        !isSleeping && (!lidClosed || (!areDisplaysSleeping && hasAwakeExternalDisplay))
+        hasAwakeExternalDisplay: Bool,
+        hasNetwork: Bool,
+        followsActiveTasks: Bool,
+        wasLocalAllowed: Bool
+    ) -> (refresh: Bool, local: Bool) {
+        guard !isSleeping else { return (false, false) }
+        let displayAllowed = !lidClosed || (!areDisplaysSleeping && hasAwakeExternalDisplay)
+        // 只延续已有监控, DarkWake 不能靠睡前的任务状态重新打开连接
+        return (displayAllowed && hasNetwork, displayAllowed || (wasLocalAllowed && followsActiveTasks))
     }
 
     nonisolated static func isAwakeExternalDisplay(

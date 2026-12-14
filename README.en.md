@@ -54,7 +54,7 @@ Codex account polling supports 1, 2, 3, 5, or 10-minute intervals and follows th
 
 ### Let long-running tasks finish
 
-- Keep awake manually or while eligible local Codex tasks are active
+- Keep the Mac awake manually or while local Codex, Claude Code or Gemini (agy) tasks run, even with the lid closed
 - Optionally stay awake while waiting for approval or keep the display awake as well
 - Set a keep-awake time limit, low-battery protection, and stalled task protection
 - Restore macOS power management when sleep prevention ends, without explicitly putting the Mac to sleep
@@ -73,7 +73,7 @@ Codex account polling supports 1, 2, 3, 5, or 10-minute intervals and follows th
 - Aggregate local and SSH logs, with daily charts and model, input/output, and cache breakdowns
 - Use optional Linux timers or a Docker/HTTPS collector; VPS collection continues while the Mac sleeps
 - Read existing Claude quota caches without sending additional Anthropic requests
-- Continue closed-lid work on an awake external or virtual display; pause during system sleep or when no external display is working
+- Pause network refreshes during system sleep or when the lid is closed without a working external or virtual display
 - Estimate subscription value from official analytics, falling back to account-matched device logs when daily data is delayed; handle early resets and plan changes
 
 The new Usage Center currently uses Chinese. See the [usage guide](Docs/UserGuide/usage-center.md) and [Linux collector guide](Collector/README.md) for setup and data boundaries. Estimates are not billing statements.

@@ -6,6 +6,7 @@ struct CodexActivityTaskTests {
         let task = makeTask(TestFixtures.event(session: nil))
         #expect(task.key.isAnonymous)
         #expect(task.key.activityProtectionIdentifier == nil)
+        #expect(KeepAliveController.keepAliveTaskIDs(in: [task.snapshot]).isEmpty)
         #expect(!task.snapshot.showsPreciseDuration)
         #expect(task.preciseDuration(until: TestFixtures.now.addingTimeInterval(60)) == nil)
     }

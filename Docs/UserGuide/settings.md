@@ -59,7 +59,7 @@
 | Codex 额度刷新 | 选择 1、2、3、5 或 10 分钟更新一次账户额度 | 1 分钟 |
 | [系统通知](notifications.md) | 配置通知类型、阈值、音效和触觉反馈 | 总开关关闭 |
 | 自动重置 | 提前使用即将过期的留存重置 | 关闭，提前 30 分钟 |
-| [防止系统睡眠](sleep-prevention.md) | 选择关闭、手动保持唤醒或跟随本机 Codex 任务 | 关闭 |
+| [防止系统睡眠](sleep-prevention.md) | 选择关闭、手动保持唤醒或跟随本机 Codex、Claude Code 和 Gemini（agy）任务 | 关闭 |
 | [重建数据](sync-data-privacy.md#重建数据) | 重新计算所选日期的 Hook 统计 | 手动操作 |
 
 ### 代理
