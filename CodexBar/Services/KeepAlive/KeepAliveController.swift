@@ -5,37 +5,6 @@ import IOKit
 import os
 import ServiceManagement
 
-struct KeepAliveTasks: Equatable {
-    private(set) var running = Set<UUID>()
-    private(set) var waiting = Set<UUID>()
-
-    init() {}
-
-    init(codex: CodexActivitySnapshot?, probe: [RemoteActivityTask]?, inactivity: TimeInterval, now: Date = .now) {
-        if let codex {
-            running = KeepAliveController.keepAliveTaskIDs(in: codex.runningTasks)
-            waiting = KeepAliveController.keepAliveTaskIDs(in: codex.waitingTasks)
-        }
-        let timestamp = now.timeIntervalSince1970
-        for task in probe ?? [] where task.isActive && task.isHistoricalTerminal != true {
-            guard task.id.count == 64, task.updatedAt <= timestamp + 60,
-                  timestamp - task.updatedAt < CodexActivityRetention.window else { continue }
-            // agy 和缺少起点的会话可能用最近一次写入时间代替起点, 不能让刷新重置时长上限
-            let start = task.provider == "gemini" || task.lifecycleComplete == false ? 0 : task.startedAt
-            let id = ActivityPresentationModel.taskID(source: "local", task: task.id, startedAt: start)
-            if task.state == "waiting" || task.hasBlockingInputRequest == true {
-                waiting.insert(id)
-            } else if timestamp - (task.lastProgressAt ?? task.updatedAt) < inactivity {
-                running.insert(id)
-            }
-        }
-    }
-
-    func qualifies(whileWaiting: Bool) -> Bool {
-        !running.isEmpty || (whileWaiting && !waiting.isEmpty)
-    }
-}
-
 @MainActor
 final class KeepAliveController: ObservableObject {
     @Published private(set) var mode: Mode
@@ -43,6 +12,7 @@ final class KeepAliveController: ObservableObject {
     @Published private(set) var helperStatus = HelperStatus.notRegistered
     @Published private(set) var isPreventingSleep = false
     @Published private(set) var followsActiveTasks = false
+    @Published private(set) var taskDelay: KeepAliveTaskDelay?
     @Published private(set) var isActivityMonitoringAvailable = false
     @Published private(set) var sleepPreventionSource = CodexBarSleepPreventionSource.none
     @Published private(set) var lowBatteryThreshold: LowBatteryThreshold
@@ -188,20 +158,15 @@ final class KeepAliveController: ObservableObject {
     }
 
     func start() {
-        guard !isStarted else {
-            return
-        }
+        guard !isStarted else { return }
         isStarted = true
         helperPackageValidation.objectWillChange
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
-        // @Published 在 willSet 发值, 必须使用订阅参数判断这一帧的来源健康状态
-        Publishers.CombineLatest3(activityMonitor.$snapshot, activityMonitor.$isMonitoringAvailable, activityMonitor.activityProtectionSettings.$inactivityDuration)
-            .sink { [weak self] snapshot, available, duration in
-                self?.updateTasks(codex: available ? snapshot : nil, inactivity: duration.timeInterval)
-            }
-            .store(in: &cancellables)
+        activityMonitor.observeKeepAliveTasks(storingIn: &cancellables) { [weak self] snapshot, inactivity, terminalIDs in
+            self?.updateTasks(codex: snapshot, inactivity: inactivity, terminalIDs: terminalIDs)
+        }
 
         powerSourceMonitor.start { [weak self] in
             self?.handlePowerSourceChange()
@@ -229,10 +194,9 @@ final class KeepAliveController: ObservableObject {
     }
 
     func stop() {
-        guard isStarted else {
-            return
-        }
+        guard isStarted else { return }
         isStarted = false
+        cancelTaskDelay()
         cancellables.removeAll()
         cancelRetryTask()
         cancelHelperRegistrationTask()
@@ -263,6 +227,7 @@ final class KeepAliveController: ObservableObject {
         }
 
         isPreparingForTermination = true
+        cancelTaskDelay()
         cancelRetryTask()
         cancelHelperRegistrationTask()
         cancelExternalObservation()
@@ -314,9 +279,7 @@ final class KeepAliveController: ObservableObject {
         guard !enabled || (KeepAliveHelperConfiguration.supportsHelper && (mode == .manual || isActivityMonitoringAvailable)) else {
             return
         }
-        guard enabled != isEnabled else {
-            return
-        }
+        guard enabled != isEnabled else { return }
 
         AppLog.keepAlive.notice("KeepAlive 开关变更: enabled=\(enabled ? 1 : 0)")
         isEnabled = enabled
@@ -328,6 +291,7 @@ final class KeepAliveController: ObservableObject {
         if enabled {
             ensureHelperRegistration()
         } else {
+            cancelTaskDelay()
             durationLimiter.reset()
         }
         reconcileSleepState(trigger: .settings)
@@ -335,6 +299,7 @@ final class KeepAliveController: ObservableObject {
 
     func setMode(_ mode: Mode) {
         guard mode != self.mode else { return }
+        cancelTaskDelay()
         self.mode = mode
         defaults.set(mode.rawValue, forKey: "KeepAlive.mode")
         durationLimiter.restart(isPreventingSleep: isPreventingSleep)
@@ -350,13 +315,14 @@ final class KeepAliveController: ObservableObject {
     /// 只改"哪些任务算数", 不参与拦截判定
     /// 所以它不进 sleepBlockReason: 关着它时审批中的任务报的仍然是 noTasks, 与没有任务同一回事
     func setKeepsAwakeWhileWaiting(_ enabled: Bool) {
-        guard enabled != keepsAwakeWhileWaiting else {
-            return
-        }
+        guard enabled != keepsAwakeWhileWaiting else { return }
 
         AppLog.keepAlive.notice("KeepAlive 等待回应时保持防睡眠变更: enabled=\(enabled ? 1 : 0)")
         keepsAwakeWhileWaiting = enabled
         defaults.set(enabled, forKey: Self.keepsAwakeWhileWaitingKey)
+        if enabled, !activeTasks.waiting.isEmpty {
+            cancelTaskDelay()
+        }
         // 快照不会因为改设置重发一次, 等待中的任务只能在这里重新求值
         reconcileSleepState(trigger: .settings)
     }
@@ -527,35 +493,61 @@ final class KeepAliveController: ObservableObject {
         localProbeTasks = tasks
         updateTasks(
             codex: activityMonitor.isMonitoringAvailable ? activityMonitor.snapshot : nil,
-            inactivity: activityMonitor.activityProtectionSettings.inactivityDuration.timeInterval
+            inactivity: activityMonitor.activityProtectionSettings.inactivityDuration.timeInterval,
+            source: .probe
         )
     }
 
-    private func updateTasks(codex: CodexActivitySnapshot?, inactivity: TimeInterval) {
+    private func updateTasks(
+        codex: CodexActivitySnapshot?, inactivity: TimeInterval,
+        source: KeepAliveTaskDelay.Source = .codex, terminalIDs: Set<UUID> = []
+    ) {
         let available = codex != nil || localProbeTasks != nil
         let next = KeepAliveTasks(codex: codex, probe: localProbeTasks, inactivity: inactivity)
-        guard next != activeTasks || available != isActivityMonitoringAvailable else { return }
-        let previous = activeTasks
-        activeTasks = next
-        assign(available, to: \.isActivityMonitoringAvailable)
+        let cancelsDelay = taskDelay?.shouldCancel(
+            current: next, whileWaiting: keepsAwakeWhileWaiting, codexAvailable: codex != nil, probeAvailable: localProbeTasks != nil
+        ) == true
+        guard next != activeTasks || available != isActivityMonitoringAvailable || cancelsDelay else { return }
         if mode == .tasks {
-            if next.running.isEmpty, next.waiting.isEmpty {
+            if cancelsDelay {
+                cancelTaskDelay()
+            } else if shouldDisableSleep, appliedSleepPreventionRequested == true, taskDelay == nil,
+                      let delay = KeepAliveTaskDelay(
+                          after: activeTasks, current: next, whileWaiting: keepsAwakeWhileWaiting, source: source,
+                          terminalIDs: source == .probe ? KeepAliveTasks.probeTerminalIDs(localProbeTasks ?? []) : terminalIDs
+                      ) {
+                startTaskDelay(delay)
+            }
+            if next.isEmpty, taskDelay == nil {
                 durationLimiter.reset()
-            } else if !next.running.isSubset(of: previous.running) {
+            } else if isEnabled, !next.running.isSubset(of: activeTasks.running) {
                 // 新任务和等待后恢复的任务都只在首次进入运行集合时重新计时
-                restartMaximumDurationPeriod()
+                durationLimiter.restart(isPreventingSleep: isPreventingSleep)
             }
         }
+        activeTasks = next
+        assign(available, to: \.isActivityMonitoringAvailable)
         reconcileSleepState(trigger: .taskChanged)
     }
 
-    /// 还没真正挡住睡眠时只清零不起表, 等禁用成功后由 begin 补上
-    private func restartMaximumDurationPeriod() {
-        guard isEnabled else {
-            return
+    private func startTaskDelay(_ delay: KeepAliveTaskDelay) {
+        taskDelay = delay
+        delay.schedule { [weak self] expired in
+            guard let self, taskDelay === expired else { return }
+            taskDelay = nil
+            if activeTasks.isEmpty {
+                durationLimiter.reset()
+            }
+            reconcileSleepState(trigger: .taskChanged)
         }
+    }
 
-        durationLimiter.restart(isPreventingSleep: isPreventingSleep)
+    private func cancelTaskDelay(afterRelease: Bool = false) {
+        guard taskDelay != nil else { return }
+        taskDelay = nil
+        if afterRelease {
+            publishDerivedState(blockReason: sleepBlockReason)
+        }
     }
 
     // MARK: - helper 注册
@@ -1079,6 +1071,8 @@ final class KeepAliveController: ObservableObject {
         guard generation == requestGeneration else {
             return
         }
+        // 先按低电量或时长上限发送通知, 再收起本轮延迟
+        cancelTaskDelay(afterRelease: true)
         finishSleepRestore(
             source: source,
             sleepDisabledAfterOperation: sleepDisabledAfterOperation
@@ -1284,6 +1278,7 @@ final class KeepAliveController: ObservableObject {
     /// 两者必须一起收: 只清标志会让菜单栏图标显示成未防睡眠, 而这条 assertion 仍在防止空闲睡眠,
     /// 且没有任何后续路径会释放它; 仍需要防睡眠时由重试重建
     private func releaseSleepPrevention() {
+        cancelTaskDelay(afterRelease: true)
         _ = systemSleepService.endPreventingIdleSleep()
         cancelExternalObservation()
         assign(false, to: \.isPreventingSleep)
@@ -1454,7 +1449,7 @@ final class KeepAliveController: ObservableObject {
 
     /// 等待回应算不算"有任务"由用户开关决定, 快照与设置两条路径共用这一份规则
     private var hasKeepAliveTasks: Bool {
-        mode == .manual || activeTasks.qualifies(whileWaiting: keepsAwakeWhileWaiting)
+        mode == .manual || taskDelay != nil || activeTasks.qualifies(whileWaiting: keepsAwakeWhileWaiting)
     }
 
     /// 按顺序返回第一个不满足的条件, 全部满足时为 nil

@@ -4,6 +4,40 @@ import Testing
 
 @MainActor
 struct SharedActivityTests {
+    @Test func onlyLivePrimaryCompletionCanStartTheSleepDelay() throws {
+        let directory = try TestDirectory()
+        defer { try? directory.remove() }
+        let preferences = try TestPreferences()
+        defer { preferences.remove() }
+        let monitor = try makeMonitor(directory, preferences)
+        defer { monitor.stop() }
+        var subscriptions = Set<AnyCancellable>()
+        var current = KeepAliveTasks()
+        var starts = 0
+        monitor.observeKeepAliveTasks(storingIn: &subscriptions) { snapshot, inactivity, terminalIDs in
+            let next = KeepAliveTasks(codex: snapshot, probe: nil, inactivity: inactivity)
+            if let delay = KeepAliveTaskDelay(after: current, current: next, whileWaiting: false, source: .codex, terminalIDs: terminalIDs) {
+                #expect(delay.shouldCancel(current: next, whileWaiting: false, codexAvailable: false, probeAvailable: true))
+                starts += 1
+            }
+            current = next
+        }
+        let now = Date()
+        let running = task(at: now)
+        let completed = task(at: now, state: "completed")
+        monitor.receiveSharedTasks([running], available: true, bootstrap: true, now: now)
+        #expect(current.running.count == 1)
+        monitor.receiveSharedTasks([], available: false, bootstrap: true, now: now)
+        #expect(current.isEmpty && starts == 0)
+        monitor.receiveSharedTasks([running], available: true, bootstrap: true, now: now)
+        monitor.receiveSharedTasks([completed], available: true, bootstrap: false, now: now)
+        #expect(current.isEmpty && starts == 1)
+        monitor.receiveSharedTasks([completed], available: true, bootstrap: false, now: now)
+        monitor.receiveSharedTasks([], available: false, bootstrap: true, now: now)
+        monitor.receiveSharedTasks([completed], available: true, bootstrap: true, now: now)
+        #expect(starts == 1)
+    }
+
     @Test func recoveryDoesNotReplayCompletionAndLiveCompletionIsEmittedOnce() throws {
         let directory = try TestDirectory()
         defer { try? directory.remove() }

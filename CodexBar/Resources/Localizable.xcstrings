@@ -2630,13 +2630,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Local Codex, Claude Code and Gemini (agy) tasks keep your Mac awake even with the lid closed. Normal sleep settings return when the last eligible task finishes."
+            "value" : "Local Codex, Claude Code and Gemini (agy) tasks keep your Mac awake even with the lid closed. CodexBar keeps it awake for another 5 minutes after the last eligible task ends."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "本机 Codex, Claude Code 和 Gemini (agy) 任务运行时, Mac 合盖也会保持唤醒. 最后一个符合条件的任务结束后恢复原有睡眠设置"
+            "value" : "本机 Codex, Claude Code 和 Gemini (agy) 任务运行时, Mac 合盖也会保持唤醒. 最后一个符合条件的任务结束后继续保持唤醒 5 分钟"
           }
         }
       }
@@ -3021,6 +3021,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已防止系统睡眠"
+          }
+        }
+      }
+    },
+    "keep-alive.status.completion-delay" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keeping your Mac awake for 5 minutes after the last task ended"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任务已结束, 继续保持唤醒至结束后 5 分钟"
           }
         }
       }
@@ -5334,13 +5350,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Manual mode keeps the Mac awake. Task mode follows verified local tasks; remote tasks do not control sleep."
+            "value" : "Manual mode keeps the Mac awake. Follow Tasks keeps it awake during eligible local tasks and for 5 minutes afterward. Remote tasks are excluded."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "手动模式持续防睡眠；随任务模式只跟随本机可信运行任务，远程任务不控制本机睡眠"
+            "value" : "手动模式持续防睡眠. 随任务模式在最后一个本机任务结束后再保持唤醒 5 分钟, 远端任务不参与"
           }
         }
       }

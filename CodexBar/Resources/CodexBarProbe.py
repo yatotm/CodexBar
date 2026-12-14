@@ -1036,7 +1036,8 @@ def advance_claude_clock(row, at, clock, pending, queued):
     if typ == "queue-operation" and row.get("operation") == "enqueue":
         task = claude_task_notice(row.get("content"))
         if task in pending:
-            pending.remove(task)
+            if pending.pop(task):
+                clock["shellEndedAt"] = at
             queued.add(task)
             clock["closedAt"] = None
         return
@@ -1047,7 +1048,8 @@ def advance_claude_clock(row, at, clock, pending, queued):
         task = result.get("backgroundTaskId") or (result.get("agentId") if result.get("isAsync") is True else None)
         if isinstance(task, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task):
             if len(pending) + len(queued) < 128:
-                pending.add(hashlib.sha256(task.encode()).hexdigest())
+                # 仅保留任务摘要和 shell 启动时间, 异步子 Agent 不作为 shell 证据
+                pending[hashlib.sha256(task.encode()).hexdigest()] = at if result.get("backgroundTaskId") else 0
             else:
                 clock["certain"] = False
             clock["closedAt"] = None
@@ -1067,7 +1069,8 @@ def advance_claude_clock(row, at, clock, pending, queued):
             if isinstance(text, str) and text.startswith("<task-notification>"):
                 for notice in text[:16384].split("<task-notification>")[1:]:
                     task = claude_task_notice("<task-notification>" + notice)
-                    pending.discard(task)
+                    if pending.pop(task, None):
+                        clock["shellEndedAt"] = at
                     queued.discard(task)
     elif (row.get("promptSource") == "system" or kind not in (None, "human") or row.get("turnOrigin") not in (None, "human")
           or not (isinstance(content, str) and content or any(isinstance(b, dict) and b.get("type") in ("text", "image", "document") for b in blocks))):
@@ -1099,13 +1102,13 @@ def claude_run_metadata(path, session, fence, memo, collector, now, remaining):
             else:
                 start = max(0, stat.st_size - budget)
                 clock = {"file": identity, "fence": fence, "certain": start == 0, "start": None,
-                         "closedAt": 0, "pending": [], "queued": [], "model": None, "last": 0}
+                         "closedAt": 0, "pending": {}, "queued": [], "model": None, "last": 0}
             if stat.st_size - start > remaining[0]:
                 return {}
             remaining[0] -= stat.st_size - start
             stream.seek(0)
             lines, offset = clock_lines(stream, start, stat.st_size)
-            pending, queued = set(clock["pending"]), set(clock["queued"])
+            pending, queued = dict(clock["pending"]), set(clock["queued"])
             for line in lines:
                 if not any(tag in line for tag in (b'"user"', b'"turn_duration"', b'"queue-operation"', b'"model"', b'"stop_reason"')):
                     continue
@@ -1130,7 +1133,7 @@ def claude_run_metadata(path, session, fence, memo, collector, now, remaining):
                     advance_claude_clock(row, at, clock, pending, queued)
             stream.seek(max(0, offset - 128))
             anchor = hashlib.sha256(stream.read(min(128, offset))).hexdigest()
-            clock.update(pending=sorted(pending), queued=sorted(queued), offset=offset, anchor=anchor, size=stat.st_size, mtime=stat.st_mtime_ns)
+            clock.update(pending=pending, queued=sorted(queued), offset=offset, anchor=anchor, size=stat.st_size, mtime=stat.st_mtime_ns)
             memo["transcript"] = clock
             return clock
     except OSError:
@@ -1200,15 +1203,11 @@ def read_claude_live_tasks(claude_home, collector_mod, now_ts, clocks=None):
         if proc_status == "idle" and changed:
             if memo.get("idle") and memo["idle"] < changed:
                 memo["fence"] = memo["idle"]
-            memo["idle"] = changed
         elif proc_status in ("busy", "shell") and memo.get("idle"):
             memo["fence"] = memo["idle"]
         if proc_status == "idle":
-            # 状态栏重绘和轮询都不是完成事件, 缺少终态时间就不生成最近完成记录
-            ended = changed or (updated if base.get("state") in ("completed", "ended") else None)
-            if ended is None or now_ts - ended >= 600:
-                continue
-            updated = changed = ended
+            # 主回复空闲时仍可能有后台命令, 核对转录后再提交完成时间
+            updated = changed or (updated if base.get("state") in ("completed", "ended") else None)
             state, stage, event_name = "completed", None, "Stop"
         elif proc_status in ("shell", "busy"):
             updated = max(filter(None, (updated, changed, started)), default=memo.setdefault("firstSeen", now_ts))
@@ -1232,9 +1231,6 @@ def read_claude_live_tasks(claude_home, collector_mod, now_ts, clocks=None):
                 state, stage, event_name = "unknown", None, None
             else:
                 continue
-        if updated is None:
-            continue
-        started = min(started or updated, updated)
         base_proj = collector_mod.text(base.get("project") or "", 100)
         proc_proj = proc_info["project"] if proc_info else ""
         if proc_proj and (not base_proj or base_proj in ("未知", "tmp", "Claude")):
@@ -1245,6 +1241,23 @@ def read_claude_live_tasks(claude_home, collector_mod, now_ts, clocks=None):
         fence = max(boundary, memo.get("fence", 0))
         path = claude_transcript(claude_home, proc_info["rawSid"]) if proc_info else None
         evidence = claude_run_metadata(path, proc_info["rawSid"], fence, memo, collector_mod, now_ts, remaining) if proc_info else {}
+        if proc_status == "idle":
+            # 旧进程遗留的未配对记录不能让重新打开的会话持续防睡眠
+            birth = proc_info["startedAt"]
+            shell = max(evidence.get("pending", {}).values(), default=0)
+            if birth and shell >= birth:
+                state, stage, event_name = "running", "background-shell", "BackgroundShell"
+                updated = max(updated or 0, evidence["last"])
+            else:
+                ended = evidence.get("shellEndedAt", 0)
+                if birth and ended >= birth:
+                    updated = max(updated or 0, ended)
+                if not updated or now_ts - updated >= 600:
+                    continue
+                memo["idle"] = changed = updated
+        if updated is None:
+            continue
+        started = min(started or updated, updated)
         run_start = evidence.get("start") if evidence.get("certain") else None
         ended_at = evidence.get("closedAt")
         active = state in ("running", "waiting")
@@ -1273,7 +1286,7 @@ def read_claude_live_tasks(claude_home, collector_mod, now_ts, clocks=None):
         }
         if state == "running":
             # 状态栏重绘不代表进展, 原生会话只采信状态变化和转录事件
-            if proc_status in ("busy", "shell"):
+            if proc_status in ("busy", "shell", "idle"):
                 progress = max(proc_info["startedAt"] or 0, changed or 0, run_start or 0, evidence.get("last", 0))
                 row["lastProgressAt"] = progress or memo["firstSeen"]
             else:
@@ -1389,7 +1402,7 @@ def read_gemini_transcript_tail(gemini_home, cid, collector_mod):
         return None
 
 
-def read_gemini_live_tasks(gemini_home, collector_mod, now_ts):
+def read_gemini_live_tasks(gemini_home, collector_mod, now_ts, observed=None):
     tasks_by_id = {}
     live_path = gemini_home / "codexbar-usage/live-state.json"
     if live_path.is_file() and not live_path.is_symlink():
@@ -1497,6 +1510,10 @@ def read_gemini_live_tasks(gemini_home, collector_mod, now_ts):
                 "eventName": existing.get("eventName") or "UserPromptSubmit"
             })
             tasks_by_id[sid] = merged
+        elif (observed is not None and sid in observed and sid not in tasks_by_id
+              and info["status"] == "CASCADE_RUN_STATUS_IDLE" and observed[sid] <= info["modTs"] <= now_ts):
+            # 没有状态栏时也要确认本机见过的运行任务已结束, 目录消失不算完成
+            tasks_by_id[sid] = dict(state="completed", startedAt=observed[sid], updatedAt=info["modTs"])
 
     result = []
     for sid, item in tasks_by_id.items():
@@ -1552,6 +1569,11 @@ def read_gemini_live_tasks(gemini_home, collector_mod, now_ts):
         if isinstance(token_val, dict):
             row["tokenUsage"] = token_val
         result.append(row)
+    if observed is not None:
+        starts = {row["id"]: row["startedAt"] for row in result[:120]
+                  if row["state"] in ("running", "waiting") or (row["state"] == "completed" and row["id"] in observed)}
+        observed.clear()
+        observed.update(starts)
     return result[:120]
 
 
@@ -1602,6 +1624,7 @@ class LiveTaskReader:
         self.codex_sessions = {}
         self.codex_event_batches = {}
         self.claude_clocks = {}
+        self.gemini_starts = {}
         self.multiple_worker_homes = bool(extra["codex"] or extra["claude"])
         self.next_worker_scan = 0
         self.worker_files = ()
@@ -1663,7 +1686,8 @@ class LiveTaskReader:
                         clocks = self.claude_clocks.setdefault(str(home), {})
                         tasks.extend(read_claude_live_tasks(home, self.collector, now, clocks))
                     else:
-                        tasks.extend(read_gemini_live_tasks(home, self.collector, now))
+                        observed = None if include_primary_codex else self.gemini_starts.setdefault(home, {})
+                        tasks.extend(read_gemini_live_tasks(home, self.collector, now, observed))
                 except (OSError, ValueError, TypeError, sqlite3.Error):
                     continue
         unique = {}

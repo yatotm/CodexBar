@@ -441,7 +441,7 @@ class GeminiAndHubTests(unittest.TestCase):
             clock["read"] = clock.get("read", 0) + 1
             return ([row(duplicate, "claude", "unknown", now)] if home == self.claude
                     else [row(duplicate, "claude", "running", now-1), row(cc_id, "claude", "waiting", now)])
-        def gem(home, col, at):
+        def gem(home, col, at, observed=None):
             if home == self.gemini:
                 raise OSError("temporarily unavailable")
             return [row(gem_id, "gemini", "running", now)]
@@ -755,6 +755,23 @@ class GeminiAndHubTests(unittest.TestCase):
             server.server_close()
             thread.join()
             store.close()
+
+    def test_local_gemini_without_statusline_needs_observed_running_then_idle(self):
+        now = int(time.time())
+        self.now = dt.datetime.fromtimestamp(now-15, dt.timezone.utc)
+        self.create_gemini_summary_db("session", "file:///work", status="CASCADE_RUN_STATUS_RUNNING")
+        homes = dict(codex=self.codex, claude=self.claude, gemini=self.gemini)
+        reader = probe_mod.LiveTaskReader(collector, homes, [], self.root / "state")
+        self.addCleanup(reader.close)
+        running, = reader.read_local_snapshot(["gemini"])["tasks"]
+        self.now = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+        self.create_gemini_summary_db("session", "file:///work", status="CASCADE_RUN_STATUS_IDLE")
+        for _ in range(2):
+            task, = reader.read_local_snapshot(["gemini"])["tasks"]
+            self.assertEqual((task["state"], task["startedAt"], task["updatedAt"]), ("completed", running["startedAt"], now))
+        self.assertEqual(probe_mod.read_gemini_live_tasks(self.gemini, collector, now, {}), [])
+        (self.gemini / "conversation_summaries.db").unlink()
+        self.assertEqual(reader.read_local_snapshot(["gemini"])["tasks"], [])
 
     def test_local_progress_ignores_redraws_and_gemini_preserves_explicit_approval(self):
         now = int(time.time())
@@ -1124,6 +1141,62 @@ class GeminiAndHubTests(unittest.TestCase):
             row = get(84, "shell", memo)
             self.assertEqual((row["startedAt"], row["state"], row["lifecycleComplete"]), (now+80, "running", True))
         self.assertNotIn("private", json.dumps(cache))
+
+    def test_idle_claude_worker_waits_for_all_current_shell_receipts(self):
+        now = int(time.time())
+        session = "idle-shell"
+        worker = self.claude / "sessions" / f"{os.getpid()}.json"
+        worker.parent.mkdir()
+        worker.write_text(json.dumps(dict(pid=os.getpid(), sessionId=session, startedAt=now-30,
+                                          status="idle", statusUpdatedAt=now+10)))
+        path = self.claude / "projects/test" / (session + ".jsonl")
+        path.parent.mkdir()
+        memo = {}
+
+        def emit(kind, offset, **fields):
+            with path.open("a") as stream:
+                stream.write(json.dumps(dict(type=kind, timestamp=now+offset, sessionId=session, **fields)) + "\n")
+
+        def read(offset):
+            row, = probe_mod.read_claude_live_tasks(self.claude, collector, now+offset, memo)
+            return row
+
+        emit("user", -100, toolUseResult={"backgroundTaskId": "stale"})
+        emit("user", 0, message={"content": "private input"})
+        for idx, name in enumerate(("one", "two")):
+            emit("user", idx+1, toolUseResult={"backgroundTaskId": name, "stdout": "private output"})
+        emit("system", 10, subtype="turn_duration")
+        first = read(12)
+        self.assertEqual((first["state"], first["stage"]), ("running", "background-shell"))
+        self.assertEqual(read(700)["lastProgressAt"], first["lastProgressAt"])
+        emit("queue-operation", 710, operation="enqueue",
+             content="<task-notification><task-id>one</task-id><status>completed</status></task-notification>")
+        self.assertEqual(read(712)["stage"], "background-shell")
+        emit("user", 715, turnOrigin="task_notification",
+             message={"content": "<task-notification><task-id>two</task-id><status>failed</status></task-notification>"})
+        for offset in (716, 800):
+            task = read(offset)
+            self.assertEqual((task["state"], task["updatedAt"]), ("completed", now+715))
+        self.assertNotIn("private", json.dumps(memo))
+        self.assertNotIn('"one"', json.dumps(memo))
+        self.assertNotIn('"two"', json.dumps(memo))
+
+    def test_idle_claude_does_not_reuse_other_process_or_subagent_as_shell(self):
+        now = int(time.time())
+        session = "reopened"
+        path = self.claude / "projects/work" / (session + ".jsonl")
+        path.parent.mkdir()
+        path.write_text("".join(json.dumps(dict(type="user", timestamp=now+offset, toolUseResult=value)) + "\n"
+                                for offset, value in [(-300, {"backgroundTaskId": "old"}),
+                                                      (-60, {"agentId": "child", "isAsync": True})]))
+        worker = self.claude / "sessions" / f"{os.getpid()}.json"
+        worker.parent.mkdir()
+        worker.write_text(json.dumps(dict(pid=os.getpid(), sessionId=session, startedAt=now-120,
+                                          status="idle", statusUpdatedAt=now-5)))
+        task, = probe_mod.read_claude_live_tasks(self.claude, collector, now)
+        self.assertEqual(task["state"], "completed")
+        with patch.object(probe_mod, "pid_alive", return_value=False):
+            self.assertEqual(probe_mod.read_claude_live_tasks(self.claude, collector, now), [])
 
     def test_worker_open_and_statusline_are_not_certain_run_starts(self):
         now = time.time()

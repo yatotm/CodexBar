@@ -110,7 +110,7 @@ Manual mode works independently of tasks, and task changes do not restart its ti
 
 - Prevent System Sleep is enabled
 - In Follow Tasks mode, at least one local source is healthy. The probe reports `nil` when offline and an empty array when online without tasks
-- In Follow Tasks mode, at least one live task qualifies under settings
+- In Follow Tasks mode, at least one live task qualifies or its five-minute delay is still active
 - CodexBarHelper is installed and connectable
 - The low-battery threshold is not active
 - The per-period maximum duration has not been reached
@@ -120,7 +120,9 @@ Approval waits and explicitly blocking questions do not qualify by default; the 
 
 Each disconnected source loses eligibility independently. The local probe uses progress timestamps and the configured inactivity interval to exclude stalled running tasks without writing primary Codex protection records. Losing all local sources releases sleep prevention and preserves the setting.
 
-When the lid closes without a working external display, `SystemConnectionGate` pauses network refreshes and remote connections. Existing local monitoring continues while following an eligible task so completion, waiting and disconnection can release the lease. System sleep suspends all streams. DarkWake cannot reopen them based on pre-sleep tasks.
+`KeepAliveTaskDelay` starts a 300-second `ContinuousClock` timer only when the last eligible task IDs have confirmed live terminal events. Historical completions, disconnection, stalled task suppression and missing tasks cannot start it. New work, loss of the originating source, switching modes, disabling the feature or quitting cancels it. The duration limit continues to run and low battery takes priority.
+
+When the lid closes without a working external display, `SystemConnectionGate` pauses network refreshes and remote connections. Existing local monitoring continues during eligible tasks and the delay so completion, waiting and disconnection can release the lease. System sleep suspends all streams. DarkWake cannot reopen them based on pre-sleep tasks.
 
 `KeepAliveController` first removes `isAnonymous` tasks from running and waiting snapshots. Only non-anonymous tasks can enter active sets, begin a new duration period, or keep sleep prevention alive.
 
@@ -381,7 +383,7 @@ A failed display-assertion release retains its ID and retries after 1, 2, and 5 
 
 ## Restoring System Power Management
 
-When tasks finish, the feature is disabled, the battery runs low, or the duration limit is reached, CodexBar releases its lease and app assertions. The helper restores system sleep settings only when it has restoration responsibility and no other leases remain. Settings owned by external sources remain unchanged.
+When the delay expires, the feature is disabled, the battery runs low, or the duration limit is reached, CodexBar releases its lease and app assertions. The helper restores system sleep settings only when it has restoration responsibility and no other leases remain. Settings owned by external sources remain unchanged.
 
 Releasing sleep prevention does not explicitly request system sleep. macOS decides whether to sleep according to system power policy, including when the lid is closed or external displays are connected. Task completion does not guarantee immediate sleep.
 
@@ -428,7 +430,7 @@ Validation must cover:
 - App assertion and CodexBarHelper lease switch together when a running task starts and ends
 - With the lid closed, AC power connected, and external displays in use, task completion releases sleep prevention without explicitly sleeping the displays or locking the screen
 - With the lid open, task completion restores the configured system idle-sleep policy
-- Test local Codex, Claude Code and agy separately. Close the lid without an external display after prevention takes effect and verify normal power management resumes after the last eligible task finishes
+- Test local Codex, Claude Code and agy separately. Close the lid without an external display after prevention takes effect and verify normal power management resumes five minutes after the last eligible task finishes. Start new work during the delay and verify the previous timer cannot interrupt it
 - Disabling sleep prevention, low battery, and the duration limit release leases and assertions without requesting software sleep
 - Approval waits, blocking questions, nonblocking questions, and subagent waits are classified correctly with the waiting option off and on
 - With two local sources active, disconnect one and check that the other keeps the Mac awake. Disconnect the last source to release prevention. Recovery uses fresh state and Manual mode remains independent

@@ -14,9 +14,15 @@ Sleep prevention requires CodexBar and its authorized background service to be r
 
 Anonymous tasks and tasks hidden by Stalled Task Protection do not prevent sleep.
 
-## Working with the lid closed
+## Closing the lid and the five-minute delay
 
-Once the main panel shows that sleep prevention is active, you can close the lid even without an external display. CodexBar continues checking local tasks while network refreshes and remote sync pause. When the last eligible task finishes, enters an excluded wait, or loses its verified status, CodexBar restores normal power management. macOS determines when to sleep.
+Once the main panel shows that sleep prevention is active, you can close the lid even without an external display. CodexBar continues checking local tasks while network refreshes and remote sync pause.
+
+After CodexBar confirms the last eligible task has ended, it keeps your Mac awake for another five minutes. A new eligible task cancels the timer. A fresh five minutes starts when the last task ends again. CodexBar then restores normal power management and macOS decides when to sleep.
+
+If a Claude Code reply finishes while a verified background shell is still running, the timer waits for the shell and any follow-up work to finish. Stalled Task Protection still applies to long periods without progress.
+
+An excluded approval wait, disconnection or unconfirmed task cannot start the timer. Turning the feature off, quitting, low battery and the duration limit take priority over the delay.
 
 ## Options
 
@@ -40,7 +46,7 @@ Keep Display Awake works only while sleep prevention is active and may leave the
 
 ## Keep-Awake Limit
 
-Only time actually preventing sleep is counted; pauses and system sleep are excluded. A new running task or a waiting task returning to running starts a new cycle. No active tasks resets the timer. Reaching the limit restores sleep until the next task cycle.
+The limit counts time spent preventing sleep, including the five-minute delay. Pauses and system sleep are excluded. A new running task or a waiting task returning to running starts a new cycle. Reaching the limit restores sleep until the next task cycle.
 
 ## Stalled Task Protection
 

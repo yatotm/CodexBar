@@ -36,7 +36,11 @@ struct CodexActivityCard: View {
         case .external:
             String(localized: "keep-alive.status.disabled-by-other-source")
         case .codexBar, .none:
-            String(localized: "keep-alive.status.active")
+            if keepAliveController.taskDelay == nil {
+                String(localized: "keep-alive.status.active")
+            } else {
+                String(localized: "keep-alive.status.completion-delay")
+            }
         }
     }
 

@@ -22,7 +22,7 @@ Primary Codex frames feed the existing monitor for notifications, haptics and lo
 
 Completed and terminated tasks remain visible for 10 minutes. An explicit backend end time takes precedence; otherwise the first observed terminal time is retained. Repeated polls and late token counts do not extend retention. A later explicit end time may correct the fallback. Historical terminal rows without an existing task or end time are ignored.
 
-Closing the lid without a working external display suspends network refreshes and SSH. Follow Tasks can keep existing local streams open until the last eligible task stops qualifying. System sleep suspends all streams. DarkWake cannot reopen them based on tasks seen before sleep. Disconnected tasks remain unconfirmed.
+Closing the lid without a working external display suspends network refreshes and SSH. Follow Tasks keeps existing local streams open during eligible tasks and the five-minute delay after completion. System sleep suspends all streams. DarkWake cannot reopen them based on tasks seen before sleep. Disconnected tasks remain unconfirmed.
 
 Protection only considers healthy local running tasks. Heartbeats renew coverage without moving progress timestamps. The existing protection hash and schema 1 file are preserved. Unknown token baselines and incomplete durations remain unavailable.
 
@@ -31,5 +31,9 @@ The old Hook/tail state machine remains for historical compatibility and regress
 Each host retires its live turns on explicit close, archive, and deletion events. A revert triggers a fresh turn scan, and replies from before that event are discarded. Running child tasks retain their parent identity. A resumed primary turn matches its own token counts by thread and turn. Structured provider errors isolate the affected thread so verified peers can continue reporting.
 
 Claude background shells stay on the parent task while it waits. Stop hooks supply the in-flight shell status. On reconnect or heartbeat, the collector can recover a prematurely completed row from a matching live Claude worker under `sessions/<pid>.json`. It checks the session ID, process domain and start time. Only the stage is sent to the Mac. Codex usage written by a nested `codex exec` is counted from its own rollout.
+
+The local probe treats native `shell` status as running. If the parent reports `idle`, an unmatched `backgroundTaskId` from the current worker can still keep it in the `background-shell` stage. The last shell receipt can move the end time past the original idle event. Polling alone never advances task progress.
+
+For agy without a status line, the local probe keeps observed task starts in memory per directory. It reports completion only after the same task transitions to `CASCADE_RUN_STATUS_IDLE` in the database. Historical idle rows and missing directories cannot start the delay.
 
 The probe times each Claude task from its initiating input. A background shell and the parent replies it wakes share that start time. After both finish, the next input starts a new timer. When the local transcript and job timeline cannot establish a start, the menu shows the current stage alone.

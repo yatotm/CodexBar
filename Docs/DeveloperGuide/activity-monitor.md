@@ -44,6 +44,10 @@ Claude 的 `Stop` 和 `SubagentStop` 可通过 `background_tasks` 报告仍在�
 
 ## 本机状态与副作用
 
+本机探针把原生 `shell` 视为运行中。主会话已报 `idle` 时，仍需核对本进程启动后转录里的 `backgroundTaskId` 和结束回执。存在未结束的命令时保留 `background-shell` 阶段，最后一条回执可能晚于主回复的空闲时间。轮询不会推进进展时间。
+
+本机 agy 没有状态栏记录时，探针按目录在内存中保留已观察到的活动任务起点。只有同一任务随后在数据库中明确转入 `CASCADE_RUN_STATUS_IDLE`，才补充本轮完成记录。历史空闲记录和目录消失不触发延迟。
+
 主目录 Codex 帧交给 `CodexActivityMonitor.receiveSharedTasks`，完整对账并应用异常保护后才参与防睡眠。本机探针单独提供 Claude Code、Gemini（agy）及附加目录的任务，去掉与主目录重复的任务后交给 `KeepAliveController`。`ActivityPresentationModel` 只合并展示，远端任务和面板标签不影响用电决策。
 
 共享帧的可选 `reconciliationComplete` 区分连接健康与线程核对完成。核对未完成时暂停异常任务判定和实时通知，按线程退避重试；明确标记为 `thread_title` 的内部线程不参与任务。旧帧缺少该字段时沿用原行为，schema、身份和存储位置不变。
@@ -56,7 +60,7 @@ Claude 的 `Stop` 和 `SubagentStop` 可通过 `background_tasks` 报告仍在�
 
 ## 休眠与异常保护
 
-`SystemConnectionGate` 在合盖且无工作外屏时暂停联网刷新和 SSH。随任务模式仍有符合条件的任务时，保留已有的本机监控，直到最后一个任务不再符合条件。系统睡眠会关闭全部任务连接，DarkWake 不能凭睡前状态重开本机监控。远端采集器继续记录，Mac 恢复后的第一帧静默对账。
+`SystemConnectionGate` 在合盖且无工作外屏时暂停联网刷新和 SSH。随任务模式在执行任务及结束后的 5 分钟内保留已有的本机监控。系统睡眠会关闭全部任务连接，DarkWake 不能凭睡前状态重开本机监控。远端采集器继续记录，Mac 恢复后的第一帧静默对账。
 
 断线时该来源的任务转为待确认，暂停其防睡眠和静默判定，不制造终止记录。恢复后只有新健康帧才能解除暂停，旧代次回调一律丢弃。
 
