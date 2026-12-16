@@ -107,9 +107,9 @@ Special rules include:
 
 ### Fades and Completion Tasks
 
-`MenuSurfaceFadeCoordinator` animates both the active container’s content view and window opacity, with a 0.24-second fade-in and a 0.18-second fade-out. It stores one completion task, cancels it before starting a new animation, and checks cancellation after waiting before marking the surface shown or completing the close.
+`MenuSurfaceFadeCoordinator` animates only the window. Its content view stays fully opaque. With animations enabled, the window starts at 80% opacity, reaches full opacity in 0.12 seconds, and fades out over 0.18 seconds. With animations disabled, the panel opens and closes immediately.
 
-Settings and log windows temporarily reject `makeKey()` during closing and regain that ability about 120 ms after completion. The completion task holds a weak reference to that window and restores content and window opacity after closing.
+Each animation cancels the previous completion task so a pending close cannot dismiss a reopened panel. After fade-out, the controller closes the panel and restores window opacity. Settings and log windows temporarily reject `makeKey()` during closing and regain that ability about 120 ms after completion.
 
 ### Content Animations and Presentation State
 
@@ -117,7 +117,7 @@ The popover and fallback panel each hold a separate `MenuSurfaceAnimationState`.
 
 When animations are disabled, `CodexStatusMenuView` sets the root transaction's `animation` to `nil` and `disablesAnimations` to `true`. Background data refresh continues.
 
-`MenuSurfaceVisibilityState` begins after the panel is shown and ends when closing starts. Each presentation increments `presentationGeneration`; the rate-limit and usage sections use that value as their view identity and run their entrance animations again.
+`MenuSurfaceVisibilityState` begins after the panel is shown and ends when closing starts. Each presentation increments `presentationGeneration` to replay quota animations and collapse the device list. The heatmap reuses its view and reads `menuPresentationID` from the environment to clear the hover selection and restart its animation.
 
 ## Fallback Panel
 
@@ -236,7 +236,7 @@ Registration uses try-before-swap:
 
 ## Automatic Refresh and Panel Opening
 
-App-server state is checked for refresh every 60 seconds by default. About 160 ms after the main panel opens, `refreshIfNeeded` requests data if no countdown origin exists or more than 60 seconds have passed since the last refresh result was committed. Both successful and failed results reset the countdown; this check can occur before fade-in finishes.
+The app checks app-server state every 60 seconds by default. The main panel calls `refreshIfNeeded` after fade-in, or immediately after opening when animations are disabled. It requests data if the countdown has yet to start or the refresh interval has elapsed. Both successful and failed results reset the countdown.
 
 The main panel shows a refresh countdown. Double-clicking the account icon requests an immediate manual refresh.
 
@@ -264,6 +264,7 @@ Release scripts require Developer ID, signing, and notarization credentials and 
 ## Manual Validation Matrix
 
 - Left-click opens the main panel; right-click and Control-click open the context menu
+- With animations enabled, account and task details are legible on the first frame while quota bars and the heatmap animate. Closing and immediately reopening the panel keeps it visible and clears previous heatmap details
 - Clicking outside the main panel dismisses it; clicking a side panel does not
 - Heatmap, Reset Credits, and Task Center panels remain mutually exclusive
 - With Token Usage at different positions in the main-panel order, heatmap details align to the complete heatmap area's top edge when possible and fall back to the main panel's bottom edge when the detail height does not fit

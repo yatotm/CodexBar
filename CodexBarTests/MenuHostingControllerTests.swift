@@ -4,16 +4,42 @@ import SwiftUI
 import Testing
 
 struct MenuHostingControllerTests {
+    @Test func animatedMenuStartsVisibleAndReopeningCancelsTheClose() async throws {
+        let window = makeWindow()
+        defer { window.close() }
+        var closed = false
+        var opened = false
+        let fade = MenuSurfaceFadeCoordinator(windowProvider: { window }, closeActiveMenuSurface: { closed = true })
+
+        fade.fadeIn(duration: 0.12) { Issue.record("已取消的淡入不应完成") }
+        #expect(window.alphaValue >= 0.8)
+        #expect(window.contentView?.alphaValue == 1)
+        #expect(fade.fadeOut(duration: 0.01) { Issue.record("已取消的淡出不应完成") })
+        fade.fadeIn(duration: 0.01) { opened = true }
+        #expect(window.alphaValue >= 0.8)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(opened && !closed)
+        #expect(window.alphaValue == 1)
+    }
+
     @Test func disabledMenuFadeCancelsPendingCompletionImmediately() async throws {
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        let window = makeWindow()
+        defer { window.close() }
         var closed = 0
         var completed = 0
-        let fade = MenuSurfaceFadeCoordinator(contentViewProvider: { view }, closeActiveMenuSurface: { closed += 1 })
+        let fade = MenuSurfaceFadeCoordinator(windowProvider: { window }, closeActiveMenuSurface: { closed += 1 })
         #expect(fade.fadeOut(duration: 0.01) { closed += 1 })
         fade.fadeIn(duration: 0) { completed += 1 }
-        #expect(completed == 1 && view.alphaValue == 1)
+        #expect(completed == 1 && window.alphaValue == 1)
         try await Task.sleep(for: .milliseconds(40))
-        #expect(closed == 0 && view.alphaValue == 1)
+        #expect(closed == 0 && window.alphaValue == 1)
+    }
+
+    private func makeWindow() -> NSWindow {
+        let rect = NSRect(x: 0, y: 0, width: 100, height: 100)
+        let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        return window
     }
 
     @Test func dynamicContentMeasuresNaturallyAndStaysAtTopOfOldViewport() async throws {

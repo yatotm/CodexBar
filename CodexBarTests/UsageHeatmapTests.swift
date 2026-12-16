@@ -88,6 +88,34 @@ struct UsageHeatmapTests {
         }
     }
 
+    @Test @MainActor func reusedGridClearsHoverOnRapidReopen() {
+        typealias Metrics = UsageHeatmap.Metrics
+        let firstDay = day("2026-11-01", tokens: .available(100))
+        let target = UsageHeatmapSelection(dateID: firstDay.id, mode: .daily)
+        var selection: UsageHeatmapSelection?
+        let binding = Binding(get: { selection }, set: { selection = $0 })
+        func grid(_ presentation: UInt?) -> some View {
+            UsageHeatmapGrid(
+                days: [firstDay], weeks: [], mode: .daily, selection: binding,
+                peakDailyTokens: 100, peakWeeklyTokens: 100
+            )
+            .environment(\.mainPanelEntranceAnimationsEnabled, false)
+            .environment(\.menuPresentationID, presentation)
+        }
+
+        let host = NSHostingView(rootView: grid(1))
+        host.frame = CGRect(x: 0, y: 0, width: Metrics.totalWidth, height: Metrics.gridHeight)
+        host.layoutSubtreeIfNeeded()
+        selection = target
+        host.rootView = grid(1)
+        host.layoutSubtreeIfNeeded()
+        #expect(selection == target)
+
+        host.rootView = grid(2)
+        host.layoutSubtreeIfNeeded()
+        #expect(selection == nil)
+    }
+
     @Test @MainActor func reopeningPanelStartsTheSelectedEntranceFromTheBeginning() throws {
         typealias Metrics = UsageHeatmap.Metrics
         let today = try #require(CodexDateFormat.dayDate(from: "2026-10-24"))

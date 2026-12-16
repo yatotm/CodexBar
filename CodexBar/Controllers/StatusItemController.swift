@@ -77,8 +77,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private lazy var workflowMaintenanceScheduler = WorkflowMaintenanceScheduler(viewModel: workflowViewModel)
 
     private lazy var menuSurfaceFadeCoordinator = MenuSurfaceFadeCoordinator(
-        contentViewProvider: { [weak self] in
-            self?.activeMenuSurfaceContentView
+        windowProvider: { [weak self] in
+            self?.activeMenuSurfaceWindow
         },
         closeActiveMenuSurface: { [weak self] in
             self?.closeActiveMenuSurface()
@@ -672,9 +672,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         activeMenuSurface = .popover
 
         popoverAnimationState.allowsAnimations = true
-        if mainPanelSettings.areEntranceAnimationsEnabled {
-            menuSurfaceFadeCoordinator.prepareForFadeIn()
-        }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         completeMenuSurfaceOpen()
     }
@@ -687,9 +684,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menuSurfaceState = .opening
         activeMenuSurface = .fallbackPanel
 
-        if mainPanelSettings.areEntranceAnimationsEnabled {
-            menuSurfaceFadeCoordinator.prepareForFadeIn()
-        }
         fallbackPanelController.show()
         completeMenuSurfaceOpen()
     }
@@ -903,10 +897,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
         menuSurfaceDismissMonitor.remove()
 
+        menuSurfaceFadeCoordinator.resetAlpha()
         closeActiveMenuSurface()
 
         menuSurfaceVisibility.endPresentation()
-        menuSurfaceFadeCoordinator.resetAlpha()
         menuSurfaceState = .hidden
         activeMenuSurface = .none
         scheduleAuxiliaryWindowKeyFocusRestore()
@@ -1073,7 +1067,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private enum Metrics {
-        static let fadeInDuration: TimeInterval = 0.24
+        static let fadeInDuration: TimeInterval = 0.12
         static let fadeOutDuration: TimeInterval = 0.18
         static let auxiliaryWindowKeyFocusRestoreDelayMilliseconds: UInt64 = 120
         static let minimumTrustedAnchorLength: CGFloat = 1

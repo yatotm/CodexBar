@@ -5,7 +5,12 @@ extension EnvironmentValues {
     // 持续动画需要显式停用, 不能只依赖 transaction 的动画禁用
     @Entry var mainPanelAnimationsEnabled: Bool = false
     @Entry var mainPanelEntranceAnimationsEnabled: Bool = true
-    @Entry var isMenuHostPresented: Bool = false
+    // 每次打开都重播热力图, 不用更换整个用量区的视图身份
+    @Entry var menuPresentationID: UInt?
+
+    var isMenuHostPresented: Bool {
+        menuPresentationID != nil
+    }
 }
 
 /// 菜单面板展示状态, 可见性控制逐秒更新, 展示代次区分快速重开
@@ -70,7 +75,10 @@ struct CodexStatusMenuView: View {
                 .id(usageCenterViewModel.menuScope)
                 .id(menuSurfaceVisibility.presentationGeneration)
         }
-        .environment(\.isMenuHostPresented, animationState.allowsAnimations && menuSurfaceVisibility.isVisible)
+        .environment(
+            \.menuPresentationID,
+            animationState.allowsAnimations && menuSurfaceVisibility.isVisible ? menuSurfaceVisibility.presentationGeneration : nil
+        )
         .environment(
             \.mainPanelAnimationsEnabled,
             animationState.allowsAnimations && mainPanelSettings.areEntranceAnimationsEnabled
@@ -148,7 +156,6 @@ private extension CodexStatusMenuView {
                     onHoverContextChange: onUsageHeatmapHoverChange
                 )
                 .id(usageCenterViewModel.menuScope)
-                .id(menuSurfaceVisibility.presentationGeneration)
             }
         case .status:
             if usageCenterViewModel.menuScope == .codex {
@@ -282,10 +289,8 @@ private extension CodexStatusMenuView {
                 recordedDays: usageCenterViewModel.menuDashboards[.codex]?.days ?? [],
                 onHoverContextChange: onUsageHeatmapHoverChange
             )
-            .id(menuSurfaceVisibility.presentationGeneration)
         } else if let dashboard = usageCenterViewModel.menuDashboards[.codex] {
             UsageMenuSummaryView(dashboard: dashboard, onHoverContextChange: onUsageHeatmapHoverChange)
-                .id(menuSurfaceVisibility.presentationGeneration)
         } else if dataPlaceholderSection == .usage {
             EmptyDataPanel(isLoading: isCodexLoading)
         }

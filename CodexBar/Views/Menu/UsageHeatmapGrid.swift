@@ -10,7 +10,7 @@ struct UsageHeatmapGrid: View {
     let peakDailyTokens: Int
     let peakWeeklyTokens: Int
     @Environment(\.mainPanelEntranceAnimationsEnabled) private var animatesHeatmapTransitions
-    @Environment(\.isMenuHostPresented) private var isMenuHostPresented
+    @Environment(\.menuPresentationID) private var menuPresentationID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var playback = UsageHeatmapPlayback()
     @State private var hoverClearTask: Task<Void, Never>?
@@ -21,14 +21,14 @@ struct UsageHeatmapGrid: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 60, paused: playback.transition == nil || !isMenuHostPresented)) { _ in
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: playback.transition == nil || menuPresentationID == nil)) { _ in
             let now = ProcessInfo.processInfo.systemUptime
             let sampleFrame = playback.frameSampler(at: now)
             let restingFrame = UsageHeatmapTransition.Frame.resting(mode)
             tiles(sampling: sampleFrame)
                 .onChange(of: pointedTile.flatMap { index -> UsageHeatmapSelection? in
                     let frame = sampleFrame?(UsageHeatmapTransition.tileTimings[index]) ?? restingFrame
-                    guard isMenuHostPresented, frame.isSettled, frame.mode == mode else { return nil }
+                    guard menuPresentationID != nil, frame.isSettled, frame.mode == mode else { return nil }
                     return UsageHeatmapSelection.at(column: index / Metrics.rowCount, row: index % Metrics.rowCount, in: days, mode: mode)
                 }) { _, target in
                     if let target {
@@ -46,7 +46,7 @@ struct UsageHeatmapGrid: View {
         .frame(width: Metrics.totalWidth, height: Metrics.gridHeight, alignment: .topLeading)
         .contentShape(Rectangle())
         .onContinuousHover(coordinateSpace: .local) { phase in
-            guard isMenuHostPresented else { return }
+            guard menuPresentationID != nil else { return }
             switch phase {
             case let .active(point):
                 pointedTile = Metrics.gridPosition(at: point).map { $0.column * Metrics.rowCount + $0.row }
@@ -54,16 +54,14 @@ struct UsageHeatmapGrid: View {
                 pointedTile = nil
             }
         }
-        .onChange(of: isMenuHostPresented, initial: true) { _, presented in
-            playback.setPresented(presented, mode: mode, animated: animatesTransitions, at: ProcessInfo.processInfo.systemUptime)
-            if !presented {
-                pointedTile = nil
-                cancelHoverClearTask()
-                selection = nil
-            }
+        .onChange(of: menuPresentationID, initial: true) { _, presentationID in
+            playback.setPresented(presentationID != nil, mode: mode, animated: animatesTransitions, at: ProcessInfo.processInfo.systemUptime)
+            pointedTile = nil
+            cancelHoverClearTask()
+            selection = nil
         }
         .onChange(of: mode) { oldMode, _ in
-            guard isMenuHostPresented else { return }
+            guard menuPresentationID != nil else { return }
             cancelHoverClearTask()
             selection = nil
             playback.switchMode(from: oldMode, to: mode, animated: animatesTransitions, at: ProcessInfo.processInfo.systemUptime)
@@ -124,7 +122,7 @@ struct UsageHeatmapGrid: View {
     }
 
     private func isSquareInteractive(column: Int, row: Int) -> Bool {
-        guard isMenuHostPresented else { return false }
+        guard menuPresentationID != nil else { return false }
         guard let sampleFrame = playback.frameSampler(at: ProcessInfo.processInfo.systemUptime) else { return true }
         let timing = UsageHeatmapTransition.tileTimings[column * Metrics.rowCount + row]
         let frame = sampleFrame(timing)

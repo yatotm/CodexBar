@@ -120,7 +120,7 @@ final class ScreenFrameProvider {
             return nil
         }
 
-        view.layoutSubtreeIfNeeded()
+        // 这里也会从标记视图的 layout 回调进入, 读取坐标不能再次触发布局
         let frameInWindow = view.convert(view.bounds, to: nil)
         let screenFrame = window.convertToScreen(frameInWindow).standardized
         guard screenFrame.isValidScreenRect else {

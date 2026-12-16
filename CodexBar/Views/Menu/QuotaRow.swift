@@ -213,9 +213,9 @@ private struct SegmentedQuotaBar: View, Animatable {
         } ?? QuotaBarPalette.placeholderColor
 
         ZStack(alignment: .leading) {
-            segments(color: QuotaBarPalette.placeholderColor)
+            Self.segments.fill(QuotaBarPalette.placeholderColor)
 
-            segments(color: filledColor)
+            Self.segments.fill(filledColor)
                 .mask(alignment: .leading) {
                     Rectangle()
                         .frame(width: revealedWidth)
@@ -224,13 +224,12 @@ private struct SegmentedQuotaBar: View, Animatable {
         .frame(width: Metrics.totalWidth, height: Metrics.segmentHeight, alignment: .leading)
     }
 
-    private func segments(color: Color) -> some View {
-        HStack(spacing: Metrics.segmentSpacing) {
-            ForEach(0 ..< Metrics.segmentCount, id: \.self) { _ in
-                Capsule(style: .continuous)
-                    .fill(color)
-                    .frame(width: Metrics.segmentWidth, height: Metrics.segmentHeight)
-            }
+    /// 固定的刻度只生成一次, 底色和填充共用同一路径
+    private static let segments = Path { path in
+        for index in 0 ..< Metrics.segmentCount {
+            let x = CGFloat(index) * (Metrics.segmentWidth + Metrics.segmentSpacing)
+            let rect = CGRect(x: x, y: 0, width: Metrics.segmentWidth, height: Metrics.segmentHeight)
+            path.addPath(Capsule(style: .continuous).path(in: rect))
         }
     }
 }
