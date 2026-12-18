@@ -226,6 +226,32 @@ struct UsageHeatmapTests {
         }
     }
 
+    @Test @MainActor func weeklyBarsUseHeightForVolumeAndKeepTheSameFillColor() throws {
+        typealias Metrics = UsageHeatmap.Metrics
+        var days = [UsageHeatmapDay?](repeating: nil, count: Metrics.columnCount * Metrics.rowCount)
+        days[0] = day("2026-11-01", tokens: .available(10))
+        days[Metrics.rowCount] = day("2026-11-08", tokens: .available(70))
+        let grid = UsageHeatmapGrid(
+            days: days, weeks: UsageHeatmapPeriod.weeks(in: days), mode: .weekly, selection: .constant(nil),
+            peakDailyTokens: 70, peakWeeklyTokens: 70
+        )
+        let host = NSHostingView(rootView: grid.tiles(sampling: nil).environment(\.colorScheme, .light))
+        host.frame = CGRect(x: 0, y: 0, width: Metrics.totalWidth, height: Metrics.gridHeight)
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        func alpha(column: Int, row: Int) throws -> CGFloat {
+            let scale = CGFloat(bitmap.pixelsWide) / host.bounds.width
+            let x = Int((CGFloat(column) * Metrics.squarePitch + Metrics.squareSize / 2) * scale)
+            let y = Int((CGFloat(row) * Metrics.squarePitch + Metrics.squareSize / 2) * scale)
+            return try #require(bitmap.colorAt(x: x, y: y)).alphaComponent
+        }
+        let filled = try alpha(column: 1, row: 0)
+        #expect(try alpha(column: 0, row: 6) == filled)
+        #expect(try alpha(column: 0, row: 5) < filled)
+        #expect(try alpha(column: 2, row: 6) == 0)
+    }
+
     @Test func weeklyRangeKeepsFutureDaysOutOfTotalsAcrossYearBoundary() throws {
         let days: [UsageHeatmapDay?] = [
             day("2026-12-27", tokens: .available(10)),

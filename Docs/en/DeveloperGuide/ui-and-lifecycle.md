@@ -152,7 +152,9 @@ Heatmap hover requests animate the dismissal of other side panels. Click request
 
 Closing the main panel immediately cleans up its side panels. For an immediate close or an already invisible window, heatmap details and the shared drawer reset drawer animations, call `orderOut`, and remove the parent-child window relationship. Task Center forwards immediate-close requests to the shared drawer even when its logical presentation has ended.
 
-Heatmap squares enter with staggered delays based on their column and row. With entrance animations enabled, each square accepts hover after its own entrance delay plus 0.25 seconds. With entrance animations disabled, squares accept hover immediately.
+A single `Canvas` draws the heatmap. Entrance animations and day/week transitions share a timeline that stops when the animation ends or the panel closes. Accessibility labels are separate from the animation, with one button per day in daily mode and one per column in weekly mode.
+
+Heatmap squares enter with staggered delays based on their column and row. Hover and tap use the same grid coordinates. Each square accepts selection once it has settled in the current mode, or immediately when animations are disabled.
 
 The heatmap detail panel uses the complete heatmap area, including its heading, date range, and square grid, as its vertical anchor. Reordering main-panel sections therefore still keeps their top edges aligned whenever possible. If the detail panel would extend below the main panel from that position, placement shifts it upward until their bottom edges align.
 

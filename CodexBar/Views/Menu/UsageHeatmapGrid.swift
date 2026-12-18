@@ -21,7 +21,7 @@ struct UsageHeatmapGrid: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 60, paused: playback.transition == nil || menuPresentationID == nil)) { _ in
+        TimelineView(.animation(paused: playback.transition == nil || menuPresentationID == nil)) { _ in
             let now = ProcessInfo.processInfo.systemUptime
             let sampleFrame = playback.frameSampler(at: now)
             let restingFrame = UsageHeatmapTransition.Frame.resting(mode)
@@ -45,6 +45,11 @@ struct UsageHeatmapGrid: View {
         }
         .frame(width: Metrics.totalWidth, height: Metrics.gridHeight, alignment: .topLeading)
         .contentShape(Rectangle())
+        .onTapGesture { point in
+            guard let position = Metrics.gridPosition(at: point) else { return }
+            select(column: position.column, row: position.row)
+        }
+        .accessibilityRepresentation { accessibleTiles }
         .onContinuousHover(coordinateSpace: .local) { phase in
             guard menuPresentationID != nil else { return }
             switch phase {
@@ -80,13 +85,52 @@ struct UsageHeatmapGrid: View {
 
     func tiles(sampling sampleFrame: ((UsageHeatmapTransition.TileTiming) -> UsageHeatmapTransition.Frame)?) -> some View {
         let restingFrame = UsageHeatmapTransition.Frame.resting(mode)
-        return HStack(alignment: .top, spacing: Metrics.squareSpacing) {
+        let selected = selection
+        return Canvas { context, _ in
+            let tint: Color = context.environment.colorScheme == .dark ? CodexDarkPalette.heatmap : .blue
+            for column in 0 ..< Metrics.columnCount {
+                let week = weeks.indices.contains(column) ? weeks[column] : nil
+                let filledRows = week?.filledRowCount(peakTokens: peakWeeklyTokens) ?? 0
+                for row in 0 ..< Metrics.rowCount {
+                    let index = column * Metrics.rowCount + row
+                    let frame = sampleFrame?(UsageHeatmapTransition.tileTimings[index]) ?? restingFrame
+                    guard frame.scale > 0 else { continue }
+                    let weekly = frame.mode == .weekly
+                    let day = days.indices.contains(index) ? days[index] : nil
+                    guard let value = weekly ? week?.day : day else { continue }
+                    let intensity = value.tokenCount.map { count -> Double in
+                        if weekly {
+                            return row >= Metrics.rowCount - filledRows ? 1 : 0
+                        }
+                        return min(1, Double(count) / Double(max(1, peakDailyTokens)))
+                    }
+                    let hovered = frame.mode == mode && selected == UsageHeatmapSelection(dateID: value.id, mode: mode)
+                    let square = UsageHeatmapSquare(intensity: intensity, isHovered: hovered, tint: tint)
+                    square.draw(in: context, column: column, row: row, frame: frame)
+                }
+            }
+        }
+        .frame(width: Metrics.totalWidth, height: Metrics.gridHeight)
+    }
+
+    /// 辅助功能元素只跟随数据和模式变化, 不在每帧创建手势和日期标签
+    private var accessibleTiles: some View {
+        HStack(alignment: .top, spacing: Metrics.squareSpacing) {
             ForEach(0 ..< Metrics.columnCount, id: \.self) { column in
                 VStack(spacing: Metrics.squareSpacing) {
-                    ForEach(0 ..< Metrics.rowCount, id: \.self) { row in
-                        let timing = UsageHeatmapTransition.tileTimings[column * Metrics.rowCount + row]
-                        HeatmapJellySquare(frame: sampleFrame?(timing) ?? restingFrame) { displayedMode, cornerRadius in
-                            square(column: column, row: row, displayedMode: displayedMode, cornerRadius: cornerRadius)
+                    ForEach(0 ..< (mode == .daily ? Metrics.rowCount : 1), id: \.self) { row in
+                        let index = column * Metrics.rowCount + row
+                        let week = weeks.indices.contains(column) ? weeks[column] : nil
+                        let day = days.indices.contains(index) ? days[index] : nil
+                        if let value = mode == .weekly ? week?.day : day {
+                            let label = value.tokenCount.map { "\($0) Token" } ?? String(localized: "common.empty.no-data")
+                            let range = mode == .weekly ? " ~ " + (week?.endDate ?? value.startDate) : ""
+                            Color.clear
+                                .frame(width: Metrics.squareSize, height: mode == .daily ? Metrics.squareSize : Metrics.gridHeight)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("\(value.startDate)\(range), \(label)")
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityAction { select(column: column, row: row) }
                         }
                     }
                 }
@@ -94,30 +138,9 @@ struct UsageHeatmapGrid: View {
         }
     }
 
-    @ViewBuilder
-    private func square(column: Int, row: Int, displayedMode: UsageHeatmapMode, cornerRadius: CGFloat) -> some View {
-        let index = column * Metrics.rowCount + row
-        let day = days.indices.contains(index) ? days[index] : nil
-        let week = weeks.indices.contains(column) ? weeks[column] : nil
-        let isWeekly = displayedMode == .weekly
-        if let value = isWeekly ? week?.day : day {
-            let target = UsageHeatmapSelection(dateID: value.id, mode: displayedMode)
-            let filled = isWeekly && row >= Metrics.rowCount - (week?.filledRowCount(peakTokens: peakWeeklyTokens) ?? 0)
-            let tokenState = isWeekly ? value.tokenCount.map { UsageHeatmapTokenState.available(filled ? $0 : 0) } ?? value.tokenState : value.tokenState
-            let percent = isWeekly ? (filled ? 1.0 : 0.0) : Double(value.tokensForHeatmap) / Double(max(1, peakDailyTokens))
-            let label = value.tokenCount.map { "\($0) Token" } ?? String(localized: "common.empty.no-data")
-            UsageHeatmapSquare(tokenState: tokenState, percent: percent, isHovered: displayedMode == mode && selection == target, cornerRadius: cornerRadius)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(value.startDate)\(isWeekly ? " ~ " + (week?.endDate ?? value.startDate) : ""), \(label)")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityHidden(displayedMode != mode || (isWeekly && row != 0))
-                .accessibilityAction { select(target, column: column, row: row) }
-                .onTapGesture { select(target, column: column, row: row) }
-        }
-    }
-
-    private func select(_ target: UsageHeatmapSelection, column: Int, row: Int) {
-        guard target.mode == mode, isSquareInteractive(column: column, row: row) else { return }
+    private func select(column: Int, row: Int) {
+        guard isSquareInteractive(column: column, row: row),
+              let target = UsageHeatmapSelection.at(column: column, row: row, in: days, mode: mode) else { return }
         activate(target)
     }
 
@@ -295,82 +318,39 @@ struct UsageHeatmapTransition {
     }
 }
 
-private struct HeatmapJellySquare<Content: View>: View {
-    let frame: UsageHeatmapTransition.Frame
-    @ViewBuilder let content: (UsageHeatmapMode, CGFloat) -> Content
-
-    var body: some View {
-        Color.clear
-            .frame(width: UsageHeatmap.Metrics.squareSize, height: UsageHeatmap.Metrics.squareSize)
-            .overlay {
-                if frame.scale > 0 {
-                    content(frame.mode, frame.cornerRadius)
-                        .animation(nil) { square in
-                            square
-                                .scaleEffect(frame.scale)
-                                .opacity(min(1, frame.scale))
-                        }
-                        .transition(.identity)
-                }
-            }
-    }
-}
-
-/// 单个热力图方块, 蓝色透明度表示当天 token 强度, 中性色表示 token 数据不可用
-private struct UsageHeatmapSquare: View {
-    let tokenState: UsageHeatmapTokenState
-    let percent: Double
+private struct UsageHeatmapSquare {
+    let intensity: Double?
     let isHovered: Bool
-    let cornerRadius: CGFloat
-    @Environment(\.colorScheme) private var colorScheme
+    let tint: Color
 
-    var body: some View {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(fillColor)
-            .overlay {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(borderColor, lineWidth: isHovered ? 1.2 : 0.7)
-            }
-            .shadow(color: shadowColor, radius: isHovered ? 5 : 0, y: isHovered ? 2 : 0)
-            .scaleEffect(isHovered ? 1.08 : 1)
-            .frame(width: UsageHeatmap.Metrics.squareSize, height: UsageHeatmap.Metrics.squareSize)
-            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .animation(.snappy(duration: 0.14), value: isHovered)
-    }
-
-    private var clampedPercent: Double {
-        min(max(percent, 0), 1)
+    func draw(in context: GraphicsContext, column: Int, row: Int, frame: UsageHeatmapTransition.Frame) {
+        typealias Metrics = UsageHeatmap.Metrics
+        let scale = frame.scale * (isHovered ? 1.08 : 1)
+        let side = Metrics.squareSize * scale
+        let inset = (Metrics.squareSize - side) / 2
+        let rect = CGRect(x: CGFloat(column) * Metrics.squarePitch + inset, y: CGFloat(row) * Metrics.squarePitch + inset, width: side, height: side)
+        let path = RoundedRectangle(cornerRadius: frame.cornerRadius * scale, style: .continuous).path(in: rect)
+        var cell = context
+        cell.opacity = min(1, frame.scale)
+        if isHovered, intensity != nil {
+            cell.addFilter(.shadow(color: tint.opacity(0.22), radius: 5, y: 2))
+        }
+        cell.fill(path, with: .color(fillColor))
+        cell.stroke(path, with: .color(borderColor), lineWidth: (isHovered ? 1.2 : 0.7) * scale)
     }
 
     private var fillColor: Color {
-        guard tokenState.count != nil else {
-            return Color.secondary.opacity(isHovered ? 0.12 : 0.05)
-        }
-        guard (tokenState.count ?? 0) > 0 else {
-            return tint.opacity(isHovered ? 0.16 : 0.08)
-        }
-
-        let intensity = pow(clampedPercent, 0.62)
-        let opacity = 0.18 + intensity * 0.68
+        guard let intensity else { return Color.secondary.opacity(isHovered ? 0.12 : 0.05) }
+        guard intensity > 0 else { return tint.opacity(isHovered ? 0.16 : 0.08) }
+        let opacity = 0.18 + pow(intensity, 0.62) * 0.68
         return tint.opacity(isHovered ? min(opacity + 0.10, 1.0) : opacity)
     }
 
     private var borderColor: Color {
-        guard tokenState.count != nil else {
-            return Color.secondary.opacity(isHovered ? 0.42 : 0.12)
-        }
+        guard let intensity else { return Color.secondary.opacity(isHovered ? 0.42 : 0.12) }
         if isHovered {
             return tint.opacity(0.78)
         }
-
-        return tint.opacity((tokenState.count ?? 0) > 0 ? 0.18 : 0.10)
-    }
-
-    private var shadowColor: Color {
-        tokenState.count == nil ? .clear : tint.opacity(0.22)
-    }
-
-    private var tint: Color {
-        colorScheme == .dark ? CodexDarkPalette.heatmap : .blue
+        return tint.opacity(intensity > 0 ? 0.18 : 0.10)
     }
 }
