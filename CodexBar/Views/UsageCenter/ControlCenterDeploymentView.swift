@@ -66,6 +66,8 @@ private final class ControlCenterDeploymentState: ObservableObject {
     @Published private(set) var lanPort: Int
     @Published private(set) var localGeminiQuotaProbeEnabled: Bool
     @Published private(set) var localGeminiQuotaProbeFailed: Bool
+    @Published private(set) var pendingNodes = Set<String>()
+    @Published private(set) var savingHub = false
     @Published private(set) var nodes: [DeploymentNodeSnapshot]
 
     private var cancellables = Set<AnyCancellable>()
@@ -81,10 +83,8 @@ private final class ControlCenterDeploymentState: ObservableObject {
         localGeminiQuotaProbeFailed = viewModel.localGeminiQuotaProbeFailed
         nodes = Self.buildNodes(sources: viewModel.effectiveSources, statuses: viewModel.statuses)
 
-        viewModel.$topologyMode.removeDuplicates().dropFirst().sink { [weak self, weak viewModel] value in
-            guard let self, let viewModel else { return }
-            topologyMode = value
-            refreshNodes(from: viewModel)
+        viewModel.$topologyMode.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.topologyMode = value
         }.store(in: &cancellables)
 
         viewModel.$hubHealthy.removeDuplicates().dropFirst().sink { [weak self] value in
@@ -115,19 +115,15 @@ private final class ControlCenterDeploymentState: ObservableObject {
             self?.localGeminiQuotaProbeFailed = value
         }.store(in: &cancellables)
 
-        viewModel.$sources.dropFirst().sink { [weak self, weak viewModel] _ in
-            guard let self, let viewModel else { return }
-            refreshNodes(from: viewModel)
-        }.store(in: &cancellables)
-
-        viewModel.$statuses.dropFirst().sink { [weak self, weak viewModel] _ in
-            guard let self, let viewModel else { return }
-            refreshNodes(from: viewModel)
+        viewModel.$pendingNodes.removeDuplicates().sink { [weak self] in self?.pendingNodes = $0 }.store(in: &cancellables)
+        viewModel.$savingHub.removeDuplicates().sink { [weak self] in self?.savingHub = $0 }.store(in: &cancellables)
+        viewModel.nodeUpdates.dropFirst().sink { [weak self] sources, statuses in
+            self?.refreshNodes(sources: sources, statuses: statuses)
         }.store(in: &cancellables)
     }
 
-    private func refreshNodes(from viewModel: UsageCenterViewModel) {
-        let next = Self.buildNodes(sources: viewModel.effectiveSources, statuses: viewModel.statuses)
+    private func refreshNodes(sources: [UsageSource], statuses: [String: UsageSourceStatus]) {
+        let next = Self.buildNodes(sources: sources, statuses: statuses)
         if nodes != next {
             nodes = next
         }
@@ -152,7 +148,16 @@ struct ControlCenterDeploymentView: View {
     @State private var readTokenDraft = ""
     @State private var lanPortDraft = "18765"
     @State private var hasSavedToken = false
-    @State private var isSavingHub = false
+    @State private var draftMode: ControlCenterTopologyMode?
+    @State private var rotationTarget: UsageSource?
+    private var selectedMode: ControlCenterTopologyMode {
+        draftMode ?? state.topologyMode
+    }
+
+    private var isSavingHub: Bool {
+        state.savingHub || !state.pendingNodes.isEmpty
+    }
+
     @State private var localIPv4Addresses: [String] = []
     @State private var editingProbe: UsageSource?
     @State private var previewCommandTitle = ""
@@ -173,31 +178,41 @@ struct ControlCenterDeploymentView: View {
     }
 
     var body: some View {
-        ControlCenterScrollView {
+        ControlCenterListScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let error = state.error {
                     errorBanner(error)
                 }
-                topologySelectorCard
-                if state.topologyMode != .localOnly {
-                    topologyConfigCard
+                topologySelectorCard.disabled(isSavingHub)
+                if selectedMode != .localOnly {
+                    topologyConfigCard.disabled(isSavingHub)
                 }
-                nodesSectionCard
+                nodesSectionCard.disabled(state.savingHub || selectedMode != state.topologyMode)
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 18)
         }
-        .task {
-            await syncDraftsFromModel()
-            if state.topologyMode == .lanDirect {
-                localIPv4Addresses = HubCrypto.localIPv4Addresses()
+        .task { await syncDraftsFromModel() }
+        .task(id: selectedMode) {
+            if selectedMode == .lanDirect, localIPv4Addresses.isEmpty {
+                let addresses = await Task.detached { HubCrypto.localIPv4Addresses() }.value
+                if !Task.isCancelled {
+                    localIPv4Addresses = addresses
+                }
             }
         }
-        .onChange(of: state.topologyMode) { _, mode in
-            Task { await syncDraftsFromModel() }
-            if mode == .lanDirect, localIPv4Addresses.isEmpty {
-                localIPv4Addresses = HubCrypto.localIPv4Addresses()
+        .alert("轮换探针写入密钥?", isPresented: Binding(
+            get: { rotationTarget != nil },
+            set: {
+                if !$0 {
+                    rotationTarget = nil
+                }
             }
+        ), presenting: rotationTarget) { source in
+            Button("取消", role: .cancel) {}
+            Button("轮换密钥", role: .destructive) { previewInstallCommand(for: source, rotate: true) }
+        } message: { source in
+            Text("轮换后 \(source.name) 的旧密钥会立即失效, 需在该设备重新执行安装命令才能继续上报. 关闭命令预览不会撤销轮换")
         }
         .sheet(isPresented: $showAddProbeSheet) {
             ProbeInstallationSheet(viewModel: viewModel)
@@ -254,6 +269,19 @@ struct ControlCenterDeploymentView: View {
                     topologyCardButton(mode)
                 }
             }
+            if state.savingHub {
+                ProgressView("正在验证连接…").controlSize(.small)
+            } else if selectedMode != state.topologyMode {
+                HStack {
+                    Text("当前仍使用 " + state.topologyMode.title + ", 应用后才切换").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("取消切换") { draftMode = nil }
+                    if selectedMode == .localOnly {
+                        Button("应用仅本机模式") { Task { await saveHubConfig() } }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }.font(.caption)
+            }
         }
         .padding(16)
         .usageCenterCard()
@@ -268,10 +296,10 @@ struct ControlCenterDeploymentView: View {
     }
 
     private func topologyCardButton(_ mode: ControlCenterTopologyMode) -> some View {
-        let selected = state.topologyMode == mode
+        let selected = selectedMode == mode
         return Button {
             withAnimation(.easeOut(duration: 0.15)) {
-                viewModel.topologyMode = mode
+                draftMode = mode == state.topologyMode ? nil : mode
             }
         } label: {
             VStack(alignment: .leading, spacing: 8) {
@@ -323,9 +351,9 @@ struct ControlCenterDeploymentView: View {
 
     @ViewBuilder
     private var topologyConfigCard: some View {
-        if state.topologyMode == .lanDirect {
+        if selectedMode == .lanDirect {
             lanConfigSection
-        } else if state.topologyMode == .remoteHub {
+        } else if selectedMode == .remoteHub {
             remoteHubConfigSection
         }
     }
@@ -345,14 +373,14 @@ struct ControlCenterDeploymentView: View {
                 TextField("18765", text: $lanPortDraft)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 96)
-                Button("保存端口") {
+                Button("保存并启用直连") {
                     Task { await saveHubConfig() }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(isSavingHub)
                 Spacer()
-                ForEach(localIPv4Addresses.prefix(3), id: \.self) { ip in
+                ForEach(localIPv4Addresses.prefix(state.topologyMode == .lanDirect ? 3 : 0), id: \.self) { ip in
                     let endpoint = "http://\(ip):\(state.lanPort)"
                     Button {
                         copyText(endpoint, badgeID: "ip:" + ip)
@@ -411,16 +439,14 @@ struct ControlCenterDeploymentView: View {
     }
 
     private func saveHubConfig() async {
-        isSavingHub = true
-        defer { isSavingHub = false }
-        let parsedPort = Int(lanPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)) ?? state.lanPort
-        let safePort = (1024 ... 65535).contains(parsedPort) ? parsedPort : 18765
+        let port = Int(lanPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         if await viewModel.saveHubSettings(
-            mode: state.topologyMode,
+            mode: selectedMode,
             hubURL: hubURLDraft,
             readToken: readTokenDraft,
-            port: safePort
+            port: port
         ) {
+            draftMode = nil
             readTokenDraft = ""
             hasSavedToken = await viewModel.hasSavedRemoteHubToken()
         }
@@ -450,7 +476,7 @@ struct ControlCenterDeploymentView: View {
                     .frame(width: 28)
                 }
             }
-            VStack(spacing: 10) {
+            LazyVStack(spacing: 10) {
                 ForEach(state.nodes) { node in
                     let source = node.source
                     NodeConsoleRowView(
@@ -461,16 +487,22 @@ struct ControlCenterDeploymentView: View {
                         copiedBadgeID: copiedBadgeID,
                         onCopyCommand: { copyInstallCommand(for: source) },
                         onPreviewCommand: { previewInstallCommand(for: source, rotate: false) },
-                        onRotateKey: { previewInstallCommand(for: source, rotate: true) },
+                        onRotateKey: { rotationTarget = source },
                         onEditDirectories: {
                             if source.transport == .probe {
-                                editingProbe = source
+                                editingProbe = viewModel.source(id: source.id)
                             } else {
-                                editingSource = source
+                                editingSource = viewModel.source(id: source.id)
                             }
                         },
-                        onDelete: { deletingSource = source }
+                        onDelete: { deletingSource = viewModel.source(id: source.id) }
                     )
+                    .disabled(state.pendingNodes.contains(source.id))
+                    .overlay(alignment: .topTrailing) {
+                        if state.pendingNodes.contains(source.id) {
+                            ProgressView().controlSize(.small).padding(4)
+                        }
+                    }
                 }
             }
         }
@@ -865,7 +897,7 @@ private struct ProbeInstallationSheet: View {
                 symbol: "antenna.radiowaves.left.and.right",
                 tint: .accentColor
             )
-            ControlCenterScrollView(drawsBackground: false) {
+            ControlCenterListScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if isNew {
                         ControlCenterFormGroup("节点信息") {
@@ -920,12 +952,13 @@ private struct ProbeInstallationSheet: View {
                 .padding(.trailing, 4)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .disabled(isSubmitting)
             if let message = directoryError ?? localError {
                 Text(message).font(.caption).foregroundStyle(.orange)
             }
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(isSubmitting)
                 Button(isNew ? "注册并生成安装命令" : "保存并生成安装命令") { submit() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)

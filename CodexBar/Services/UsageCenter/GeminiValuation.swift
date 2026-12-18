@@ -172,7 +172,7 @@ nonisolated struct GeminiPriceBook: Decodable {
     }
 }
 
-nonisolated struct GeminiValuationEvidence: Codable {
+nonisolated struct GeminiValuationEvidence: Codable, Equatable {
     var schema: Int?
     var ready: Bool?
     var complete: Bool?
@@ -577,6 +577,9 @@ nonisolated enum GeminiValuationCalculator {
         var evidenceRecords: [String: GeminiStepUsageRecord] = [:]
         for evidence in selected {
             for item in evidence.records where evidenceRecords[item.id] == nil {
+                if Task.isCancelled {
+                    return []
+                }
                 if isGemini, ["claude", "opus", "sonnet", "haiku", "fable", "mythos", "gpt"].contains(where: item.model.lowercased().contains) {
                     continue
                 }
@@ -590,6 +593,9 @@ nonisolated enum GeminiValuationCalculator {
             }
         }
         for item in evidenceRecords.values.sorted(by: { ($0.at, $0.id) < ($1.at, $1.id) }) {
+            if Task.isCancelled {
+                return []
+            }
             accumulate(item)
         }
         let plan = selected.compactMap(\.planTier).first { !$0.isEmpty }
@@ -647,19 +653,6 @@ nonisolated enum GeminiValuationCalculator {
                 earlyReset: end < range.upperBound || (!provisional && end < reset - 2), planTitle: plan,
                 unknownModels: unknownModels.sorted()
             )
-        }
-    }
-}
-
-extension UsageCenterStore {
-    func claudeValuationPeriods(
-        evidences: [GeminiValuationEvidence], weekly: UsageQuotaObservation?, localOnly: Bool, prices: GeminiPriceBook, now: Date = Date()
-    ) throws -> [GeminiValuationPeriod] {
-        try Task.checkCancellation()
-        return try GeminiValuationCalculator.computePeriods(
-            provider: "claude", evidences: evidences, liveWeeklyObservation: weekly, priceBook: prices, now: now
-        ) { start, visit in
-            try forEachClaudeUsageRecord(since: start, localOnly: localOnly, visit: visit)
         }
     }
 }

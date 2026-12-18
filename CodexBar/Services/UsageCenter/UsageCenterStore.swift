@@ -25,11 +25,38 @@ actor UsageCenterStore {
     private var cachedDailyValues: (filter: UsageFilter, days: [UsageValueDay])?
     private lazy var dailyPrices = UsageDailyPrices(bundle: Bundle(for: UsageCenterStore.self))
     private var cacheDay = ""
+    private(set) var cacheGeneration: UInt = 0
+    private var cachedMenu: (localOnly: Bool, results: [UsageMenuScope: UsageDashboard])?
+    // 命中缓存和同步写入不必排在长查询之后, 两类查询各自串行
+    private lazy var detailReader = UsageCenterStore(directory: directory)
+    private lazy var valuationReader = UsageCenterStore(directory: directory)
+    private lazy var summaryReader = UsageCenterStore(directory: directory)
     private var externalVersion: Int32 = -1
 
     init(directory: URL? = nil) {
         self.directory = directory ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/CodexBar-yatotm/UsageCenter", isDirectory: true)
+    }
+
+    /// 只读连接在同一个 WAL 快照中检查去重条件和聚合, 所有临时表随连接销毁
+    private func withSnapshot<T>(_ body: () throws -> T) throws -> T {
+        try Task.checkCancellation()
+        let path = directory.appendingPathComponent("center-v1.sqlite").path
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            sqlite3_close(db)
+            throw UsageCenterError(message: "无法读取用量数据库")
+        }
+        database = db
+        defer {
+            database = nil
+            sqlite3_close(db)
+        }
+        sqlite3_busy_timeout(db, 2000)
+        sqlite3_progress_handler(db, 10000, { _ in Task<Never, Never>.isCancelled ? 1 : 0 }, nil)
+        try execute("PRAGMA temp_store=MEMORY")
+        try execute("BEGIN")
+        return try body()
     }
 
     private func connect() throws -> OpaquePointer {
@@ -231,8 +258,23 @@ actor UsageCenterStore {
         return result
     }
 
+    private func changesStatistics(_ source: UsageSource) throws -> Bool {
+        let query = try statement("""
+        SELECT 1 FROM sources WHERE id=? AND name=? AND enabled=? AND codex=? AND claude=? AND gemini=?
+          AND json_extract(payload,'$.transport')=? AND (auth=? OR json_extract(payload,'$.transport')='probe')
+        """, values: [
+            .text(source.id), .text(source.name), .integer(source.isEnabled ? 1 : 0),
+            .integer(source.includesCodex ? 1 : 0), .integer(source.includesClaude ? 1 : 0), .integer(source.includesGemini ? 1 : 0),
+            .text(source.transport.rawValue), .text(source.codexAuthentication.rawValue)
+        ])
+        defer { sqlite3_finalize(query) }
+        return try !nextRow(query)
+    }
+
     func save(_ source: UsageSource, updateDirectories: Bool = true) throws {
-        clearDashboardCache()
+        if try changesStatistics(source) {
+            clearDashboardCache()
+        }
         if let error = source.validationError {
             throw UsageCenterError(message: error)
         }
@@ -373,25 +415,56 @@ actor UsageCenterStore {
         try execute("INSERT OR REPLACE INTO hub_state(key, value) VALUES(?, ?)", [.text(key), .text(value)])
     }
 
+    func restoreValuation(_ key: String) -> GeminiValuationEvidence {
+        guard let raw = try? hubValue(forKey: key) else { return .empty }
+        return (try? decoder.decode(GeminiValuationEvidence.self, from: Data(raw.utf8))) ?? .empty
+    }
+
+    func saveValuation(_ evidence: GeminiValuationEvidence, forKey key: String) throws {
+        let value = try jsonString(evidence)
+        try Task.checkCancellation()
+        try saveHubValue(value, forKey: key)
+    }
+
     func hubValue(forKey key: String) throws -> String? {
         let query = try statement("SELECT value FROM hub_state WHERE key=?", values: [.text(key)])
         defer { sqlite3_finalize(query) }
         return try nextRow(query) ? string(query, 0) : nil
     }
 
+    func claudeValuationPeriods(
+        evidences: [GeminiValuationEvidence], weekly: UsageQuotaObservation?, localOnly: Bool, prices: GeminiPriceBook, now: Date = Date()
+    ) async throws -> [GeminiValuationPeriod] {
+        _ = try connect()
+        return try await valuationReader.readClaudePeriods(evidences, weekly: weekly, localOnly: localOnly, prices: prices, now: now)
+    }
+
+    private func readClaudePeriods(
+        _ evidences: [GeminiValuationEvidence], weekly: UsageQuotaObservation?, localOnly: Bool, prices: GeminiPriceBook, now: Date
+    ) throws -> [GeminiValuationPeriod] {
+        try withSnapshot {
+            try GeminiValuationCalculator.computePeriods(
+                provider: "claude", evidences: evidences, liveWeeklyObservation: weekly, priceBook: prices, now: now
+            ) { start, visit in
+                try forEachClaudeUsageRecord(since: start, localOnly: localOnly, visit: visit)
+            }
+        }
+    }
+
     func forEachClaudeUsageRecord(since start: Double, localOnly: Bool, visit: (GeminiStepUsageRecord) -> Void) throws {
-        let connection = try connect()
-        sqlite3_progress_handler(connection, 10000, { _ in Task<Never, Never>.isCancelled ? 1 : 0 }, nil)
-        defer { sqlite3_progress_handler(connection, 0, nil, nil) }
+        // +id 保持原先的累计顺序, 不让 SQLite 为排序改走全库的 ID 索引
+        let rank = """
+        ROW_NUMBER() OVER(PARTITION BY r.id ORDER BY (r.input+r.output+r.cacheRead+r.cacheWrite) DESC,r.cacheWrite1h DESC,r.observed DESC,r.source)
+        """
+        let duplicate = try needsRanking(UsageFilter(localOnly: localOnly))
         let sql = """
         WITH ranked AS (
-            SELECT r.id,r.observed,r.model,r.input,r.cacheRead,r.cacheWrite,r.output,r.cacheWrite1h,
-            ROW_NUMBER() OVER(PARTITION BY r.id ORDER BY (r.input+r.output+r.cacheRead+r.cacheWrite) DESC,r.cacheWrite1h DESC,r.observed DESC,r.source) AS pos
+            SELECT r.id,r.observed,r.model,r.input,r.cacheRead,r.cacheWrite,r.output,r.cacheWrite1h,\(duplicate ? rank : "1") AS pos
             FROM records r JOIN sources s ON s.id=r.source
             WHERE s.enabled=1 AND s.claude=1 AND (?=0 OR s.id='local') AND r.provider='claude'
             AND r.kind='usage' AND r.auth!='api' AND r.subscriptionEligible=1 AND r.observed>=?
         )
-        SELECT id,observed,model,input,cacheRead,cacheWrite,output,cacheWrite1h FROM ranked WHERE pos=1
+        SELECT id,observed,model,input,cacheRead,cacheWrite,output,cacheWrite1h FROM ranked WHERE pos=1 ORDER BY +id
         """
         let query = try statement(sql, values: [.integer(localOnly ? 1 : 0), .real(start)])
         defer { sqlite3_finalize(query) }
@@ -417,7 +490,7 @@ actor UsageCenterStore {
         nodeStatuses: [String: UsageSourceStatus],
         records: [UsageRecord]
     ) throws {
-        if reset || !records.isEmpty || !nodes.isEmpty {
+        if try reset || !records.isEmpty || nodes.contains(where: changesStatistics) {
             clearDashboardCache()
         }
         try execute("BEGIN IMMEDIATE")
@@ -472,9 +545,9 @@ actor UsageCenterStore {
     private static let metricsSQL = """
     COALESCE(SUM(\(tokenCountSQL)),0),
     COALESCE(SUM(input),0),COALESCE(SUM(output),0),COALESCE(SUM(cacheRead),0),COALESCE(SUM(cacheWrite),0),
-    COUNT(DISTINCT CASE WHEN kind!='activity' THEN session END),COALESCE(SUM(turns),0),COALESCE(SUM(tools),0),
+    COUNT(DISTINCT CASE WHEN activityID IS NULL THEN session END),COALESCE(SUM(turns),0),COALESCE(SUM(tools),0),
     COALESCE(SUM(permissions),0),COALESCE(SUM(compactions),0),COALESCE(SUM(subagents),0),COALESCE(SUM(durationMs),0),
-    NULLIF(SUM(CASE WHEN kind='sharedInterrupt' THEN 1 ELSE 0 END),0)
+    NULLIF(SUM(interruptions),0)
     """
 
     private func metrics(_ query: OpaquePointer, start: Int32 = 0) -> UsageMetrics {
@@ -490,6 +563,8 @@ actor UsageCenterStore {
     }
 
     private func clearDashboardCache() {
+        cacheGeneration &+= 1
+        cachedMenu = nil
         dashboards.removeAll()
         dashboardOrder.removeAll()
         cachedDailyValues = nil
@@ -516,33 +591,120 @@ actor UsageCenterStore {
         }
     }
 
-    func dashboard(filter: UsageFilter) throws -> UsageDashboard {
+    func dashboard(filter: UsageFilter) async throws -> UsageDashboard {
         try Task.checkCancellation()
         try validateDashboardCache()
         if let cached = dashboards[filter] {
             touchDashboard(filter)
             return cached
         }
-        let connection = try connect()
-        sqlite3_progress_handler(connection, 10000, { _ in Task<Never, Never>.isCancelled ? 1 : 0 }, nil)
-        defer {
-            sqlite3_progress_handler(connection, 0, nil, nil)
-            try? execute("DROP TABLE IF EXISTS usage_selection")
+        let generation = cacheGeneration
+        let results = try await detailReader.readDashboard(filter)
+        try Task.checkCancellation()
+        try validateDashboardCache()
+        guard generation == cacheGeneration else { return try await dashboard(filter: filter) }
+        for (group, result) in results {
+            var key = filter
+            key.grouping = group
+            dashboards[key] = result
+            touchDashboard(key)
         }
-        let selection = recordSelection(filter: filter, onlyUsage: false)
-        try execute("CREATE TEMP TABLE usage_selection AS " + selection.sql + " SELECT * FROM chosen", selection.values)
-        return try aggregateSelection(filter: filter)
+        return results[filter.grouping] ?? UsageDashboard()
     }
 
-    private func recordSelection(filter: UsageFilter, onlyUsage: Bool) -> (sql: String, values: [UsageSQLValue]) {
+    func menuDashboards(localOnly: Bool) async throws -> [UsageMenuScope: UsageDashboard] {
+        try Task.checkCancellation()
+        try validateDashboardCache()
+        if let cachedMenu, cachedMenu.localOnly == localOnly {
+            return cachedMenu.results
+        }
+        let generation = cacheGeneration
+        let results = try await summaryReader.readMenu(localOnly: localOnly)
+        try Task.checkCancellation()
+        try validateDashboardCache()
+        guard generation == cacheGeneration else { return try await menuDashboards(localOnly: localOnly) }
+        cachedMenu = (localOnly, results)
+        return results
+    }
+
+    private func readDashboard(_ filter: UsageFilter) throws -> [UsageGrouping: UsageDashboard] {
+        try withSnapshot {
+            let deduplicate = try needsRanking(filter)
+            try prepareSelection(filter, deduplicate: deduplicate)
+            return try aggregateSelection(groupings: UsageGrouping.allCases)
+        }
+    }
+
+    private func readMenu(localOnly: Bool) throws -> [UsageMenuScope: UsageDashboard] {
+        try withSnapshot {
+            var filter = UsageFilter(days: 210, grouping: .machine, localOnly: localOnly)
+            let deduplicate = try needsRanking(filter)
+            var results: [UsageMenuScope: UsageDashboard] = [:]
+            for scope in UsageMenuScope.allCases {
+                try Task.checkCancellation()
+                // 重复 ID 可能属于不同渠道, 此时仍先按渠道筛选再去重
+                if deduplicate || scope == .all {
+                    filter.provider = scope.rawValue
+                    try prepareSelection(filter, deduplicate: deduplicate)
+                }
+                let provider = deduplicate ? "" : scope.rawValue
+                results[scope] = try aggregateSelection(groupings: [.machine], provider: provider)[.machine]
+                if deduplicate {
+                    try execute("DROP TABLE temp.usage_selection")
+                }
+            }
+            return results
+        }
+    }
+
+    private func needsRanking(_ filter: UsageFilter) throws -> Bool {
+        guard !filter.localOnly, filter.sourceID.isEmpty else { return false }
+        let query = try statement("SELECT 1 FROM records GROUP BY id HAVING COUNT(*)>1 LIMIT 1")
+        defer { sqlite3_finalize(query) }
+        return try nextRow(query)
+    }
+
+    private func prepareSelection(_ filter: UsageFilter, deduplicate: Bool) throws {
+        // 只有确认请求唯一时才分段, 否则日期边界两侧的副本仍须一起排名
+        let days = max(1, min(210, filter.days))
+        let upper = deduplicate ? days : 7
+        let today = Int64(Date().timeIntervalSince1970)
+        for offset in stride(from: 0, to: days, by: upper) {
+            try Task.checkCancellation()
+            var segment = filter
+            segment.days = min(offset + upper, days)
+            let selection = recordSelection(filter: segment, onlyUsage: false, deduplicate: deduplicate, today: today, offset: offset)
+            let operation = offset == 0 ? "CREATE TEMP TABLE usage_selection AS " : "INSERT INTO usage_selection "
+            try execute(operation + selection.sql + Self.summarySQL, selection.values)
+        }
+    }
+
+    /// 同一会话按日归并, 活动保留逐条身份
+    private static let summarySQL = """
+    SELECT machine,provider,authGroup,model,project,day,session,
+        CASE WHEN kind='activity' THEN id END AS activityID,state,observed,
+        SUM(input) AS input,SUM(output) AS output,SUM(cacheRead) AS cacheRead,SUM(cacheWrite) AS cacheWrite,
+        SUM(reasoning) AS reasoning,SUM(turns) AS turns,SUM(tools) AS tools,SUM(permissions) AS permissions,
+        SUM(compactions) AS compactions,SUM(subagents) AS subagents,SUM(durationMs) AS durationMs,
+        SUM(kind='sharedInterrupt') AS interruptions,
+        MAX(CASE WHEN kind='duration' AND durationMs>0 THEN durationMs END) AS longest,
+        SUM(CASE WHEN kind='usage' THEN \(tokenCountSQL) END) AS modelTokens,
+        MAX(provider='codex' AND kind='usage' AND subscriptionEligible=1 AND authGroup='oauth') AS hasOAuth
+    FROM chosen GROUP BY day,session,provider,authGroup,machine,project,model,activityID
+    """
+
+    private func recordSelection(filter: UsageFilter, onlyUsage: Bool, deduplicate: Bool, today: Int64 = Int64(Date().timeIntervalSince1970), offset: Int = 0) -> (sql: String, values: [UsageSQLValue]) {
         // 最完整的计数和已确认的身份可能来自不同副本. 专用目录的手动标签只补缺失身份
-        let sql = """
+        let available = """
         WITH available AS (
         SELECT r.*,s.name AS machine,
         CASE WHEN r.provider='codex' AND r.subscriptionEligible=1 AND s.auth!='unknown' AND json_extract(s.payload,'$.transport')!='probe' THEN s.auth END AS sourceAuth
         FROM records r JOIN sources s ON s.id=r.source WHERE s.enabled=1 AND (?=0 OR s.id='local')
         AND ((r.provider='codex' AND s.codex=1) OR (r.provider='claude' AND s.claude=1) OR (r.provider='gemini' AND s.gemini=1))
-        AND r.day>=date('now',?) AND (?='' OR r.source=?) AND (?='' OR r.provider=?) \(onlyUsage ? "AND r.kind='usage'" : "")),
+        AND r.day>=date(?,'unixepoch',?) \(offset > 0 ? "AND r.day < date(?,'unixepoch',?)" : "")
+        AND (?='' OR r.source=?) AND (?='' OR r.provider=?) \(onlyUsage ? "AND r.kind='usage'" : "")),
+        """
+        let ranking = """
         ranked AS (
         SELECT *,ROW_NUMBER() OVER byRequest AS position,
         MAX(CASE WHEN auth='oauth' THEN 2 WHEN sourceAuth='oauth' THEN 1 ELSE 0 END) OVER evidence AS oauthEvidence,
@@ -552,28 +714,50 @@ actor UsageCenterStore {
         evidence AS (byRequest ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)),
         attributed AS (SELECT *,CASE WHEN oauthEvidence>apiEvidence THEN 'oauth' WHEN apiEvidence>oauthEvidence THEN 'api' ELSE 'unknown' END AS authGroup
         FROM ranked WHERE position=1),
+        """
+        let unique = """
+        attributed AS (SELECT *, CASE WHEN auth IN ('oauth','api') THEN auth ELSE COALESCE(sourceAuth,'unknown') END AS authGroup FROM available),
+        """
+        let sql = available + (deduplicate ? ranking : unique) + """
         chosen AS (SELECT * FROM attributed WHERE (?='' OR authGroup=?))
         """
-        let bindings: [UsageSQLValue] = [
-            .integer(filter.localOnly ? 1 : 0),
-            .text("-\(max(1, min(210, filter.days)) - 1) days"), .text(filter.sourceID), .text(filter.sourceID),
-            .text(filter.provider), .text(filter.provider), .text(filter.authentication), .text(filter.authentication)
+        var bindings: [UsageSQLValue] = [
+            .integer(filter.localOnly ? 1 : 0), .integer(today), .text("-\(max(1, min(210, filter.days)) - 1) days")
         ]
+        if offset > 0 {
+            bindings += [.integer(today), .text("-\(offset - 1) days")]
+        }
+        for value in [filter.sourceID, filter.provider, filter.authentication] {
+            bindings += [.text(value), .text(value)]
+        }
         return (sql, bindings)
     }
 
-    func dailyValues(filter: UsageFilter) throws -> [UsageValueDay] {
+    func dailyValues(filter requested: UsageFilter) async throws -> [UsageValueDay] {
+        let filter = requested.dailyValueFilter
         try Task.checkCancellation()
         try validateDashboardCache()
         if let cachedDailyValues, cachedDailyValues.filter == filter {
             return cachedDailyValues.days
         }
-        let connection = try connect()
-        sqlite3_progress_handler(connection, 10000, { _ in Task<Never, Never>.isCancelled ? 1 : 0 }, nil)
-        defer { sqlite3_progress_handler(connection, 0, nil, nil) }
-        let selection = recordSelection(filter: filter, onlyUsage: true)
+        let generation = cacheGeneration
+        let days = try await detailReader.readDailyValues(filter)
+        try Task.checkCancellation()
+        try validateDashboardCache()
+        guard generation == cacheGeneration else { return try await dailyValues(filter: filter) }
+        cachedDailyValues = (filter, days)
+        return days
+    }
+
+    private func readDailyValues(_ filter: UsageFilter) throws -> [UsageValueDay] {
+        try withSnapshot { try collectDailyValues(filter) }
+    }
+
+    private func collectDailyValues(_ filter: UsageFilter) throws -> [UsageValueDay] {
+        // 按原有 ID 顺序累加金额, 只对日期范围内的记录排序
+        let selection = try recordSelection(filter: filter, onlyUsage: true, deduplicate: needsRanking(filter))
         let sql = selection.sql + """
-         SELECT day,provider,model,authGroup,observed,input,cacheRead,cacheWrite,cacheWrite1h,output,cacheWrite1hKnown,requestInputTokens FROM chosen
+         SELECT day,provider,model,authGroup,observed,input,cacheRead,cacheWrite,cacheWrite1h,output,cacheWrite1hKnown,requestInputTokens FROM chosen ORDER BY +id
         """
         let query = try statement(sql, values: selection.values)
         defer { sqlite3_finalize(query) }
@@ -593,12 +777,10 @@ actor UsageCenterStore {
             )
         }
         try Task.checkCancellation()
-        let days = valuation.days
-        cachedDailyValues = (filter, days)
-        return days
+        return valuation.days
     }
 
-    private func groups(in grouping: UsageGrouping) throws -> [UsageGroup] {
+    private func groups(in grouping: UsageGrouping, selection: String, bindings: [UsageSQLValue]) throws -> [UsageGroup] {
         let column = switch grouping {
         case .machine: "machine"
         case .provider: "provider"
@@ -606,8 +788,11 @@ actor UsageCenterStore {
         case .model: "model"
         case .project: "project"
         }
-        let query = try statement("SELECT \(column)," + Self.metricsSQL
-            + " FROM usage_selection GROUP BY \(column) ORDER BY 2 DESC LIMIT 200")
+        let query = try statement(
+            selection + "SELECT \(column)," + Self.metricsSQL
+                + " FROM chosen GROUP BY \(column) ORDER BY 2 DESC LIMIT 200",
+            values: bindings
+        )
         defer { sqlite3_finalize(query) }
         var rows: [UsageGroup] = []
         while try nextRow(query) {
@@ -616,13 +801,14 @@ actor UsageCenterStore {
         return rows
     }
 
-    private func aggregateSelection(filter: UsageFilter) throws -> UsageDashboard {
-        let cachedSelection = "WITH chosen AS (SELECT * FROM usage_selection) "
+    private func aggregateSelection(groupings: [UsageGrouping], provider: String = "") throws -> [UsageGrouping: UsageDashboard] {
+        let bindings: [UsageSQLValue] = [.text(provider)]
+        let cachedSelection = "WITH chosen AS (SELECT * FROM usage_selection WHERE ?1='' OR provider=?1) "
         var result = UsageDashboard()
         let total = try statement(
             cachedSelection + " SELECT " + Self.metricsSQL
-                + ", MAX(provider='codex' AND kind='usage' AND subscriptionEligible=1 AND authGroup='oauth') FROM chosen",
-            values: []
+                + ", MAX(hasOAuth) FROM chosen",
+            values: bindings
         )
         defer { sqlite3_finalize(total) }
         if try nextRow(total) {
@@ -630,13 +816,13 @@ actor UsageCenterStore {
             result.hasCodexOAuthUsage = sqlite3_column_int(total, 13) != 0
         }
         var grouped: [UsageGrouping: [UsageGroup]] = [:]
-        for grouping in UsageGrouping.allCases {
-            grouped[grouping] = try groups(in: grouping)
+        for grouping in groupings {
+            grouped[grouping] = try groups(in: grouping, selection: cachedSelection, bindings: bindings)
         }
         let daily = try statement(
             cachedSelection + " SELECT day," + Self.metricsSQL
-                + ",MAX(CASE WHEN kind='duration' AND durationMs>0 THEN durationMs END) FROM chosen GROUP BY day ORDER BY day",
-            values: []
+                + ",MAX(longest) FROM chosen GROUP BY day ORDER BY day",
+            values: bindings
         )
         defer { sqlite3_finalize(daily) }
         while try nextRow(daily) {
@@ -646,9 +832,9 @@ actor UsageCenterStore {
             ))
         }
         let models = try statement(cachedSelection + """
-         SELECT day,model,SUM(\(Self.tokenCountSQL))
-         FROM chosen WHERE kind='usage' AND model NOT IN ('','未知') GROUP BY day,model ORDER BY 1,3 DESC,2
-        """, values: [])
+         SELECT day,model,SUM(modelTokens)
+         FROM chosen WHERE modelTokens IS NOT NULL AND model NOT IN ('','未知') GROUP BY day,model ORDER BY 1,3 DESC,2
+        """, values: bindings)
         defer { sqlite3_finalize(models) }
         var topModels: [String: String] = [:]
         var modelTokens: [String: [String: Int64]] = [:]
@@ -665,9 +851,9 @@ actor UsageCenterStore {
             result.days[index].modelTokens = modelTokens[result.days[index].day] ?? [:]
         }
         let activity = try statement(cachedSelection + """
-         SELECT id,machine,provider,project,model,state,observed FROM chosen
-         WHERE kind='activity' AND observed>unixepoch()-86400 ORDER BY observed DESC LIMIT 100
-        """, values: [])
+         SELECT activityID,machine,provider,project,model,state,observed FROM chosen
+         WHERE activityID IS NOT NULL AND observed>unixepoch()-86400 ORDER BY observed DESC LIMIT 100
+        """, values: bindings)
         defer { sqlite3_finalize(activity) }
         while try nextRow(activity) {
             result.activities.append(UsageActivity(
@@ -676,14 +862,10 @@ actor UsageCenterStore {
                 observedAt: sqlite3_column_double(activity, 6)
             ))
         }
-        for grouping in UsageGrouping.allCases {
-            var key = filter
-            key.grouping = grouping
-            result.groups = grouped[grouping] ?? []
-            dashboards[key] = result
-            touchDashboard(key)
+        return grouped.mapValues { groups in
+            var dashboard = result
+            dashboard.groups = groups
+            return dashboard
         }
-        result.groups = grouped[filter.grouping] ?? []
-        return result
     }
 }

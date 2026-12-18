@@ -314,17 +314,52 @@ actor HubSyncClient {
         return decoded
     }
 
-    func waitEvents(hubURL: String, readToken: String, revision: Int64, allowHTTP: Bool) async throws -> HubEventsResponse {
+    func waitEvents(hubURL: String, readToken: String, revision: Int64, allowHTTP: Bool, wait: Bool = true) async throws -> HubEventsResponse {
         let query = [
             URLQueryItem(name: "revision", value: String(revision)),
-            URLQueryItem(name: "timeout", value: "25")
+            URLQueryItem(name: "timeout", value: wait ? "25" : "0")
         ]
         let url = try endpointURL(hubURL: hubURL, path: "/v1/events", query: query, allowLoopbackHTTP: allowHTTP)
-        let data = try await sendRequest(url: url, method: "GET", bearer: readToken, body: nil, timeout: 32)
+        let data = try await sendRequest(url: url, method: "GET", bearer: readToken, body: nil, timeout: wait ? 32 : 10)
         guard let decoded = try? JSONDecoder().decode(HubEventsResponse.self, from: data), decoded.protocol == 2 else {
             throw UsageCenterError(message: "中枢事件流格式无效")
         }
         return decoded
+    }
+
+    func verifyHub(mode: ControlCenterTopologyMode, url: String, token: String, port: Int, currentURL: String) async throws {
+        switch mode {
+        case .localOnly:
+            return
+        case .remoteHub:
+            guard let parts = URLComponents(string: url), parts.scheme?.lowercased() == "https",
+                  parts.host?.isEmpty == false, parts.user == nil, parts.password == nil,
+                  parts.query == nil, parts.fragment == nil, parts.path.isEmpty || parts.path == "/" else {
+                throw UsageCenterError(message: "请填写有效的中枢 HTTPS 根地址")
+            }
+            let saved = url == currentURL ? loadSecret(account: "remote-hub", isNodeToken: false) : nil
+            guard let credential = token.isEmpty ? saved : token, !credential.isEmpty else {
+                throw UsageCenterError(message: "新中枢需要填写管理密钥")
+            }
+            _ = try await waitEvents(hubURL: url, readToken: credential, revision: 0, allowHTTP: false, wait: false)
+            try Task.checkCancellation()
+            if !token.isEmpty {
+                try saveSecret(token, account: "remote-hub", isNodeToken: false)
+            }
+        case .lanDirect:
+            guard (1024 ... 65535).contains(port) else { throw UsageCenterError(message: "监听端口应为 1024 到 65535") }
+            let token = try startLanHubIfNeeded(port: port)
+            for attempt in 0 ..< 8 {
+                do {
+                    _ = try await waitEvents(hubURL: "http://127.0.0.1:\(port)", readToken: token, revision: 0, allowHTTP: true, wait: false)
+                    guard lanProcess?.isRunning == true else { throw UsageCenterError(message: "局域网接收服务未启动") }
+                    return
+                } catch {
+                    guard attempt < 7, lanProcess?.isRunning == true else { throw error }
+                    try await Task.sleep(for: .milliseconds(150))
+                }
+            }
+        }
     }
 
     func upsertNode(
@@ -352,7 +387,17 @@ actor HubSyncClient {
     func deleteNode(hubURL: String, readToken: String, nodeID: String, allowHTTP: Bool) async throws {
         let url = try endpointURL(hubURL: hubURL, path: "/v1/nodes/delete", query: [], allowLoopbackHTTP: allowHTTP)
         let body = try JSONSerialization.data(withJSONObject: ["id": nodeID])
-        _ = try await sendRequest(url: url, method: "POST", bearer: readToken, body: body, timeout: 15)
+        let response = try await sendRequest(url: url, method: "POST", bearer: readToken, body: body, timeout: 15)
+        try Self.validateDeletion(response)
+    }
+
+    nonisolated static func validateDeletion(_ response: Data) throws {
+        struct Confirmation: Decodable {
+            let ok: Bool
+        }
+        guard (try? JSONDecoder().decode(Confirmation.self, from: response))?.ok == true else {
+            throw UsageCenterError(message: "中枢未确认删除, 已保留本机数据和密钥")
+        }
     }
 
     private func endpointURL(hubURL: String, path: String, query: [URLQueryItem], allowLoopbackHTTP: Bool) throws -> URL {

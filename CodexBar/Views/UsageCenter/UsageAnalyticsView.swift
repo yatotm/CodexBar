@@ -21,14 +21,17 @@ struct UsageAnalyticsView: View {
                 emptyPlaceholder
             } else {
                 VStack(spacing: 4) {
+                    let plans = model.orderedPlans
                     ForEach(model.periods.prefix(visibleCount)) { period in
+                        let summary = model.planSummary(for: period, in: plans)
+                        let estimate = weeklyEstimate(summary.projection, reference: summary.reference)
                         UsagePeriodCard(
                             period: period,
-                            estimate: weeklyEstimate(period),
-                            isReference: (model.projection(for: period)?.upperBound ?? 0) <= 0 && model.reference(for: period) != .disabled,
-                            planTitle: model.planTitle(for: period)
+                            estimate: estimate,
+                            isReference: (summary.projection?.upperBound ?? 0) <= 0 && summary.reference != .disabled,
+                            planTitle: summary.title
                         ) {
-                            periodDetails(period)
+                            periodDetails(period, estimate: estimate)
                         }
                     }
                 }
@@ -126,11 +129,11 @@ struct UsageAnalyticsView: View {
         .foregroundStyle(.tertiary)
     }
 
-    private func weeklyEstimate(_ period: UsageAnalyticsPeriod) -> String {
-        if let value = model.projection(for: period), value.upperBound > 0 {
+    private func weeklyEstimate(_ projection: ClosedRange<Double>?, reference: UsageQuotaReference) -> String {
+        if let value = projection, value.upperBound > 0 {
             return "$" + rangeText(value)
         }
-        if let range = model.reference(for: period).dollarRange {
+        if let range = reference.dollarRange {
             return "$" + range.lowerBound.formatted(.number.precision(.fractionLength(0))) + "–"
                 + range.upperBound.formatted(.number.precision(.fractionLength(0)))
         }
@@ -167,7 +170,7 @@ struct UsageAnalyticsView: View {
         return result
     }
 
-    private func periodDetails(_ period: UsageAnalyticsPeriod) -> some View {
+    private func periodDetails(_ period: UsageAnalyticsPeriod, estimate: String) -> some View {
         let part = recordedUsage(period)
         let legacy = model.snapshot?.readCreditReports != true
         let credits = period.creditEstimate?.recorded.credits ?? (legacy ? period.logEstimate?.credits ?? period.credits.map { $0 ... $0 } : nil)
@@ -181,7 +184,7 @@ struct UsageAnalyticsView: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 value("已记录折合价值", amount.map { "≈ $" + rangeText($0) } ?? "—")
-                value("预计周限", "≈ " + weeklyEstimate(period))
+                value("预计周限", "≈ " + estimate)
                 value("已记录 credits", credits.map(rangeText) ?? "—")
             }
             if let count = part.tokens {

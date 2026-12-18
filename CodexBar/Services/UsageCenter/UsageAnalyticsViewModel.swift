@@ -193,22 +193,33 @@ final class UsageAnalyticsViewModel: ObservableObject {
         recalculate()
     }
 
-    func reference(for period: UsageAnalyticsPeriod) -> UsageQuotaReference {
-        planEntries(for: period).last?.reference ?? quotaReference
+    var orderedPlans: [UsagePlanObservation] {
+        let sources = history.accountKey == snapshot?.accountKey ? history.plans : []
+        return (planHistory.observations + sources).sorted { $0.at < $1.at }
     }
 
-    func planTitle(for period: UsageAnalyticsPeriod) -> String {
-        let entries = planEntries(for: period)
-        let names = entries.reduce(into: [String]()) { result, entry in
+    struct PlanSummary {
+        let title: String
+        let reference: UsageQuotaReference
+        let projection: ClosedRange<Double>?
+    }
+
+    func planSummary(for period: UsageAnalyticsPeriod, in entries: [UsagePlanObservation]) -> PlanSummary {
+        let matching = entries.filter { abs($0.resetsAt - period.id) <= 2 }
+        let names = matching.reduce(into: [String]()) { result, entry in
             if result.last != entry.title {
                 result.append(entry.title)
             }
         }
-        return names.joined(separator: " → ")
+        let plans = Set(matching.map(\.plan))
+        return PlanSummary(
+            title: names.joined(separator: " → "),
+            reference: matching.last?.reference ?? quotaReference,
+            projection: projection(for: period, plans: plans)
+        )
     }
 
-    func projection(for period: UsageAnalyticsPeriod) -> ClosedRange<Double>? {
-        let plans = Set(planEntries(for: period).map(\.plan))
+    private func projection(for period: UsageAnalyticsPeriod, plans: Set<String>) -> ClosedRange<Double>? {
         guard plans.count <= 1 else { return nil }
         if let credits = period.creditEstimate {
             return credits.projected
@@ -220,16 +231,6 @@ final class UsageAnalyticsViewModel: ObservableObject {
             return estimate.projected
         }
         return period.projected.map { $0 ... $0 }
-    }
-
-    func planEntries(for period: UsageAnalyticsPeriod) -> [UsagePlanObservation] {
-        let sourcePlans = history.accountKey == snapshot?.accountKey ? history.plans : []
-        let entries = (planHistory.observations + sourcePlans).filter { abs($0.resetsAt - period.id) <= 2 }.sorted { $0.at < $1.at }
-        return entries.reduce(into: []) { result, item in
-            if result.last?.plan != item.plan {
-                result.append(item)
-            }
-        }
     }
 
     private func recalculate() {

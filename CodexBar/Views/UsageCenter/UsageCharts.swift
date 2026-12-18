@@ -1,6 +1,83 @@
 import Charts
 import SwiftUI
 
+@Observable
+final class UsageChartSelection {
+    var hovered: String?
+    var pinned: String?
+    var active: String? {
+        hovered ?? pinned
+    }
+
+    func hover(_ id: String?, scrolling: Bool) {
+        let next = scrolling ? nil : id
+        if hovered != next {
+            hovered = next
+        }
+    }
+
+    func toggle(_ id: String?) {
+        pinned = pinned == id ? nil : id
+    }
+}
+
+/// 在子视图中读取选中项, 让图表标记与鼠标移动分开更新
+struct UsageChartReadout<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        content()
+    }
+}
+
+struct UsageChartOverlay: View {
+    let proxy: ChartProxy
+    let cursor: UsageChartSelection
+    let tint: Color
+    let identify: (Date) -> String?
+    let point: (String) -> (Date, Double?)?
+    @Environment(\.controlCenterScrollState) private var scrollState
+
+    var body: some View {
+        GeometryReader { geometry in
+            if let anchor = proxy.plotFrame {
+                let frame = geometry[anchor]
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                    if let id = cursor.active, let (date, value) = point(id),
+                       let center = Calendar.current.date(byAdding: .hour, value: 12, to: date),
+                       let position = proxy.position(forX: center) {
+                        let x = frame.minX + position
+                        Path { line in
+                            line.move(to: CGPoint(x: x, y: frame.minY))
+                            line.addLine(to: CGPoint(x: x, y: frame.maxY))
+                        }
+                        .stroke(tint.opacity(0.65), style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
+                        if let value, let y = proxy.position(forY: value) {
+                            Circle().fill(tint).frame(width: 7, height: 7).position(x: x, y: frame.minY + y)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case let .active(location):
+                        cursor.hover(day(at: location, in: frame), scrolling: scrollState?.isLiveScrolling == true)
+                    case .ended:
+                        cursor.hover(nil, scrolling: false)
+                    }
+                }
+                .onTapGesture { cursor.toggle(day(at: $0, in: frame)) }
+            }
+        }
+        .onDisappear { cursor.hovered = nil }
+    }
+
+    private func day(at location: CGPoint, in frame: CGRect) -> String? {
+        guard frame.contains(location), let date = proxy.value(atX: location.x - frame.minX, as: Date.self) else { return nil }
+        return identify(date)
+    }
+}
+
 struct UsageDailyChart: View, Equatable {
     private struct Point: Identifiable, Equatable {
         let date: Date
@@ -14,9 +91,7 @@ struct UsageDailyChart: View, Equatable {
     private let points: [Point]
     private let pointsByID: [String: Point]
     let accentColor: Color
-    @State private var hovered: String?
-    @State private var pinned: String?
-    @Environment(\.controlCenterScrollState) private var scrollState
+    @State private var cursor = UsageChartSelection()
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.days == rhs.days && lhs.accentColor == rhs.accentColor
@@ -33,31 +108,29 @@ struct UsageDailyChart: View, Equatable {
     }
 
     private var selected: Point? {
-        (hovered ?? pinned).flatMap { pointsByID[$0] }
+        cursor.active.flatMap { pointsByID[$0] }
     }
 
     var body: some View {
-        let selection = selected
         VStack(alignment: .leading, spacing: 14) {
-            UsageDailyChartHeader(day: selection?.day, accentColor: accentColor)
+            UsageChartReadout { UsageDailyChartHeader(day: selected?.day, accentColor: accentColor) }
             if points.isEmpty {
                 ContentUnavailableView("所选时间范围内暂无统计", systemImage: "chart.bar.xaxis")
                     .frame(height: 165)
             } else {
-                chartContent(selection: selection)
+                chartContent
             }
         }
     }
 
-    private func chartContent(selection: Point?) -> some View {
+    private var chartContent: some View {
         Chart(points) { point in
-            let isPicked = point.id == selection?.id
             BarMark(x: .value("日期", point.date, unit: .day), y: .value("Token", point.day.tokens))
                 .foregroundStyle(
                     LinearGradient(
                         colors: [
-                            accentColor.opacity(isPicked ? 1.0 : 0.78),
-                            accentColor.opacity(isPicked ? 0.80 : 0.45)
+                            accentColor.opacity(0.78),
+                            accentColor.opacity(0.45)
                         ],
                         startPoint: .top,
                         endPoint: .bottom
@@ -66,11 +139,6 @@ struct UsageDailyChart: View, Equatable {
                 .clipShape(UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 1, bottomTrailingRadius: 1, topTrailingRadius: 4))
                 .accessibilityLabel(point.id)
                 .accessibilityValue("\(point.day.tokens.formatted()) Token")
-            if isPicked {
-                RuleMark(x: .value("日期", point.date))
-                    .foregroundStyle(accentColor.opacity(0.35))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            }
         }
         .chartXAxis {
             AxisMarks(values: .stride(by: .day, count: max(1, points.count / 6))) {
@@ -93,36 +161,13 @@ struct UsageDailyChart: View, Equatable {
             }
         }
         .chartOverlay { proxy in
-            GeometryReader { geometry in
-                Rectangle().fill(.clear).contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        guard scrollState?.isLiveScrolling != true else { return }
-                        switch phase {
-                        case let .active(point):
-                            let next = day(at: point, proxy: proxy, geometry: geometry)
-                            if hovered != next {
-                                hovered = next
-                            }
-                        case .ended:
-                            if hovered != nil {
-                                hovered = nil
-                            }
-                        }
-                    }
-                    .onTapGesture { point in
-                        let value = day(at: point, proxy: proxy, geometry: geometry)
-                        pinned = pinned == value ? nil : value
-                    }
-            }
+            UsageChartOverlay(
+                proxy: proxy, cursor: cursor, tint: accentColor,
+                identify: { pointsByID[CodexDateFormat.dayString(from: $0)]?.id },
+                point: { pointsByID[$0].map { ($0.date, nil) } }
+            )
         }
         .frame(height: 165)
-    }
-
-    private func day(at point: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) -> String? {
-        guard let anchor = proxy.plotFrame else { return nil }
-        let frame = geometry[anchor]
-        guard frame.contains(point), let date = proxy.value(atX: point.x - frame.minX, as: Date.self) else { return nil }
-        return CodexDateFormat.dayString(from: date)
     }
 }
 
@@ -267,7 +312,7 @@ struct UsageBreakdownView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
             } else {
-                VStack(spacing: 2) {
+                LazyVStack(spacing: 2) {
                     ForEach(visibleGroups) { group in
                         UsageBreakdownRow(
                             title: displayName(group.name),

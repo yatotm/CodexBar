@@ -96,6 +96,24 @@ extension EnvironmentValues {
     @Entry var controlCenterScrollState: ControlCenterScrollState?
 }
 
+/// 长列表必须由同一 SwiftUI 滚动视口管理, 才能按可见范围创建行
+struct ControlCenterListScrollView<Content: View>: View {
+    var resetKey: AnyHashable?
+    @ViewBuilder let content: () -> Content
+    @State private var scroll = ControlCenterScrollState()
+    @State private var position = ScrollPosition(edge: .top)
+
+    var body: some View {
+        ScrollView {
+            content().environment(\.controlCenterScrollState, scroll)
+        }
+        .scrollPosition($position)
+        .onScrollPhaseChange { _, phase in scroll.isLiveScrolling = phase.isScrolling }
+        .onChange(of: resetKey) { position.scrollTo(edge: .top) }
+        .onDisappear { scroll.isLiveScrolling = false }
+    }
+}
+
 /// 原生 AppKit 响应式滚动容器, 绕过 SwiftUI HostingScrollView 禁用 Responsive Scrolling 与逐帧 layout 的开销
 struct ControlCenterScrollView<Content: View>: NSViewRepresentable {
     var drawsBackground = true

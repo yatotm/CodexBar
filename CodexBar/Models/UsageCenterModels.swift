@@ -287,6 +287,16 @@ nonisolated struct UsageSource: Codable, Equatable, Identifiable {
         transport == .probe && platformName.hasPrefix("Windows")
     }
 
+    var collectionConfiguration: Self {
+        var value = self
+        value.isOnline = false
+        value.lastSeenAt = nil
+        value.detectedProviders = []
+        value.platformName = ""
+        value.probeVersion = ""
+        return value
+    }
+
     var additionalDirectoryArguments: [String] {
         get throws {
             guard let additionalDirectories else { return [] }
@@ -511,6 +521,12 @@ nonisolated struct UsageFilter: Hashable {
     var days = 30
     var grouping = UsageGrouping.model
     var localOnly = false
+
+    var dailyValueFilter: Self {
+        var value = self
+        value.grouping = .model
+        return value
+    }
 }
 
 nonisolated struct UsageMetrics: Equatable {

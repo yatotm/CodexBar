@@ -27,14 +27,15 @@ struct UsageSourceEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let validation = editedSource.validationError
+        return VStack(alignment: .leading, spacing: 14) {
             ControlCenterSectionHeader(
                 title: source.id == "local" ? "本机目录与高级设置" : "传统统计来源设置",
                 subtitle: source.id == "local" ? "自定义本机工具目录与状态栏桥接行为" : "外部多机推荐使用「节点与部署」中的零 Hooks 单向探针模式",
                 symbol: source.id == "local" ? "laptopcomputer" : "server.rack",
                 tint: .accentColor
             )
-            ControlCenterScrollView(drawsBackground: false) {
+            ControlCenterListScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     basicGroup
                     channelsGroup
@@ -55,8 +56,9 @@ struct UsageSourceEditor: View {
                 .padding(.trailing, 4)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            statusMessages
-            footerButtons
+            .disabled(isSaving)
+            statusMessages(validation)
+            footerButtons(validation)
         }
         .padding(22)
         .frame(width: 580, height: 660)
@@ -220,8 +222,8 @@ struct UsageSourceEditor: View {
     }
 
     @ViewBuilder
-    private var statusMessages: some View {
-        if let validation = editedSource.validationError {
+    private func statusMessages(_ validation: String?) -> some View {
+        if let validation {
             Text(validation).font(.caption).foregroundStyle(.orange)
         }
         if let error = saveError {
@@ -232,10 +234,10 @@ struct UsageSourceEditor: View {
         }
     }
 
-    private var footerButtons: some View {
+    private func footerButtons(_ validation: String?) -> some View {
         HStack {
             Spacer()
-            Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(isSaving)
             Button("保存更改") {
                 isSaving = true
                 saveError = nil
@@ -250,7 +252,7 @@ struct UsageSourceEditor: View {
             }
             .keyboardShortcut(.defaultAction)
             .buttonStyle(.borderedProminent)
-            .disabled(editedSource.validationError != nil || isSaving)
+            .disabled(validation != nil || isSaving)
         }
     }
 }
@@ -281,30 +283,32 @@ struct UsageDirectorySection: View {
 
     var body: some View {
         ControlCenterFormGroup("额外数据目录") {
-            ForEach($draft.rows) { $row in
-                HStack(spacing: 8) {
-                    Text(row.directory.provider.title)
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 52, alignment: .leading)
-                    TextField("", text: $row.directory.path, prompt: Text(windows ? #"D:\Work\.codex 或 ~/ 开头的路径"# : "~/ 或绝对路径"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityLabel(row.directory.provider.title + " 额外目录")
-                    if row.directory.provider == .codex {
-                        Toggle("API 专用", isOn: $row.directory.isAPIOnly)
-                            .toggleStyle(.checkbox)
-                            .fixedSize()
-                            .help("仅用于确定使用 API 凭据的目录, 为缺少登录证据的用量补充标签")
+            LazyVStack(spacing: 10) {
+                ForEach($draft.rows) { $row in
+                    HStack(spacing: 8) {
+                        Text(row.directory.provider.title)
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 52, alignment: .leading)
+                        TextField("", text: $row.directory.path, prompt: Text(windows ? #"D:\Work\.codex 或 ~/ 开头的路径"# : "~/ 或绝对路径"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel(row.directory.provider.title + " 额外目录")
+                        if row.directory.provider == .codex {
+                            Toggle("API 专用", isOn: $row.directory.isAPIOnly)
+                                .toggleStyle(.checkbox)
+                                .fixedSize()
+                                .help("仅用于确定使用 API 凭据的目录, 为缺少登录证据的用量补充标签")
+                        }
+                        Button {
+                            let id = row.id
+                            draft.rows.removeAll { $0.id == id }
+                        } label: {
+                            Image(systemName: "minus.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("移除 " + row.directory.provider.title + " 额外目录")
                     }
-                    Button {
-                        let id = row.id
-                        draft.rows.removeAll { $0.id == id }
-                    } label: {
-                        Image(systemName: "minus.circle")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("移除 " + row.directory.provider.title + " 额外目录")
                 }
             }
             HStack(spacing: 10) {

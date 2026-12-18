@@ -6,6 +6,8 @@ import Foundation
 final class UsageCenterViewModel: ObservableObject {
     @Published private(set) var sources: [UsageSource] = [] {
         didSet {
+            // 心跳只更新展示状态, 不触发连接和历史来源的重新协调
+            guard sources.map(\.collectionConfiguration) != oldValue.map(\.collectionConfiguration) else { return }
             analytics.history.setSources(effectiveSources)
             remoteActivity.setSources(sources)
             updateLocalLiveReader()
@@ -14,15 +16,30 @@ final class UsageCenterViewModel: ObservableObject {
         }
     }
 
+    @Published private(set) var centerVisible = false
+
+    func setCenterVisible(_ visible: Bool) {
+        guard centerVisible != visible else { return }
+        centerVisible = visible
+        if visible {
+            reloadDashboard()
+            recalculateGeminiValuation()
+        } else {
+            dashboardTask?.cancel()
+            valuationTask?.cancel()
+        }
+    }
+
     @Published var activeSection = ControlCenterSection.usage {
         didSet {
             if activeSection != oldValue {
                 reloadDashboard()
+                recalculateGeminiValuation()
             }
         }
     }
 
-    @Published var topologyMode: ControlCenterTopologyMode = {
+    @Published private(set) var topologyMode: ControlCenterTopologyMode = {
         let raw = UserDefaults.standard.string(forKey: "ControlCenter.topologyMode") ?? ""
         return ControlCenterTopologyMode(rawValue: raw) ?? .localOnly
     }() {
@@ -66,9 +83,13 @@ final class UsageCenterViewModel: ObservableObject {
     @Published private(set) var geminiPeriods: [GeminiValuationPeriod] = []
     @Published private(set) var claudePeriods: [GeminiValuationPeriod] = []
     @Published var error: String?
+    @Published private(set) var pendingNodes: Set<String> = []
+    @Published private(set) var savingHub = false
+    @Published private(set) var configuringClaude = false
+    private var queuedEdits: [String: Task<Void, Never>] = [:]
     @Published var filter = UsageFilter() {
         didSet {
-            if filter != oldValue {
+            if filter != oldValue, activeSection == .usage {
                 reloadDashboard()
             }
         }
@@ -129,6 +150,7 @@ final class UsageCenterViewModel: ObservableObject {
     private var hubClaudeEvidence = GeminiValuationEvidence.empty
     private var valuationTask: Task<Void, Never>?
     private var hubLiveRevision: Int64 = 0
+    private var hubGeneration: UInt = 0
     private var failures: [String: Int] = [:]
     private var nextAttempts: [String: Date] = [:]
     private var isRefreshAllowed = true
@@ -142,6 +164,19 @@ final class UsageCenterViewModel: ObservableObject {
 
     var effectiveSources: [UsageSource] {
         topologyMode == .localOnly ? sources.filter { $0.id == "local" } : sources
+    }
+
+    /// @Published 在写入前发送, 订阅者必须使用这次事件携带的值
+    var nodeUpdates: AnyPublisher<([UsageSource], [String: UsageSourceStatus]), Never> {
+        Publishers.CombineLatest3($sources, $statuses, $topologyMode)
+            .map { sources, statuses, mode in
+                (mode == .localOnly ? sources.filter { $0.id == "local" } : sources, statuses)
+            }
+            .eraseToAnyPublisher()
+    }
+
+    func source(id: String) -> UsageSource? {
+        sources.first { $0.id == id }
     }
 
     var activeProviders: [UsageMenuScope] {
@@ -227,14 +262,8 @@ final class UsageCenterViewModel: ObservableObject {
                 for source in sources {
                     statuses[source.id] = try await store.status(for: source)
                 }
-                if let rawVal = try await store.hubValue(forKey: "geminiValuation"),
-                   let decoded = try? JSONDecoder().decode(GeminiValuationEvidence.self, from: Data(rawVal.utf8)) {
-                    hubGeminiEvidence = decoded
-                }
-                if let rawCVal = try await store.hubValue(forKey: "claudeValuation"),
-                   let decodedC = try? JSONDecoder().decode(GeminiValuationEvidence.self, from: Data(rawCVal.utf8)) {
-                    hubClaudeEvidence = decodedC
-                }
+                hubGeminiEvidence = await store.restoreValuation("geminiValuation")
+                hubClaudeEvidence = await store.restoreValuation("claudeValuation")
                 recalculateGeminiValuation()
                 reloadDashboard()
                 reloadMenuDashboards()
@@ -251,9 +280,9 @@ final class UsageCenterViewModel: ObservableObject {
 
     private func bootstrapInitialSources() async throws {
         var loaded = try await store.sources()
-        let agyBrainExists = FileManager.default.fileExists(
+        let agyBrainExists = await Task.detached(priority: .utility) { FileManager.default.fileExists(
             atPath: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/brain").path
-        )
+        ) }.value
         let migratedGeminiKey = "ControlCenter.didBootstrapLocalGemini"
         if loaded.isEmpty {
             var initialLocal = UsageSource.local
@@ -290,6 +319,7 @@ final class UsageCenterViewModel: ObservableObject {
         timerTask?.cancel()
         dashboardTask?.cancel()
         menuDashboardTask?.cancel()
+        valuationTask?.cancel()
         hubEventTask?.cancel()
         updateLocalLiveReader()
         Task { await hubClient.stopLanHub() }
@@ -320,7 +350,7 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     func refresh(manual: Bool = true) {
-        guard refreshTask == nil, !isRefreshing, isRefreshAllowed else { return }
+        guard refreshTask == nil, !isRefreshing, isRefreshAllowed, !savingHub, pendingNodes.isEmpty else { return }
         isRefreshing = true
         error = nil
         refreshTask = Task { [weak self] in
@@ -329,12 +359,18 @@ final class UsageCenterViewModel: ObservableObject {
                 isRefreshing = false
                 refreshingSource = ""
                 refreshTask = nil
-                recalculateGeminiValuation()
-                reloadDashboard()
-                reloadMenuDashboards()
+                if !Task.isCancelled {
+                    recalculateGeminiValuation()
+                    reloadDashboard()
+                    reloadMenuDashboards()
+                }
             }
             do {
-                sources = try await store.sources()
+                let loaded = try await store.sources()
+                try Task.checkCancellation()
+                if sources != loaded {
+                    sources = loaded
+                }
             } catch {
                 self.error = error.localizedDescription
                 return
@@ -377,6 +413,7 @@ final class UsageCenterViewModel: ObservableObject {
         var cursor = try await store.cursor(for: source)
         let deadline = ContinuousClock.now.advanced(by: .seconds(60))
         var scan = true
+        var complete = false
         for _ in 0 ..< 40 {
             try Task.checkCancellation()
             let response = try await client.fetch(source: source, cursor: cursor, scan: scan)
@@ -388,19 +425,15 @@ final class UsageCenterViewModel: ObservableObject {
                 sources[index].hasRecordedCodexOAuth = true
             }
             cursor = UsageCursor(epoch: response.epoch, revision: response.cursor)
-            statuses[source.id] = try await store.status(for: source)
-            statuses[source.id]?.currentCodexAuthentication = response.currentCodexAuthentication
-            if source.transport == .local {
-                if source.includesGemini, let val = try? await client.fetchLocalGeminiValuation(source: source, scan: false) {
-                    localGeminiEvidence = val
-                }
-                if source.includesClaude, let cval = try? await client.fetchLocalClaudeValuation(source: source), cval.complete != false {
-                    localClaudeEvidence = cval
-                }
+            var status = try await store.status(for: source)
+            status.currentCodexAuthentication = response.currentCodexAuthentication
+            if statuses[source.id] != status {
+                statuses[source.id] = status
             }
             if !response.hasMore {
                 if response.scanComplete != false || source.transport == .https || source.collectorCacheDirectory != nil {
-                    return
+                    complete = true
+                    break
                 }
                 scan = true
             } else {
@@ -410,7 +443,19 @@ final class UsageCenterViewModel: ObservableObject {
                 break
             }
         }
-        statuses[source.id]?.warnings.append("历史数据仍在回填, 下次刷新继续")
+        if !complete {
+            statuses[source.id]?.warnings.append("历史数据仍在回填, 下次刷新继续")
+        }
+        try Task.checkCancellation()
+        guard source.transport == .local else { return }
+        if source.includesGemini, let val = try? await client.fetchLocalGeminiValuation(source: source, scan: false) {
+            try Task.checkCancellation()
+            localGeminiEvidence = val
+        }
+        if source.includesClaude, let val = try? await client.fetchLocalClaudeValuation(source: source), val.complete != false {
+            try Task.checkCancellation()
+            localClaudeEvidence = val
+        }
     }
 
     private struct ActiveHubEndpoint {
@@ -437,6 +482,7 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     private func refreshHubIfConfigured() async {
+        let generation = hubGeneration
         do {
             guard let endpoint = try await activeHubEndpoint() else {
                 hubHealthy = nil
@@ -445,7 +491,7 @@ final class UsageCenterViewModel: ObservableObject {
             }
             refreshingSource = topologyMode == .lanDirect ? "局域网接收端" : "常驻中枢"
             var cursor = try await store.hubCursor()
-            for _ in 0 ..< 25 {
+            for page in 1 ... 25 {
                 try Task.checkCancellation()
                 let pulled = try await hubClient.pull(
                     hubURL: endpoint.url,
@@ -455,25 +501,27 @@ final class UsageCenterViewModel: ObservableObject {
                     allowHTTP: endpoint.allowHTTP,
                     geminiAccount: currentLocalGeminiAccount
                 )
+                guard generation == hubGeneration, !Task.isCancelled else { return }
+                try await applyPulledHubData(pulled, finalPage: !pulled.hasMore || page == 25)
+                guard generation == hubGeneration, !Task.isCancelled else { return }
                 hubLiveRevision = max(hubLiveRevision, pulled.liveRevision)
-                try await applyPulledHubData(pulled)
                 cursor = UsageCursor(epoch: pulled.epoch, revision: pulled.cursor)
                 if !pulled.hasMore {
                     break
                 }
             }
-            hubHealthy = true
-            hubStatusText = topologyMode == .lanDirect ? "本机接收端运行中 (:\(lanPort))" : "中枢已连接 · 实时同步"
+            markHubConnected()
         } catch is CancellationError {
             return
         } catch {
+            guard generation == hubGeneration, !Task.isCancelled else { return }
             hubHealthy = false
             hubStatusText = error.localizedDescription
             self.error = error.localizedDescription
         }
     }
 
-    private func applyPulledHubData(_ pulled: HubPullResponse) async throws {
+    private func applyPulledHubData(_ pulled: HubPullResponse, finalPage: Bool) async throws {
         let existingByID = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0) })
         var mappedNodes: [UsageSource] = []
         var mappedStatuses: [String: UsageSourceStatus] = [:]
@@ -512,21 +560,28 @@ final class UsageCenterViewModel: ObservableObject {
             nodeStatuses: mappedStatuses,
             records: pulled.records
         )
-        if let gval = pulled.geminiValuation {
+        try Task.checkCancellation()
+        guard finalPage else { return }
+        if let gval = pulled.geminiValuation, gval != hubGeminiEvidence {
+            try await store.saveValuation(gval, forKey: "geminiValuation")
+            try Task.checkCancellation()
             hubGeminiEvidence = gval
-            if let encoded = try? String(data: JSONEncoder().encode(gval), encoding: .utf8) {
-                try? await store.saveHubValue(encoded, forKey: "geminiValuation")
-            }
         }
-        if let cval = pulled.claudeValuation {
+        if let cval = pulled.claudeValuation, cval != hubClaudeEvidence {
+            try await store.saveValuation(cval, forKey: "claudeValuation")
+            try Task.checkCancellation()
             hubClaudeEvidence = cval
-            if let encoded = try? String(data: JSONEncoder().encode(cval), encoding: .utf8) {
-                try? await store.saveHubValue(encoded, forKey: "claudeValuation")
-            }
         }
-        sources = try await store.sources()
+        let loaded = try await store.sources()
+        try Task.checkCancellation()
+        if sources != loaded {
+            sources = loaded
+        }
+        let combined = statuses.merging(mappedStatuses) { _, update in update }
+        if statuses != combined {
+            statuses = combined
+        }
         for node in mappedNodes {
-            statuses[node.id] = mappedStatuses[node.id]
             let nodeTasks = pulled.liveTasks[node.id] ?? []
             remoteActivity.applyProbeSnapshot(
                 sourceID: node.id,
@@ -538,7 +593,19 @@ final class UsageCenterViewModel: ObservableObject {
         remoteActivity.clearProbeSnapshots(keeping: Set(mappedNodes.map(\.id)))
     }
 
+    private func markHubConnected() {
+        guard topologyMode != .localOnly else { return }
+        let text = topologyMode == .lanDirect ? "本机接收端运行中 (:\(lanPort))" : "中枢已连接 · 实时同步"
+        if hubHealthy != true {
+            hubHealthy = true
+        }
+        if hubStatusText != text {
+            hubStatusText = text
+        }
+    }
+
     private func restartTopologyLoops() {
+        // 同一端点的监听器重启时保留进行中的分页请求
         hubEventTask?.cancel()
         hubEventTask = nil
         updateLocalLiveReader()
@@ -550,11 +617,15 @@ final class UsageCenterViewModel: ObservableObject {
             return
         }
 
+        hubHealthy = nil
+        hubStatusText = "正在连接中枢…"
+        let generation = hubGeneration
         hubEventTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
                     guard let endpoint = try await activeHubEndpoint() else {
+                        hubStatusText = "待填写中枢地址"
                         try await Task.sleep(for: .seconds(5))
                         continue
                     }
@@ -564,7 +635,8 @@ final class UsageCenterViewModel: ObservableObject {
                         revision: hubLiveRevision,
                         allowHTTP: endpoint.allowHTTP
                     )
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, generation == hubGeneration else { return }
+                    markHubConnected()
                     if events.liveRevision > hubLiveRevision {
                         hubLiveRevision = events.liveRevision
                         applyLiveEventFrame(events)
@@ -572,6 +644,9 @@ final class UsageCenterViewModel: ObservableObject {
                 } catch is CancellationError {
                     return
                 } catch {
+                    guard !Task.isCancelled, generation == hubGeneration else { return }
+                    hubHealthy = false
+                    hubStatusText = "中枢连接中断, 正在重试"
                     do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 }
             }
@@ -701,8 +776,9 @@ final class UsageCenterViewModel: ObservableObject {
         }
     }
 
-    private func applyLiveEventFrame(_ events: HubEventsResponse) {
-        hubHealthy = true
+    func applyLiveEventFrame(_ events: HubEventsResponse) {
+        var nextSources = sources
+        var nextStatuses = statuses
         let previous = liveValuationWindows
         let changedAccount = currentLocalGeminiAccount == nil && events.geminiAccountKey != hubGeminiEvidence.confirmedAccount
         if changedAccount {
@@ -718,11 +794,11 @@ final class UsageCenterViewModel: ObservableObject {
             st.warnings = remote.warnings
             st.geminiPlan = remote.geminiPlan
             st.currentCodexAuthentication = remote.currentCodexAuthentication ?? st.currentCodexAuthentication
-            statuses[remote.id] = st
-            if let idx = sources.firstIndex(where: { $0.id == remote.id }) {
-                sources[idx].isOnline = remote.online
-                sources[idx].lastSeenAt = remote.lastSeenAt
-                sources[idx].detectedProviders = remote.detectedProviders
+            nextStatuses[remote.id] = st
+            if let idx = nextSources.firstIndex(where: { $0.id == remote.id }) {
+                nextSources[idx].isOnline = remote.online
+                nextSources[idx].lastSeenAt = remote.lastSeenAt
+                nextSources[idx].detectedProviders = remote.detectedProviders
             }
             remoteActivity.applyProbeSnapshot(
                 sourceID: remote.id,
@@ -731,30 +807,74 @@ final class UsageCenterViewModel: ObservableObject {
                 emitLiveNotifications: true
             )
         }
+        if sources != nextSources {
+            sources = nextSources
+        }
+        if statuses != nextStatuses {
+            statuses = nextStatuses
+        }
         if changedAccount || previous != liveValuationWindows {
             recalculateGeminiValuation()
         }
     }
 
     func saveHubSettings(mode: ControlCenterTopologyMode, hubURL: String, readToken: String, port: Int) async -> Bool {
+        guard !savingHub, pendingNodes.isEmpty, !configuringClaude else {
+            error = "请等待正在保存的配置完成"
+            return false
+        }
+        guard isRefreshAllowed || mode == .localOnly else {
+            error = "当前已暂停联网, 请恢复后再连接中枢"
+            return false
+        }
+        savingHub = true
         error = nil
+        let url = hubURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = readToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        hubGeneration &+= 1
+        hubLiveRevision = 0
+        hubEventTask?.cancel()
+        refreshTask?.cancel()
+        await refreshTask?.value
         do {
-            if !readToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                try await hubClient.saveSecret(readToken, account: "remote-hub", isNodeToken: false)
+            try await hubClient.verifyHub(mode: mode, url: url, token: token, port: port, currentURL: remoteHubURL)
+            if mode != .lanDirect {
+                await hubClient.stopLanHub()
             }
-            lanPort = port
-            remoteHubURL = hubURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if mode == .lanDirect {
+                lanPort = port
+            }
+            if mode == .remoteHub {
+                remoteHubURL = url
+            }
             if topologyMode != mode {
                 topologyMode = mode
             } else {
                 restartTopologyLoops()
             }
+            savingHub = false
+            if mode != .localOnly {
+                hubHealthy = true
+                hubStatusText = "已连接, 正在同步"
+            }
             refresh(manual: true)
             return true
         } catch {
-            self.error = error.localizedDescription
+            if mode == .lanDirect, topologyMode != .lanDirect || port != lanPort {
+                await hubClient.stopLanHub()
+            }
+            savingHub = false
+            restartTopologyLoops()
+            self.error = "配置未应用, " + error.localizedDescription
             return false
         }
+    }
+
+    private func beginEditing(_ id: String) throws {
+        guard !savingHub, !configuringClaude, !isRefreshing, pendingNodes.insert(id).inserted else {
+            throw UsageCenterError(message: "当前正在同步或保存配置, 请稍后重试")
+        }
+        error = nil
     }
 
     func upsertProbeNode(_ proposed: UsageSource, rotateToken: Bool) async throws -> String {
@@ -769,6 +889,14 @@ final class UsageCenterViewModel: ObservableObject {
         }
         if !rotateToken, sources.contains(where: { $0.id == source.id }) {
             throw UsageCenterError(message: "节点标识已存在, 请在该节点的目录设置中更新安装命令")
+        }
+        try beginEditing(source.id)
+        defer { pendingNodes.remove(source.id) }
+        if rotateToken {
+            guard let current = self.source(id: source.id), current.transport == .probe else {
+                throw UsageCenterError(message: "探针节点已移除")
+            }
+            source = current
         }
         guard let endpoint = try await activeHubEndpoint() else {
             throw UsageCenterError(message: "请先切换到局域网直连或自建常驻中枢模式")
@@ -799,7 +927,7 @@ final class UsageCenterViewModel: ObservableObject {
         case .remoteHub:
             externalURL = remoteHubURL
         case .lanDirect:
-            let ip = HubCrypto.localIPv4Addresses().first ?? "127.0.0.1"
+            let ip = await Task.detached { HubCrypto.localIPv4Addresses().first }.value ?? "127.0.0.1"
             externalURL = "http://\(ip):\(lanPort)"
         case .localOnly:
             throw UsageCenterError(message: "请先选择探针的中枢连接方式")
@@ -820,6 +948,8 @@ final class UsageCenterViewModel: ObservableObject {
         guard var source = sources.first(where: { $0.id == nodeID && $0.transport == .probe }) else {
             throw UsageCenterError(message: "探针节点已移除")
         }
+        try beginEditing(nodeID)
+        defer { pendingNodes.remove(nodeID) }
         source.additionalDirectories = directories ?? source.additionalDirectories
         let command = try await installCommand(for: source)
         if let directories {
@@ -830,30 +960,53 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     func setChannel(_ provider: UsageMenuScope, enabled: Bool, for source: UsageSource) async {
-        var updated = source
-        switch provider {
-        case .codex: updated.includesCodex = enabled
-        case .claude: updated.includesClaude = enabled
-        case .gemini: updated.includesGemini = enabled
-        case .all: return
+        await editSource(source.id) { updated in
+            switch provider {
+            case .codex: updated.includesCodex = enabled
+            case .claude: updated.includesClaude = enabled
+            case .gemini: updated.includesGemini = enabled
+            case .all: return
+            }
         }
-        if updated.transport != .probe, !updated.includesCodex, !updated.includesClaude, !updated.includesGemini {
-            error = "本机或传统来源至少保留一个开启的监控渠道; 若需停用可关闭节点总开关"
-            return
-        }
-        await applySourceMutation(updated)
     }
 
     func setSourceEnabled(_ enabled: Bool, for source: UsageSource) async {
-        var updated = source
-        updated.isEnabled = enabled
-        await applySourceMutation(updated)
+        await editSource(source.id) { $0.isEnabled = enabled }
     }
 
     func setBridgeStatusLine(_ enabled: Bool, for source: UsageSource) async {
-        var updated = source
-        updated.bridgeStatusLine = enabled
-        await applySourceMutation(updated)
+        await editSource(source.id) { $0.bridgeStatusLine = enabled }
+    }
+
+    private func editSource(_ id: String, change: @escaping @MainActor (inout UsageSource) -> Void) async {
+        let previous = queuedEdits[id]
+        if previous == nil {
+            do { try beginEditing(id) } catch {
+                self.error = error.localizedDescription
+                return
+            }
+        }
+        // 同一节点的下一次修改基于前一次保存后的值, 避免旧快照覆盖其他渠道
+        let task = Task { [weak self] in
+            await previous?.value
+            guard let self, let source = source(id: id) else { return }
+            var updated = source
+            change(&updated)
+            guard updated != source else { return }
+            if let message = updated.validationError {
+                error = message
+                return
+            }
+            await applySourceMutation(updated)
+        }
+        queuedEdits[id] = task
+        await task.value
+        guard queuedEdits[id] == task else { return }
+        queuedEdits[id] = nil
+        pendingNodes.remove(id)
+        if id == "local", source(id: id)?.isEnabled == true {
+            refresh(manual: true)
+        }
     }
 
     private func applySourceMutation(_ updated: UsageSource) async {
@@ -875,9 +1028,6 @@ final class UsageCenterViewModel: ObservableObject {
             recalculateGeminiValuation()
             reloadDashboard()
             reloadMenuDashboards()
-            if updated.transport == .local, updated.isEnabled {
-                refresh(manual: true)
-            }
         } catch {
             self.error = error.localizedDescription
         }
@@ -905,9 +1055,12 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     func configureClaude(source: UsageSource, install: Bool) async -> Bool {
-        guard !isRefreshing else { return false }
-        isRefreshing = true
-        defer { isRefreshing = false }
+        guard !isRefreshing, !configuringClaude, !savingHub, pendingNodes.isEmpty else {
+            error = "请等待当前同步或配置完成"
+            return false
+        }
+        configuringClaude = true
+        defer { configuringClaude = false }
         do {
             try await client.configureClaude(source: source, install: install, includeHooks: false)
             return true
@@ -918,10 +1071,15 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     func save(_ source: UsageSource, token: String) async -> Bool {
-        guard !isRefreshing else { return false }
+        guard !isRefreshing else {
+            error = "同步进行中, 请稍后重试"
+            return false
+        }
         let previous = sources.first { $0.id == source.id }
         let directoriesChanged = previous?.additionalDirectories != source.additionalDirectories
         do {
+            try beginEditing(source.id)
+            defer { pendingNodes.remove(source.id) }
             if let validation = source.validationError {
                 throw UsageCenterError(message: validation)
             }
@@ -931,6 +1089,7 @@ final class UsageCenterViewModel: ObservableObject {
             reloadDashboard()
             reloadMenuDashboards()
             if source.transport == .local, source.isEnabled, directoriesChanged {
+                pendingNodes.remove(source.id)
                 refresh(manual: true)
             }
             return true
@@ -941,13 +1100,21 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     func remove(_ source: UsageSource) async {
-        guard !isRefreshing, source.id != "local" else { return }
+        guard source.id != "local" else { return }
         do {
-            if source.transport == .probe, let endpoint = try? await activeHubEndpoint() {
-                try? await hubClient.deleteNode(hubURL: endpoint.url, readToken: endpoint.token, nodeID: source.id, allowHTTP: endpoint.allowHTTP)
+            try beginEditing(source.id)
+            defer { pendingNodes.remove(source.id) }
+            guard let current = self.source(id: source.id), current.collectionConfiguration == source.collectionConfiguration else {
+                throw UsageCenterError(message: "节点配置已变化, 请重新确认")
             }
-            await hubClient.deleteSecret(account: source.id, isNodeToken: true)
+            if source.transport == .probe {
+                guard isRefreshAllowed, let endpoint = try await activeHubEndpoint() else {
+                    throw UsageCenterError(message: "无法确认中枢状态, 已保留本机数据")
+                }
+                try await hubClient.deleteNode(hubURL: endpoint.url, readToken: endpoint.token, nodeID: source.id, allowHTTP: endpoint.allowHTTP)
+            }
             try await store.remove(source)
+            await hubClient.deleteSecret(account: source.id, isNodeToken: true)
             remoteActivity.setEnabled(false, sourceID: source.id)
             remoteActivity.clearProbeSnapshots(keeping: Set(sources.filter { $0.id != source.id }.map(\.id)))
             await client.deleteToken(for: source.id)
@@ -1010,6 +1177,7 @@ final class UsageCenterViewModel: ObservableObject {
 
     private func recalculateGeminiValuation() {
         valuationTask?.cancel()
+        guard centerVisible, activeSection == .usage else { return }
         let localOnly = (topologyMode == .localOnly)
         let localSource = sources.first { $0.id == "local" }
         let gEvidences = (localSource?.isEnabled == true && localSource?.includesGemini == true ? [localGeminiEvidence] : [])
@@ -1021,23 +1189,29 @@ final class UsageCenterViewModel: ObservableObject {
         let liveC = latestClaudeQuota
         let book = geminiPriceBook
 
-        valuationTask = Task { [weak self] in
-            guard let self else { return }
-            guard let claude = try? await store.claudeValuationPeriods(evidences: cEvidences, weekly: liveC, localOnly: localOnly, prices: book),
-                  !Task.isCancelled else { return }
-            geminiPeriods = GeminiValuationCalculator.computePeriods(
-                provider: "gemini",
-                evidences: gEvidences,
-                liveWeeklyObservation: liveG,
-                preferredGeminiAccount: geminiAccount,
-                priceBook: book
-            ) { _, _ in }
-            claudePeriods = claude
+        valuationTask = Task { [weak self, store] in
+            async let claude = store.claudeValuationPeriods(evidences: cEvidences, weekly: liveC, localOnly: localOnly, prices: book)
+            let work = Task.detached(priority: .utility) {
+                GeminiValuationCalculator.computePeriods(
+                    provider: "gemini", evidences: gEvidences, liveWeeklyObservation: liveG,
+                    preferredGeminiAccount: geminiAccount, priceBook: book
+                ) { _, _ in }
+            }
+            let gemini = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            guard let self, !Task.isCancelled else { return }
+            if geminiPeriods != gemini {
+                geminiPeriods = gemini
+            }
+            guard let result = try? await claude, !Task.isCancelled else { return }
+            if claudePeriods != result {
+                claudePeriods = result
+            }
         }
     }
 
     private func reloadDashboard() {
         dashboardTask?.cancel()
+        guard centerVisible else { return }
         if activeSection == .dailyValue {
             dailyValueRevision += 1
             return
@@ -1049,9 +1223,13 @@ final class UsageCenterViewModel: ObservableObject {
             guard let self else { return }
             do {
                 let result = try await store.dashboard(filter: requestedFilter)
-                guard !Task.isCancelled else { return }
-                dashboard = result
-                dashboardFilter = filter
+                guard !Task.isCancelled, centerVisible, activeSection == .usage else { return }
+                if dashboard != result {
+                    dashboard = result
+                }
+                if dashboardFilter != filter {
+                    dashboardFilter = filter
+                }
             } catch {
                 if !Task.isCancelled {
                     self.error = error.localizedDescription
@@ -1071,15 +1249,11 @@ final class UsageCenterViewModel: ObservableObject {
         menuDashboardTask = Task { [weak self] in
             guard let self else { return }
             do {
-                var results: [UsageMenuScope: UsageDashboard] = [:]
-                for scope in UsageMenuScope.allCases {
-                    try Task.checkCancellation()
-                    results[scope] = try await store.dashboard(
-                        filter: UsageFilter(provider: scope.rawValue, days: 210, grouping: .machine, localOnly: localOnly)
-                    )
-                }
+                let results = try await store.menuDashboards(localOnly: localOnly)
                 guard !Task.isCancelled else { return }
-                menuDashboards = results
+                if menuDashboards != results {
+                    menuDashboards = results
+                }
             } catch {
                 if !Task.isCancelled {
                     self.error = error.localizedDescription

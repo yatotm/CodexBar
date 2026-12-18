@@ -1,9 +1,11 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @MainActor
 final class UsageCenterWindowController: HostingWindowController {
     private let viewModel: UsageCenterViewModel
+    private var observers = Set<AnyCancellable>()
 
     init(viewModel: UsageCenterViewModel, screenProvider: @escaping () -> NSScreen?) {
         self.viewModel = viewModel
@@ -21,7 +23,20 @@ final class UsageCenterWindowController: HostingWindowController {
         window.backgroundColor = .windowBackgroundColor
         window.contentMinSize = NSSize(width: 980, height: 660)
         window.setContentSize(NSSize(width: 1160, height: 780))
+        // 窗口关闭后仍会被复用, SwiftUI 的 onDisappear 不能代表窗口可见性
+        for name in [NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification] {
+            NotificationCenter.default.publisher(for: name, object: window)
+                .sink { [weak self] note in
+                    self?.viewModel.setCenterVisible(note.name == NSWindow.didDeminiaturizeNotification)
+                }
+                .store(in: &observers)
+        }
         return window
+    }
+
+    override func open() {
+        viewModel.setCenterVisible(true)
+        super.open()
     }
 }
 

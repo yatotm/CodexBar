@@ -26,6 +26,7 @@ final class ControlCenterCanvasState: ObservableObject {
     @Published private(set) var filter: UsageFilter
     @Published private(set) var dashboard: UsageDashboard
     @Published private(set) var dashboardFilter: UsageFilter?
+    @Published private(set) var centerVisible: Bool
     @Published private(set) var dailyValueRevision: Int
     @Published private(set) var error: String?
     @Published private(set) var isRefreshing: Bool
@@ -41,6 +42,7 @@ final class ControlCenterCanvasState: ObservableObject {
         filter = viewModel.filter
         dashboard = viewModel.dashboard
         dashboardFilter = viewModel.dashboardFilter
+        centerVisible = viewModel.centerVisible
         dailyValueRevision = viewModel.dailyValueRevision
         error = viewModel.error
         isRefreshing = viewModel.isRefreshing
@@ -72,6 +74,10 @@ final class ControlCenterCanvasState: ObservableObject {
 
         viewModel.$dashboardFilter.removeDuplicates().dropFirst().sink { [weak self] value in
             self?.dashboardFilter = value
+        }.store(in: &cancellables)
+
+        viewModel.$centerVisible.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.centerVisible = value
         }.store(in: &cancellables)
 
         viewModel.$dailyValueRevision.removeDuplicates().dropFirst().sink { [weak self] value in
@@ -198,10 +204,7 @@ private struct SidebarDeviceSnapshot: Identifiable, Equatable {
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.source.id == rhs.source.id
-            && lhs.source.name == rhs.source.name
-            && lhs.source.transport == rhs.source.transport
-            && lhs.source.isEnabled == rhs.source.isEnabled
+        lhs.source.collectionConfiguration == rhs.source.collectionConfiguration
             && lhs.source.isOnline == rhs.source.isOnline
             && lhs.source.platformName == rhs.source.platformName
             && lhs.errorText == rhs.errorText
@@ -214,7 +217,7 @@ private struct SidebarDeviceSnapshot: Identifiable, Equatable {
             source: source,
             errorText: status?.error,
             hasLastSuccess: status?.lastSuccess != nil,
-            lastSuccessTimeText: status?.lastSuccess.map { $0.formatted(date: .omitted, time: .shortened) }
+            lastSuccessTimeText: source.transport == .probe || source.transport == .local ? nil : status?.lastSuccess.map { $0.formatted(date: .omitted, time: .shortened) }
         )
     }
 }
@@ -254,10 +257,8 @@ private final class ControlCenterSidebarState: ObservableObject {
             self?.selectedSourceID = value
         }.store(in: &cancellables)
 
-        viewModel.$topologyMode.removeDuplicates().dropFirst().sink { [weak self, weak viewModel] value in
-            guard let self, let viewModel else { return }
-            topologyMode = value
-            refreshDevices(from: viewModel)
+        viewModel.$topologyMode.removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.topologyMode = value
         }.store(in: &cancellables)
 
         viewModel.$hubStatusText.removeDuplicates().dropFirst().sink { [weak self] value in
@@ -276,19 +277,13 @@ private final class ControlCenterSidebarState: ObservableObject {
             self?.isRefreshing = value
         }.store(in: &cancellables)
 
-        viewModel.$sources.dropFirst().sink { [weak self, weak viewModel] _ in
-            guard let self, let viewModel else { return }
-            refreshDevices(from: viewModel)
-        }.store(in: &cancellables)
-
-        viewModel.$statuses.dropFirst().sink { [weak self, weak viewModel] _ in
-            guard let self, let viewModel else { return }
-            refreshDevices(from: viewModel)
+        viewModel.nodeUpdates.dropFirst().sink { [weak self] sources, statuses in
+            self?.refreshDevices(sources: sources, statuses: statuses)
         }.store(in: &cancellables)
     }
 
-    private func refreshDevices(from viewModel: UsageCenterViewModel) {
-        let next = Self.buildDeviceState(sources: viewModel.effectiveSources, statuses: viewModel.statuses)
+    private func refreshDevices(sources: [UsageSource], statuses: [String: UsageSourceStatus]) {
+        let next = Self.buildDeviceState(sources: sources, statuses: statuses)
         if onlineNodesBadge != next.badge {
             onlineNodesBadge = next.badge
         }
@@ -388,7 +383,7 @@ struct ControlCenterSidebarView: View {
                                 if source.transport == .probe {
                                     viewModel.activeSection = .deployment
                                 } else {
-                                    sheetState.editingSource = source
+                                    sheetState.editingSource = viewModel.source(id: source.id)
                                 }
                             }
                         )
@@ -396,12 +391,12 @@ struct ControlCenterSidebarView: View {
                             if source.transport == .probe {
                                 Button("前往节点与部署管理") { viewModel.activeSection = .deployment }
                             } else {
-                                Button("目录与高级设置") { sheetState.editingSource = source }
+                                Button("目录与高级设置") { sheetState.editingSource = viewModel.source(id: source.id) }
                                     .disabled(state.isRefreshing)
                             }
                             if source.id != "local" {
                                 Divider()
-                                Button("移除节点", role: .destructive) { sheetState.deletingSource = source }
+                                Button("移除节点", role: .destructive) { sheetState.deletingSource = viewModel.source(id: source.id) }
                                     .disabled(state.isRefreshing)
                             }
                         }
@@ -607,8 +602,9 @@ struct ControlCenterDetailHostView: View {
                             .padding(.bottom, 8)
                     }
                     UsageDailyValueView(
-                        filter: canvasState.filter,
+                        filter: canvasState.filter.dailyValueFilter,
                         revision: canvasState.dailyValueRevision,
+                        visible: canvasState.centerVisible,
                         load: { filter in try await viewModel.dailyValues(for: filter) }
                     )
                 }
@@ -627,16 +623,17 @@ struct ControlCenterDetailHostView: View {
                     sheetState.deletingSource = nil
                 }
             }
-        )) {
-            Button("取消", role: .cancel) { sheetState.deletingSource = nil }
-            Button("移除", role: .destructive) {
-                if let source = sheetState.deletingSource {
-                    Task { await viewModel.remove(source) }
-                }
-                sheetState.deletingSource = nil
+        ), presenting: sheetState.deletingSource) { source in
+            Button("取消", role: .cancel) {}
+            Button(source.transport == .probe ? "删除中枢节点及历史" : "移除本机来源", role: .destructive) {
+                Task { await viewModel.remove(source) }
             }
-        } message: {
-            Text("移除此节点在本机的统计缓存和关联密钥")
+        } message: { source in
+            if source.transport == .probe {
+                Text("将从当前中枢删除 \(source.name) (\(source.id)) 及其共享用量历史, 其他客户端也会受影响. 中枢确认后将清除本机缓存和密钥. 此操作无法撤销, 如需保留历史请改用停用开关")
+            } else {
+                Text("将移除 \(source.name) 在本机的统计缓存和关联密钥")
+            }
         }
     }
 }
@@ -714,7 +711,7 @@ private struct UsageOverviewCanvas: View {
     }
 
     var body: some View {
-        ControlCenterScrollView(scrollResetKey: canvasState.filter.sourceID) {
+        ControlCenterListScrollView(resetKey: canvasState.filter.sourceID) {
             VStack(alignment: .leading, spacing: 16) {
                 ControlCenterFilterToolbar(
                     activeProviders: canvasState.scopeFlags.activeProviders,
@@ -966,25 +963,24 @@ private struct UsageQuotaSectionCard: View {
 }
 
 private struct UsageQuotaGridObserver: View {
-    @ObservedObject var viewModel: UsageCenterViewModel
+    let viewModel: UsageCenterViewModel
     let filter: UsageFilter
+    @State private var entries: [QuotaEntry] = []
 
-    private struct QuotaEntry: Identifiable {
-        let source: UsageSource
+    private struct QuotaEntry: Identifiable, Equatable {
+        let id: String
+        let sourceName: String
         let quota: UsageQuotaObservation
-        var id: String {
-            source.id + ":" + quota.provider
-        }
     }
 
-    private var visibleQuotas: [QuotaEntry] {
+    private func visibleQuotas(_ sources: [UsageSource], _ statuses: [String: UsageSourceStatus]) -> [QuotaEntry] {
         var entries: [QuotaEntry] = []
-        for source in viewModel.effectiveSources where source.isEnabled {
+        for source in sources where source.isEnabled {
             guard filter.sourceID.isEmpty || filter.sourceID == source.id else { continue }
-            for quota in viewModel.statuses[source.id]?.quotas ?? [] {
+            for quota in statuses[source.id]?.quotas ?? [] {
                 guard filter.provider.isEmpty || filter.provider == quota.provider else { continue }
                 if source.includesProvider(quota.provider) {
-                    entries.append(QuotaEntry(source: source, quota: quota))
+                    entries.append(QuotaEntry(id: source.id + ":" + quota.provider, sourceName: source.name, quota: quota))
                 }
             }
         }
@@ -1006,7 +1002,14 @@ private struct UsageQuotaGridObserver: View {
     }
 
     var body: some View {
-        let entries = visibleQuotas
+        grid.onReceive(viewModel.nodeUpdates.map(visibleQuotas).removeDuplicates()) { updated in
+            if entries != updated {
+                entries = updated
+            }
+        }
+    }
+
+    @ViewBuilder private var grid: some View {
         if entries.isEmpty {
             Text("当前筛选范围内暂无额度观测记录")
                 .font(.system(size: 12))
@@ -1022,7 +1025,7 @@ private struct UsageQuotaGridObserver: View {
                         ForEach(pair) { entry in
                             UsageQuotaTile(
                                 providerTitle: controlCenterGroupName(entry.quota.provider),
-                                sourceName: entry.source.name,
+                                sourceName: entry.sourceName,
                                 quota: entry.quota,
                                 windowNames: names,
                                 isPrimary: entries.first { $0.quota.provider == entry.quota.provider }?.id == entry.id

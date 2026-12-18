@@ -163,7 +163,9 @@ struct DailyValueReport: Equatable {
 
     var days: [Day] = []
     var chronologicalDays: [Day] = []
+    private(set) var indexByDay: [String: Int] = [:]
     var cumulativePoints: [CumulativePoint] = []
+    private(set) var cumulativeByID: [String: CumulativePoint] = [:]
     var total = DailyValueSubtotal()
     var byMethod: [UsageAuthentication: DailyValueSubtotal] = [:]
     var byProvider: [String: DailyValueSubtotal] = [:]
@@ -217,7 +219,13 @@ struct DailyValueReport: Equatable {
 
         days = builtDays
         chronologicalDays = builtDays.sorted { $0.id < $1.id }
+        for (index, day) in chronologicalDays.enumerated() {
+            indexByDay[day.id] = index
+        }
         cumulativePoints = Self.buildCumulativePoints(from: chronologicalDays)
+        for point in cumulativePoints {
+            cumulativeByID[point.id] = point
+        }
         populateSlices(modelTotals: modelTotals)
     }
 
@@ -338,7 +346,8 @@ struct DailyValueReport: Equatable {
     private static let weekdayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        // 图表按日期键构造本地零点, 星期也必须使用同一日历的时区
+        formatter.timeZone = CodexDateFormat.localGregorianCalendar.timeZone
         formatter.dateFormat = "EEE"
         return formatter
     }()
@@ -354,14 +363,11 @@ struct UsageDailyValueTrendCard: View {
     let report: DailyValueReport
     @State private var chartStyle = DailyValueChartStyle.stackedBar
     @State private var dimension = DailyValueColorDimension.provider
-    @State private var hoveredDayID: String?
-    @State private var pinnedDayID: String?
+    @State private var cursor = UsageChartSelection()
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.controlCenterScrollState) private var scrollState
 
     private struct StackedBarItem: Identifiable {
         let id: String
-        let dayID: String
         let date: Date
         let series: String
         let color: Color
@@ -376,12 +382,9 @@ struct UsageDailyValueTrendCard: View {
         let shareText: String
     }
 
-    private var daysByID: [String: DailyValueReport.Day] {
-        Dictionary(uniqueKeysWithValues: report.chronologicalDays.map { ($0.id, $0) })
-    }
-
     private var activeDay: DailyValueReport.Day? {
-        (hoveredDayID ?? pinnedDayID).flatMap { daysByID[$0] }
+        guard let id = cursor.active, let index = report.indexByDay[id] else { return nil }
+        return report.chronologicalDays[index]
     }
 
     private var styleOptions: [ControlCenterPillOption<DailyValueChartStyle>] {
@@ -393,19 +396,18 @@ struct UsageDailyValueTrendCard: View {
     }
 
     var body: some View {
-        let currentDay = activeDay
         VStack(alignment: .leading, spacing: 14) {
-            headerSection(activeDay: currentDay)
+            headerSection
             if report.chronologicalDays.isEmpty {
                 ContentUnavailableView("暂无可绘制的估值数据", systemImage: "chart.xyaxis.line")
                     .frame(height: 220)
             } else if chartStyle == .stackedBar {
-                stackedBarChart(activeDay: currentDay)
-                inspectionStrip(activeDay: currentDay)
+                stackedBarChart
+                UsageChartReadout { inspectionStrip(activeDay: activeDay) }
                 legendStrip(entries: stackedLegendEntries)
             } else {
-                cumulativeChart(activeDay: currentDay)
-                inspectionStrip(activeDay: currentDay)
+                cumulativeChart
+                UsageChartReadout { inspectionStrip(activeDay: activeDay) }
                 cumulativeLegendStrip
             }
         }
@@ -413,7 +415,7 @@ struct UsageDailyValueTrendCard: View {
         .usageCenterCard()
     }
 
-    private func headerSection(activeDay: DailyValueReport.Day?) -> some View {
+    private var headerSection: some View {
         HStack(alignment: .center, spacing: 12) {
             HStack(spacing: 10) {
                 Image(systemName: chartStyle == .stackedBar ? "chart.bar.xaxis" : "chart.xyaxis.line")
@@ -425,7 +427,7 @@ struct UsageDailyValueTrendCard: View {
                     Text(chartStyle == .stackedBar ? "每日折合价值趋势" : "累计折合价值曲线")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.primary)
-                    headerStatusLine(activeDay: activeDay)
+                    UsageChartReadout { headerStatusLine(activeDay: activeDay) }
                 }
             }
             Spacer(minLength: 8)
@@ -463,23 +465,16 @@ struct UsageDailyValueTrendCard: View {
         .frame(height: 16, alignment: .leading)
     }
 
-    private func stackedBarChart(activeDay: DailyValueReport.Day?) -> some View {
+    private var stackedBarChart: some View {
         let items = buildStackedBarItems()
         let dayCount = max(1, report.chronologicalDays.count)
         return Chart(items) { item in
-            let isDimmed = activeDay != nil && item.dayID != activeDay?.id
             BarMark(
                 x: .value("日期", item.date, unit: .day),
                 y: .value("金额", item.value)
             )
-            .foregroundStyle(item.color.opacity(isDimmed ? 0.34 : 0.92))
+            .foregroundStyle(item.color.opacity(0.92))
             .cornerRadius(dayCount <= 14 ? 4 : 2.5)
-
-            if let activeDay, let activeDate = activeDay.date, item.dayID == activeDay.id {
-                RuleMark(x: .value("日期", activeDate, unit: .day))
-                    .foregroundStyle(Color.primary.opacity(0.22))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            }
         }
         .chartLegend(.hidden)
         .chartXAxis {
@@ -508,9 +503,8 @@ struct UsageDailyValueTrendCard: View {
         .frame(height: 224)
     }
 
-    private func cumulativeChart(activeDay: DailyValueReport.Day?) -> some View {
+    private var cumulativeChart: some View {
         let points = report.cumulativePoints
-        let activePoint = activeDay.flatMap { day in points.first { $0.id == day.id } }
         let bandGradient = LinearGradient(
             colors: [Color(hex: 0x6366F1).opacity(0.24), Color(hex: 0x14B8A6).opacity(0.14)],
             startPoint: .top,
@@ -529,25 +523,23 @@ struct UsageDailyValueTrendCard: View {
         return applyChartAxes(dayCount: max(1, points.count)) {
             Chart(points) { pt in
                 if report.total.hasRange {
-                    AreaMark(x: .value("日期", pt.date, unit: .day), yStart: .value("下限", pt.cumLow), yEnd: .value("上限", pt.cumHigh))
-                        .interpolationMethod(.monotone)
-                        .foregroundStyle(bandGradient)
-                }
-                AreaMark(x: .value("日期", pt.date, unit: .day), yStart: .value("基准", 0), yEnd: .value("下限", pt.cumLow))
+                    AreaMark(
+                        x: .value("日期", pt.date, unit: .day), yStart: .value("下限", pt.cumLow),
+                        yEnd: .value("上限", pt.cumHigh), series: .value("区域", "估值区间")
+                    )
                     .interpolationMethod(.monotone)
-                    .foregroundStyle(fillGradient)
+                    .foregroundStyle(bandGradient)
+                }
+                AreaMark(
+                    x: .value("日期", pt.date, unit: .day), yStart: .value("基准", 0),
+                    yEnd: .value("下限", pt.cumLow), series: .value("区域", "累计底色")
+                )
+                .interpolationMethod(.monotone)
+                .foregroundStyle(fillGradient)
                 LineMark(x: .value("日期", pt.date, unit: .day), y: .value("累计中值", pt.cumMid))
                     .interpolationMethod(.monotone)
                     .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
                     .foregroundStyle(lineGradient)
-                if let activePoint, pt.id == activePoint.id {
-                    RuleMark(x: .value("日期", pt.date, unit: .day))
-                        .foregroundStyle(Color.primary.opacity(0.24))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    PointMark(x: .value("日期", pt.date, unit: .day), y: .value("累计中值", pt.cumMid))
-                        .symbolSize(52)
-                        .foregroundStyle(Color(hex: 0x3B82F6))
-                }
             }
         }
     }
@@ -582,35 +574,19 @@ struct UsageDailyValueTrendCard: View {
     }
 
     private func hoverOverlay(proxy: ChartProxy) -> some View {
-        GeometryReader { geometry in
-            Rectangle().fill(.clear).contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    guard scrollState?.isLiveScrolling != true else { return }
-                    switch phase {
-                    case let .active(point):
-                        let next = hoveredDay(at: point, proxy: proxy, geometry: geometry)
-                        if hoveredDayID != next {
-                            hoveredDayID = next
-                        }
-                    case .ended:
-                        if hoveredDayID != nil {
-                            hoveredDayID = nil
-                        }
-                    }
-                }
-                .onTapGesture { point in
-                    let value = hoveredDay(at: point, proxy: proxy, geometry: geometry)
-                    pinnedDayID = pinnedDayID == value ? nil : value
-                }
-        }
+        UsageChartOverlay(
+            proxy: proxy, cursor: cursor, tint: Color(hex: 0x3B82F6),
+            identify: hoveredDay,
+            point: { id in
+                guard let index = report.indexByDay[id], let date = report.chronologicalDays[index].date else { return nil }
+                return (date, chartStyle == .cumulative ? report.cumulativeByID[id]?.cumMid : nil)
+            }
+        )
     }
 
-    private func hoveredDay(at point: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) -> String? {
-        guard let anchor = proxy.plotFrame else { return nil }
-        let frame = geometry[anchor]
-        guard frame.contains(point), let date = proxy.value(atX: point.x - frame.minX, as: Date.self) else { return nil }
+    private func hoveredDay(at date: Date) -> String? {
         let exact = CodexDateFormat.dayString(from: date)
-        if daysByID[exact] != nil {
+        if report.indexByDay[exact] != nil {
             return exact
         }
         return report.chronologicalDays.min { lhs, rhs in
@@ -625,8 +601,8 @@ struct UsageDailyValueTrendCard: View {
         HStack(spacing: 10) {
             if let day = activeDay {
                 if chartStyle == .cumulative,
-                   let pt = report.cumulativePoints.first(where: { $0.id == day.id }) {
-                    Text(pinnedDayID == day.id ? "已固定 \(day.id)" : "截至 \(day.id)")
+                   let pt = report.cumulativeByID[day.id] {
+                    Text(cursor.pinned == day.id ? "已固定 \(day.id)" : "截至 \(day.id)")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Color(hex: 0x3B82F6))
                         .fixedSize(horizontal: true, vertical: false)
@@ -639,7 +615,7 @@ struct UsageDailyValueTrendCard: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else {
-                    Text(pinnedDayID == day.id ? "已固定 \(day.id)" : day.id)
+                    Text(cursor.pinned == day.id ? "已固定 \(day.id)" : day.id)
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Color(hex: 0x3B82F6))
                         .fixedSize(horizontal: true, vertical: false)
@@ -662,8 +638,8 @@ struct UsageDailyValueTrendCard: View {
                     }
                 }
                 Spacer(minLength: 4)
-                if pinnedDayID != nil {
-                    Button("取消固定") { pinnedDayID = nil }
+                if cursor.pinned != nil {
+                    Button("取消固定") { cursor.pinned = nil }
                         .buttonStyle(.plain)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -764,7 +740,6 @@ struct UsageDailyValueTrendCard: View {
                 if let val = day.byProviderMidpoint[key], val > 0 {
                     result.append(StackedBarItem(
                         id: day.id + ":" + key,
-                        dayID: day.id,
                         date: date,
                         series: DailyValueReport.providerTitle(key),
                         color: ControlCenterPalette.providerAccent(key),
@@ -786,7 +761,6 @@ struct UsageDailyValueTrendCard: View {
                 if let val = day.byModelMidpoint[name], val > 0 {
                     result.append(StackedBarItem(
                         id: day.id + ":" + name,
-                        dayID: day.id,
                         date: date,
                         series: name,
                         color: report.colorForModel(name),
@@ -800,7 +774,6 @@ struct UsageDailyValueTrendCard: View {
             if otherTotal > 0 {
                 result.append(StackedBarItem(
                     id: day.id + ":other",
-                    dayID: day.id,
                     date: date,
                     series: "其他模型",
                     color: ControlCenterPalette.seriesPalette.last ?? .secondary,
@@ -819,7 +792,6 @@ struct UsageDailyValueTrendCard: View {
                 if let val = day.byAuthMidpoint[method], val > 0 {
                     result.append(StackedBarItem(
                         id: day.id + ":" + method.rawValue,
-                        dayID: day.id,
                         date: date,
                         series: method.title,
                         color: ControlCenterPalette.authAccent(method),
@@ -1054,8 +1026,8 @@ struct UsageDailyDonutCard: View {
         .contentShape(Rectangle())
         .help("\(slice.title) · \(slice.fullAmountText) (\(String(format: "%.1f%%", slice.share * 100)))")
         .onHover { hovering in
-            guard scrollState?.isLiveScrolling != true else { return }
             if hovering {
+                guard scrollState?.isLiveScrolling != true else { return }
                 if hoveredID != slice.id {
                     hoveredID = slice.id
                 }

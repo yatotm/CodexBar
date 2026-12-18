@@ -3,6 +3,7 @@ import SwiftUI
 struct UsageDailyValueView: View {
     let filter: UsageFilter
     let revision: Int
+    let visible: Bool
     let load: (UsageFilter) async throws -> [UsageValueDay]
 
     @State private var loadedFilter: UsageFilter?
@@ -28,7 +29,7 @@ struct UsageDailyValueView: View {
     }
 
     var body: some View {
-        ControlCenterScrollView(scrollResetKey: filter) {
+        ControlCenterListScrollView(resetKey: filter) {
             VStack(alignment: .leading, spacing: 16) {
                 if let error {
                     HStack(spacing: 8) {
@@ -66,28 +67,19 @@ struct UsageDailyValueView: View {
             .padding(.top, 4)
             .padding(.bottom, 22)
         }
-        .onChange(of: selectedModel) {
-            visibleDayCount = 14
-            report = DailyValueReport(days: days, model: selectedModel)
-            if let first = report.days.first?.id {
-                expandedDays = [first]
-            }
-        }
-        .task(id: Query(filter: filter, revision: revision)) {
+        .task(id: visible ? Query(filter: filter, revision: revision) : nil) {
+            guard visible else { return }
             error = nil
             do {
                 let result = try await load(filter)
                 try Task.checkCancellation()
+                guard loadedFilter != filter || result != days else { return }
                 let available = Set(result.flatMap { $0.rows.map(\.model) })
                 let selection = available.contains(selectedModel) ? selectedModel : ""
-                if loadedFilter != filter {
-                    expandedDays = Set(result.prefix(1).map(\.day))
-                    visibleDayCount = 14
-                }
-                selectedModel = selection
+                let reset = loadedFilter != filter || selection != selectedModel
                 models = available.sorted()
                 days = result
-                report = DailyValueReport(days: result, model: selection)
+                updateReport(model: selection, reset: reset)
                 loadedFilter = filter
             } catch {
                 if !Task.isCancelled {
@@ -99,11 +91,20 @@ struct UsageDailyValueView: View {
 
     // MARK: - 顶部模型筛选与口径提示条
 
+    private func updateReport(model: String, reset: Bool = true) {
+        selectedModel = model
+        report = DailyValueReport(days: days, model: model)
+        if reset {
+            visibleDayCount = 14
+            expandedDays = Set(sortedDays.prefix(1).map(\.id))
+        }
+    }
+
     private var scopeControlBar: some View {
         HStack(spacing: 10) {
             Menu {
                 Button {
-                    selectedModel = ""
+                    updateReport(model: "")
                 } label: {
                     HStack {
                         Text("全部模型 (\(models.count))")
@@ -117,7 +118,7 @@ struct UsageDailyValueView: View {
                 }
                 ForEach(models, id: \.self) { model in
                     Button {
-                        selectedModel = model
+                        updateReport(model: model)
                     } label: {
                         HStack {
                             Text(verbatim: model)
@@ -154,7 +155,7 @@ struct UsageDailyValueView: View {
 
             if !selectedModel.isEmpty {
                 Button {
-                    selectedModel = ""
+                    updateReport(model: "")
                 } label: {
                     Label("清除筛选", systemImage: "xmark.circle.fill")
                         .font(.system(size: 11.5, weight: .medium))
@@ -327,7 +328,7 @@ struct UsageDailyValueView: View {
     private var dailyLedgerCard: some View {
         let ordered = sortedDays
         let displayed = Array(ordered.prefix(visibleDayCount))
-        let hasExpanded = !expandedDays.isEmpty
+        let hasExpanded = displayed.contains { expandedDays.contains($0.id) }
 
         return VStack(alignment: .leading, spacing: 0) {
             ControlCenterSectionHeader(
@@ -357,12 +358,24 @@ struct UsageDailyValueView: View {
 
             Divider().opacity(0.45)
 
-            VStack(spacing: 0) {
-                ForEach(Array(displayed.enumerated()), id: \.element.id) { index, day in
-                    if index > 0 {
-                        Divider().opacity(0.35).padding(.horizontal, 16)
+            LazyVStack(spacing: 0) {
+                ForEach(displayed) { day in
+                    LedgerDayRow(
+                        day: day, peak: report.peakMidpoint, colors: report.modelColorIndex,
+                        expanded: expandedDays.contains(day.id)
+                    ) {
+                        if expandedDays.contains(day.id) {
+                            expandedDays.remove(day.id)
+                        } else {
+                            expandedDays.insert(day.id)
+                        }
                     }
-                    ledgerDayRow(day)
+                    .equatable()
+                    .overlay(alignment: .top) {
+                        if day.id != displayed.first?.id {
+                            Divider().opacity(0.35).padding(.horizontal, 16)
+                        }
+                    }
                 }
             }
 
@@ -389,28 +402,37 @@ struct UsageDailyValueView: View {
         }
         .usageCenterCard()
     }
+}
 
-    private func ledgerDayRow(_ day: DailyValueReport.Day) -> some View {
-        let expanded = expandedDays.contains(day.id)
-        let peak = max(report.peakMidpoint, 0.000001)
+private struct LedgerDayRow: View, Equatable {
+    let day: DailyValueReport.Day
+    let peak: Double
+    let colors: [String: Int]
+    let expanded: Bool
+    let toggle: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.expanded == rhs.expanded && lhs.day == rhs.day && lhs.peak == rhs.peak && lhs.colors == rhs.colors
+    }
+
+    private func color(_ model: String) -> Color {
+        colors[model].map { ControlCenterPalette.seriesColor(at: $0) } ?? ControlCenterPalette.seriesPalette.last ?? .secondary
+    }
+
+    var body: some View {
         let providerOrder = ["codex", "claude", "gemini"]
         let extraProviders = day.byProviderMidpoint.keys.filter { !providerOrder.contains($0) }.sorted()
         let barSegments: [ControlCenterProportionalBar.Segment] = (providerOrder + extraProviders).compactMap { prov in
             guard let mid = day.byProviderMidpoint[prov], mid > 0 else { return nil }
             return ControlCenterProportionalBar.Segment(
-                fraction: mid / peak,
+                fraction: mid / max(peak, 0.000001),
                 color: ControlCenterPalette.providerAccent(prov)
             )
         }
 
         return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                if expanded {
-                    expandedDays.remove(day.id)
-                } else {
-                    expandedDays.insert(day.id)
-                }
-            } label: {
+            Button(action: toggle) {
                 HStack(spacing: 12) {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
@@ -431,7 +453,7 @@ struct UsageDailyValueView: View {
                     }
                     .frame(width: 128, alignment: .leading)
 
-                    if report.peakMidpoint > 0 {
+                    if peak > 0 {
                         ControlCenterProportionalBar(
                             segments: barSegments,
                             trackColor: Color.primary.opacity(0.06),
@@ -515,7 +537,7 @@ struct UsageDailyValueView: View {
         return HStack(spacing: 10) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(report.colorForModel(row.model))
+                    .fill(color(row.model))
                     .frame(width: 7, height: 7)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: row.model)
@@ -550,7 +572,7 @@ struct UsageDailyValueView: View {
             .frame(width: 146, alignment: .trailing)
 
             ControlCenterProportionalBar(
-                segments: [.init(fraction: share, color: report.colorForModel(row.model))],
+                segments: [.init(fraction: share, color: color(row.model))],
                 trackColor: Color.primary.opacity(0.06),
                 height: 5,
                 segmentGap: 0
