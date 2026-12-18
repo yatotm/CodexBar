@@ -85,9 +85,24 @@ nonisolated enum HubCrypto {
 
     static func probeInstallCommand(
         hubURL: String, nodeID: String, rawWriteToken: String, providers: [String], bridgeStatusLine: Bool,
-        directoryArguments: [String] = []
+        directoryArguments: [String] = [], windows: Bool = false
     ) -> String {
         let hub = hubURL.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        if windows {
+            let directories = directoryArguments.last.map { " --additional-dirs-base64 " + Data($0.utf8).base64EncodedString() } ?? ""
+            let options = "--node=\(nodeID) --providers=\(providers.joined(separator: ",")) --pure-readonly\(directories)"
+            return [
+                "& { $ErrorActionPreference='Stop'; $hub='\(hub.replacingOccurrences(of: "'", with: "''"))';",
+                "$p=[IO.Path]::GetTempFileName(); try {",
+                "Invoke-WebRequest -UseBasicParsing -Uri ($hub+'/probe.py') -OutFile $p -TimeoutSec 30 -MaximumRedirection 0;",
+                "if (!(Select-String -Quiet -LiteralPath $p -SimpleMatch -Pattern '--token-stdin')) { throw '请先更新中枢以支持 Windows 探针' };",
+                "$py='python.exe'; $flags=@(); if (Get-Command py.exe -ErrorAction SilentlyContinue) { $py='py.exe'; $flags=@('-3') };",
+                "$token='\(rawWriteToken.replacingOccurrences(of: "'", with: "''"))';",
+                "$token | & $py @flags -I -X utf8 $p install --token-stdin --hub $hub \(options);",
+                "if ($LASTEXITCODE) { throw 'Windows 探针安装失败' }",
+                "} finally { Remove-Item -LiteralPath $p -Force } }"
+            ].joined(separator: " ")
+        }
         var arguments = [hub + "/install.sh", "--hub", hub, "--node", nodeID, "--providers", providers.joined(separator: ",")]
         if !bridgeStatusLine {
             arguments.append("--pure-readonly")

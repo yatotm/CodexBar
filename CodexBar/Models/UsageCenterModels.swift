@@ -132,7 +132,7 @@ nonisolated struct UsageDataDirectory: Codable, Equatable, Hashable, Sendable {
 
     static let maximumCount = 64
 
-    static func validatedJSON(for entries: [Self]) throws -> String {
+    static func validatedJSON(for entries: [Self], windows: Bool = false) throws -> String {
         guard entries.count <= maximumCount else { throw UsageCenterError(message: "每个节点最多设置 \(maximumCount) 个额外目录") }
         var roles: [UsageMenuScope: [Data: Bool]] = [:]
         var unique: [Self] = []
@@ -141,7 +141,9 @@ nonisolated struct UsageDataDirectory: Codable, Equatable, Hashable, Sendable {
             guard entry.provider == .codex || !entry.isAPIOnly else {
                 throw UsageCenterError(message: "仅 Codex 目录支持 API 专用标记")
             }
-            guard entry.path.hasPrefix("/") || entry.path.hasPrefix("~/") else {
+            let path = windows ? entry.path.replacingOccurrences(of: "\\", with: "/") : entry.path
+            let absolute = windows ? path.range(of: "^[A-Za-z]:/", options: .regularExpression) != nil : path.hasPrefix("/")
+            guard absolute || path.hasPrefix("~/") else {
                 throw UsageCenterError(message: "额外数据目录需要使用绝对路径或 ~/ 开头的路径")
             }
             guard entry.path.unicodeScalars.count <= 1024,
@@ -149,8 +151,8 @@ nonisolated struct UsageDataDirectory: Codable, Equatable, Hashable, Sendable {
                 throw UsageCenterError(message: "额外数据目录路径过长或包含控制字符")
             }
             // 远端目录中的 ~ 和符号链接由所在机器解析
-            let prefix = entry.path.hasPrefix("/") ? "/" : ""
-            let normalized = prefix + entry.path.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
+            let prefix = path.hasPrefix("/") ? "/" : ""
+            let normalized = prefix + path.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
             let key = Data(normalized.utf8)
             if let previous = roles[entry.provider]?[key] {
                 guard previous == entry.isAPIOnly else { throw UsageCenterError(message: "同一工具目录的 API 专用标记不一致") }
@@ -167,10 +169,10 @@ nonisolated struct UsageDataDirectory: Codable, Equatable, Hashable, Sendable {
         return json
     }
 
-    static func validationError(for entries: [Self]?) -> String? {
+    static func validationError(for entries: [Self]?, windows: Bool = false) -> String? {
         guard let entries, !entries.isEmpty else { return nil }
         do {
-            _ = try validatedJSON(for: entries)
+            _ = try validatedJSON(for: entries, windows: windows)
             return nil
         } catch {
             return error.localizedDescription
@@ -281,10 +283,14 @@ nonisolated struct UsageSource: Codable, Equatable, Identifiable {
 
     static let local = UsageSource(id: "local", name: "本机 Mac", transport: .local, includesClaude: true)
 
+    var isWindowsProbe: Bool {
+        transport == .probe && platformName.hasPrefix("Windows")
+    }
+
     var additionalDirectoryArguments: [String] {
         get throws {
             guard let additionalDirectories else { return [] }
-            return try ["--additional-dirs", UsageDataDirectory.validatedJSON(for: additionalDirectories)]
+            return try ["--additional-dirs", UsageDataDirectory.validatedJSON(for: additionalDirectories, windows: isWindowsProbe)]
         }
     }
 
@@ -335,7 +341,7 @@ nonisolated struct UsageSource: Codable, Equatable, Identifiable {
                 return "数据目录格式无效"
             }
         }
-        return UsageDataDirectory.validationError(for: additionalDirectories)
+        return UsageDataDirectory.validationError(for: additionalDirectories, windows: isWindowsProbe)
     }
 }
 

@@ -71,6 +71,7 @@ Codex account polling supports 1, 2, 3, 5, or 10-minute intervals and follows th
 
 - Switch between All, Codex, and Claude while keeping the original menu bar interface
 - Aggregate local and SSH logs, with daily charts and model, input/output, and cache breakdowns
+- Install the [Windows probe](Docs/UserGuide/usage-center.md#windows-单向探针) from PowerShell to sync usage logs, including Codex sessions in the ChatGPT desktop app, at sign-in and every minute thereafter
 - Use optional Linux timers or a Docker/HTTPS collector; VPS collection continues while the Mac sleeps
 - Read existing Claude quota caches without sending additional Anthropic requests
 - Pause network refreshes during system sleep or when the lid is closed without a working external or virtual display

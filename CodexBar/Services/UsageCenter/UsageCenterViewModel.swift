@@ -488,7 +488,10 @@ final class UsageCenterViewModel: ObservableObject {
             source.bridgeStatusLine = remote.bridgeStatusLine
             source.detectedProviders = remote.detectedProviders
             source.probeVersion = remote.probeVersion
-            source.platformName = remote.platform
+            // 首次心跳前保留创建节点时选择的部署平台
+            if !remote.platform.isEmpty {
+                source.platformName = remote.platform
+            }
             source.lastSeenAt = remote.lastSeenAt
             source.isOnline = remote.online
             mappedNodes.append(source)
@@ -808,7 +811,8 @@ final class UsageCenterViewModel: ObservableObject {
             rawWriteToken: rawToken,
             providers: source.isEnabled ? source.enabledProviderNames : [],
             bridgeStatusLine: source.bridgeStatusLine,
-            directoryArguments: source.additionalDirectoryArguments
+            directoryArguments: source.additionalDirectoryArguments,
+            windows: source.isWindowsProbe
         )
     }
 
@@ -819,7 +823,7 @@ final class UsageCenterViewModel: ObservableObject {
         source.additionalDirectories = directories ?? source.additionalDirectories
         let command = try await installCommand(for: source)
         if let directories {
-            try await store.setProbeDirectories(directories, nodeID: nodeID)
+            try await store.setProbeDirectories(directories, nodeID: nodeID, windows: source.isWindowsProbe)
             sources = try await store.sources()
         }
         return command

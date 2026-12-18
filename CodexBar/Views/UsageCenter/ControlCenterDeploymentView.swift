@@ -712,7 +712,12 @@ private struct NodeConsoleRowView: View {
                 .accessibilityValue(localGeminiQuotaProbeEnabled ? "已开启" : "已关闭")
                 .help("每 15 分钟通过本机 agy /usage 查询 Gemini 额度, 休眠时暂停")
             }
-            if source.transport == .local || source.transport == .probe {
+            if source.isWindowsProbe {
+                Text("只读日志统计")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Windows 探针不接入实时任务或状态栏桥接")
+            } else if source.transport == .local || source.transport == .probe {
                 ChannelToggleChip(
                     label: "状态栏无感桥接",
                     tint: .teal,
@@ -852,7 +857,7 @@ private struct ProbeInstallationSheet: View {
     }
 
     private var form: some View {
-        let directoryError = UsageDataDirectory.validationError(for: directoryDraft.directories)
+        let directoryError = UsageDataDirectory.validationError(for: directoryDraft.directories, windows: source.isWindowsProbe)
         return VStack(alignment: .leading, spacing: 14) {
             ControlCenterSectionHeader(
                 title: isNew ? "添加外部探针节点" : source.name + " · 采集目录",
@@ -864,6 +869,15 @@ private struct ProbeInstallationSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     if isNew {
                         ControlCenterFormGroup("节点信息") {
+                            ControlCenterFormRow(label: "部署平台", labelWidth: 110) {
+                                Picker("部署平台", selection: $source.platformName) {
+                                    Text("macOS / Linux").tag("")
+                                    Text("Windows").tag("Windows")
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                            }
+                            Divider().opacity(0.45)
                             ControlCenterFormRow(label: "显示名称", labelWidth: 110) {
                                 TextField("", text: $source.name, prompt: Text("节点名称"))
                                     .labelsHidden()
@@ -888,13 +902,19 @@ private struct ProbeInstallationSheet: View {
                             Divider().opacity(0.45)
                             ControlCenterFormToggleRow(title: "采集 Gemini (agy)", isOn: $source.includesGemini)
                             Divider().opacity(0.45)
-                            ControlCenterFormToggleRow(
-                                title: "启用状态栏无感桥接 (采集 5h/7d 额度与实时状态, 零 Hooks)",
-                                isOn: $source.bridgeStatusLine
-                            )
+                            if source.isWindowsProbe {
+                                Text("使用 PowerShell 安装, 登录后自动采集用量日志, 不接入实时任务和状态栏桥接")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ControlCenterFormToggleRow(
+                                    title: "启用状态栏无感桥接 (采集 5h/7d 额度与实时状态, 零 Hooks)",
+                                    isOn: $source.bridgeStatusLine
+                                )
+                            }
                         }
                     }
-                    UsageDirectorySection(draft: $directoryDraft, isProbe: true)
+                    UsageDirectorySection(draft: $directoryDraft, isProbe: true, windows: source.isWindowsProbe)
                 }
                 .padding(.vertical, 2)
                 .padding(.trailing, 4)
@@ -913,7 +933,7 @@ private struct ProbeInstallationSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 560, height: isNew ? 560 : 420)
+        .frame(width: 560, height: isNew ? 610 : 420)
     }
 
     private func sanitizedID(from raw: String) -> String {
@@ -934,6 +954,9 @@ private struct ProbeInstallationSheet: View {
             defer { isSubmitting = false }
             do {
                 if isNew {
+                    if source.isWindowsProbe {
+                        source.bridgeStatusLine = false
+                    }
                     source.additionalDirectories = directoryDraft.directories
                     command = try await viewModel.upsertProbeNode(source, rotateToken: false)
                 } else {
@@ -969,7 +992,7 @@ private struct ProbeCommandPreviewSheet: View {
             }
             .frame(height: 220)
             .usageCenterInset(cornerRadius: 10)
-            Text("安全说明: CODEXBAR_TOKEN 通过环境变量传给安装脚本并写入 0600 权限配置文件, 不会出现在 URL 查询参数或常驻进程命令行中")
+            Text("命令包含此节点的写入密钥, 请勿分享或保留在终端历史中. 后台进程只读取当前用户的本地配置")
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
             HStack {

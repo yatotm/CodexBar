@@ -540,6 +540,35 @@ struct ControlCenterAndValuationTests {
         }
     }
 
+    @Test func windowsProbeUsesPowerShellAndPreservesNativePaths() async throws {
+        let temp = try TestDirectory()
+        defer { try? temp.remove() }
+        let store = UsageCenterStore(directory: temp.url)
+        var source = UsageSource(id: "win-01", name: "PC", transport: .probe)
+        let entries = [UsageDataDirectory(provider: .codex, path: #"D:\工作 数据\$HOME's\Codex"#, isAPIOnly: true)]
+        source.additionalDirectories = entries
+        #expect(source.validationError != nil)
+        source.platformName = "Windows AMD64"
+        #expect(source.validationError == nil)
+        try await store.save(source)
+        #expect(try await store.sources().first?.additionalDirectories == entries)
+        let arguments = try source.additionalDirectoryArguments
+        let encoded = try Data(#require(arguments.last).utf8).base64EncodedString()
+        let command = HubCrypto.probeInstallCommand(
+            hubURL: "https://hub.example.invalid/", nodeID: source.id, rawWriteToken: "cbw_fixture",
+            providers: ["codex"], bridgeStatusLine: true, directoryArguments: arguments, windows: source.isWindowsProbe
+        )
+        #expect(command.contains("$token | & $py"))
+        #expect(command.contains("--token-stdin --hub $hub --node=win-01 --providers=codex --pure-readonly --additional-dirs-base64 " + encoded))
+        #expect(!command.contains("$HOME"))
+        #expect(!command.contains("\n"))
+        #expect(!command.contains("install.sh"))
+        for invalid in [#"D:relative"#, #"\root"#, #"\\server\share"#, "/unix"] {
+            source.additionalDirectories = [.init(provider: .codex, path: invalid)]
+            #expect(source.validationError != nil)
+        }
+    }
+
     @Test func olderHubInstallerOnlyRunsCommandsWithoutDirectoryOptions() async throws {
         let temp = try TestDirectory()
         defer { try? temp.remove() }

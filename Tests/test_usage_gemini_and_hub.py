@@ -1,3 +1,4 @@
+import base64
 import datetime as dt
 import importlib.util
 import io
@@ -279,6 +280,59 @@ class GeminiAndHubTests(unittest.TestCase):
 
         collector.configure_gemini(self.gemini, uninstall=True)
         self.assertEqual(json.loads(settings_path.read_text()), original_custom)
+
+    def test_windows_probe_collects_logs_without_unix_services_or_process_signals(self):
+        token = "cbw_" + "a" * 48
+        data = self.root / "本机 数据"
+        extra = [dict(provider="codex", path=r"D:\项目 A\API", isAPIOnly=True)]
+        encoded = base64.b64encode(json.dumps(extra, ensure_ascii=False).encode()).decode()
+        args = probe_mod.build_arg_parser().parse_args([
+            "install", "--hub", "https://example.invalid", "--node=win", "--providers=codex",
+            "--token-stdin", "--codex-home", str(self.codex), "--additional-dirs-base64", encoded, "--no-service"
+        ])
+        row = dict(timestamp=self.now.isoformat(), type="token_usage_record",
+                   payload=dict(response_id="request", usage=dict(input_tokens=30, output_tokens=5)))
+        (self.codex / "sessions/rollout.jsonl").write_text((json.dumps(row) + "\n") * 2)
+        with patch.object(sys, "platform", "win32"), patch.dict(sys.modules, msvcrt=Mock()), \
+             patch.dict(os.environ, LOCALAPPDATA=str(data), CODEXBAR_TOKEN="old"), \
+             patch.object(sys, "stdin", io.StringIO(token + "\n")), patch.object(sys, "stdout", io.StringIO()), \
+             patch.object(os, "kill", side_effect=AssertionError("禁止向 Windows 进程发信号")):
+            probe_mod.install_probe(args)
+            config = data / "CodexBarProbe/config.json"
+            self.assertNotIn(token, config.read_text())
+            self.assertEqual(json.loads(config.with_suffix(".dirs.json").read_bytes()), extra)
+            agent = probe_mod.ProbeAgent()
+            self.assertEqual(agent.config["signingKey"], probe_mod.derive_signing_key(token))
+            agent._save_config_updates(["codex"], True)
+            self.assertFalse(agent.config["bridgeStatusLine"])
+            self.assertFalse(probe_mod.pid_alive(123))
+            self.assertEqual(agent.live.read(["codex", "claude", "gemini"]), [])
+            agent.run_usage_scan()
+            agent.run_usage_scan()
+            db = collector.Database(agent.state_dir / "usage", writable=False)
+            try:
+                record, = db.export("", 0, 100)["records"]
+                self.assertEqual((record["input"], record["output"]), (30, 5))
+            finally:
+                db.connection.close()
+            for invalid in ("D:relative", "/unix", r"\\server\share"):
+                with self.assertRaises(ValueError):
+                    collector.validate_additional_dirs([dict(provider="codex", path=invalid)])
+
+    def test_windows_logon_task_uses_current_user_and_never_inherits_install_token(self):
+        (self.root / "pythonw.exe").touch()
+        script = self.root / "路径 '$Env/probe.py"
+        with patch.object(sys, "platform", "win32"), patch.object(sys, "executable", str(self.root / "python.exe")), \
+             patch.dict(os.environ, SYSTEMROOT=str(self.root), CODEXBAR_TOKEN="private"), patch.object(subprocess, "run") as run:
+            probe_mod.install_service_files(script, self.root / "config.json")
+            args, kwargs = run.call_args
+            self.assertNotIn("CODEXBAR_TOKEN", kwargs["env"])
+            self.assertIn(str(script.resolve()), kwargs["env"]["CODEXBAR_PROBE_ARGS"])
+            self.assertNotIn(str(script), args[0][-1])
+            self.assertIn("-LogonType Interactive -RunLevel Limited", args[0][-1])
+            self.assertIn("Start-ScheduledTask", args[0][-1])
+            probe_mod.uninstall_service_files()
+            self.assertIn("Unregister-ScheduledTask", run.call_args.args[0][-1])
 
     def test_probe_keeps_independent_codex_sessions_and_merges_duplicate_turns(self):
         cfg = self.root / "node.json"

@@ -277,6 +277,7 @@ struct UsageDirectoryDraft {
 struct UsageDirectorySection: View {
     @Binding var draft: UsageDirectoryDraft
     let isProbe: Bool
+    var windows = false
 
     var body: some View {
         ControlCenterFormGroup("额外数据目录") {
@@ -285,7 +286,7 @@ struct UsageDirectorySection: View {
                     Text(row.directory.provider.title)
                         .font(.system(size: 12, weight: .medium))
                         .frame(width: 52, alignment: .leading)
-                    TextField("", text: $row.directory.path, prompt: Text("~/ 或绝对路径"))
+                    TextField("", text: $row.directory.path, prompt: Text(windows ? #"D:\Work\.codex 或 ~/ 开头的路径"# : "~/ 或绝对路径"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .accessibilityLabel(row.directory.provider.title + " 额外目录")
@@ -329,7 +330,7 @@ struct UsageDirectorySection: View {
                     .foregroundStyle(.secondary)
             }
             if !draft.rows.isEmpty {
-                Text("额外目录参与用量和任务统计, 账号额度与订阅区间使用主目录")
+                Text(windows ? "额外目录仅统计用量, 账号额度与订阅区间使用主目录" : "额外目录参与用量和任务统计, 账号额度与订阅区间使用主目录")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

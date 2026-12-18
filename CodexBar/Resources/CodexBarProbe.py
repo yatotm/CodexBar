@@ -3,7 +3,7 @@
 """CodexBar 通用无 Hook 探针客户端, 自动探测本机工具并单向签名上报"""
 
 import argparse
-import fcntl
+import base64
 import hashlib
 import hmac
 import json
@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROBE_VERSION = "2.3.2"
+PROBE_VERSION = "2.4.1"
 VALID_PROVIDERS = ("codex", "claude", "gemini")
 
 
@@ -59,16 +59,22 @@ def load_collector_module():
 
 
 def config_directory():
+    if sys.platform == "win32":
+        return pathlib.Path(os.environ["LOCALAPPDATA"]) / "CodexBarProbe"
     base = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", str(pathlib.Path.home() / ".config")))
     return base / "codexbar-probe"
 
 
 def probe_state_directory():
+    if sys.platform == "win32":
+        return config_directory() / "state"
     base = pathlib.Path(os.environ.get("XDG_STATE_HOME", str(pathlib.Path.home() / ".local/state")))
     return base / "codexbar-probe"
 
 
 def probe_share_directory():
+    if sys.platform == "win32":
+        return config_directory()
     base = pathlib.Path(os.environ.get("XDG_DATA_HOME", str(pathlib.Path.home() / ".local/share")))
     return base / "codexbar-probe"
 
@@ -184,6 +190,8 @@ def directory_roots(homes, extra_homes):
 
 
 def reconcile_directory_bridges(collector, homes, additional_dirs, enabled, bridge, previous_homes=None, previous_dirs=None):
+    if sys.platform == "win32":
+        return
     roots = directory_roots(homes, collector.additional_home_paths(homes, additional_dirs))
     old_roots = {}
     if previous_homes is not None:
@@ -207,7 +215,8 @@ def reconcile_directory_bridges(collector, homes, additional_dirs, enabled, brid
 
 
 def pid_alive(pid):
-    if not isinstance(pid, int) or pid <= 1:
+    # Windows 上 os.kill(pid, 0) 会终止目标进程
+    if sys.platform == "win32" or not isinstance(pid, int) or pid <= 1:
         return False
     try:
         os.kill(pid, 0)
@@ -1662,6 +1671,9 @@ class LiveTaskReader:
             db.connection.close()
 
     def read(self, enabled, now=None, *, include_primary_codex=True):
+        # Windows 仅采集用量日志, 无法通过 Unix 套接字确认已加载的会话
+        if sys.platform == "win32":
+            return []
         now = time.time() if now is None else now
         tasks = []
         if "codex" in enabled:
@@ -1739,7 +1751,7 @@ class ProbeAgent:
         self.state_dir = state_dir or probe_state_directory()
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.config_path.with_suffix(".install.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.collector_mod.lock_file(lock, shared=True, blocking=True)
             self.config = self._load_config()
             self.homes = primary_homes(self.config)
             self.additional_dirs = read_additional_dirs(self.config_path, self.homes, self.collector_mod)
@@ -1754,7 +1766,7 @@ class ProbeAgent:
 
     def _load_config(self, data=None):
         if data is None:
-            data = json.loads(self.config_path.read_text())
+            data = json.loads(self.config_path.read_bytes())
         if not isinstance(data, dict):
             raise ValueError("探针配置格式无效")
         hub = str(data.get("hubURL") or "").rstrip("/")
@@ -1771,7 +1783,7 @@ class ProbeAgent:
             "nodeID": node_id,
             "signingKey": signing_key,
             "enabledProviders": providers,
-            "bridgeStatusLine": bool(data.get("bridgeStatusLine", True)),
+            "bridgeStatusLine": sys.platform != "win32" and bool(data.get("bridgeStatusLine", True)),
             "codexHome": data.get("codexHome", ""),
             "claudeHome": data.get("claudeHome", ""),
             "geminiHome": data.get("geminiHome", "")
@@ -1780,16 +1792,18 @@ class ProbeAgent:
     def _save_config_updates(self, enabled_providers, bridge_statusline):
         valid = [p for p in enabled_providers if p in VALID_PROVIDERS]
         bridge = bridge_statusline if isinstance(bridge_statusline, bool) else self.config["bridgeStatusLine"]
+        if sys.platform == "win32":
+            bridge = False
         old = self.config["enabledProviders"]
         if valid == old and bridge == self.config["bridgeStatusLine"]:
             return
         with self.config_path.with_suffix(".install.lock").open("a") as lock:
             try:
                 # 安装器持锁时可能正在等待本进程退出, 下一次心跳再接收中枢设置
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.collector_mod.lock_file(lock)
             except BlockingIOError:
                 return
-            current = json.loads(self.config_path.read_text())
+            current = json.loads(self.config_path.read_bytes())
             normalized = self._load_config(current)
             keys = ("nodeID", "hubURL", "signingKey", "codexHome", "claudeHome", "geminiHome")
             if any(normalized[k] != self.config[k] for k in keys):
@@ -2023,10 +2037,51 @@ class ProbeAgent:
             stopped.wait(delay)
 
 
+def windows_logon_task(arguments=None):
+    env = os.environ.copy()
+    env.pop("CODEXBAR_TOKEN", None)
+    if arguments:
+        pythonw = pathlib.Path(sys.executable).with_name("pythonw.exe")
+        if not pythonw.is_file():
+            raise ValueError("Windows 后台运行需要 pythonw.exe")
+        env["CODEXBAR_PYTHONW"] = str(pythonw)
+        env["CODEXBAR_PROBE_ARGS"] = subprocess.list2cmdline(["-I", "-X", "utf8", *arguments[1:]])
+    # 只操作当前用户的任务, 路径经环境变量传递以免被 PowerShell 当作代码解析
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$user = [Security.Principal.WindowsIdentity]::GetCurrent()
+$name = 'CodexBarProbe-' + $user.User.Value
+$task = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
+"""
+    if arguments:
+        script += r"""
+$action = New-ScheduledTaskAction -Execute $env:CODEXBAR_PYTHONW -Argument $env:CODEXBAR_PROBE_ARGS
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user.Name
+$principal = New-ScheduledTaskPrincipal -UserId $user.Name -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+if ($task) { Stop-ScheduledTask -TaskName $name -TaskPath '\' }
+Start-ScheduledTask -TaskName $name -TaskPath '\'
+"""
+    else:
+        script += r"""
+if ($task) {
+    Stop-ScheduledTask -InputObject $task
+    Unregister-ScheduledTask -InputObject $task -Confirm:$false
+}
+"""
+    powershell = pathlib.Path(env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+                   env=env, stdin=subprocess.DEVNULL, timeout=30, check=True)
+
+
 def install_service_files(probe_script_path, config_path, state_dir=None):
     arguments = [sys.executable, str(probe_script_path.resolve()), "run", "--config", str(config_path.resolve())]
     if state_dir is not None:
         arguments.extend(("--state-dir", str(state_dir.resolve())))
+    if sys.platform == "win32":
+        windows_logon_task(arguments)
+        return "windows:CodexBarProbe"
     if sys.platform == "darwin":
         agents_dir = pathlib.Path.home() / "Library/LaunchAgents"
         agents_dir.mkdir(parents=True, exist_ok=True)
@@ -2088,6 +2143,9 @@ def install_service_files(probe_script_path, config_path, state_dir=None):
 
 
 def uninstall_service_files():
+    if sys.platform == "win32":
+        windows_logon_task()
+        return
     if sys.platform == "darwin":
         label = "io.github.yatotm.codexbar.probe"
         plist_path = pathlib.Path.home() / f"Library/LaunchAgents/{label}.plist"
@@ -2108,19 +2166,24 @@ def uninstall_service_files():
 
 def install_probe(args):
     collector_mod = load_collector_module()
+    if args.additional_dirs_base64 is not None:
+        # Windows PowerShell 5 会改写传给原生程序的 JSON 引号
+        args.additional_dirs = base64.b64decode(args.additional_dirs_base64, validate=True).decode("utf-8")
     raw_token = os.environ.get("CODEXBAR_TOKEN", "").strip()
-    if not raw_token and not sys.stdin.isatty():
+    if args.token_stdin or (not raw_token and not sys.stdin.isatty()):
         raw_token = sys.stdin.readline().strip()
+        if args.token_stdin and not raw_token:
+            raise ValueError("未收到探针令牌")
     cfg_dir = args.config.parent if args.config else config_directory()
     cfg_path = args.config or (cfg_dir / "config.json")
     cfg_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     with cfg_path.with_suffix(".install.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        collector_mod.lock_file(lock, blocking=True)
         install_probe_configuration(args, collector_mod, cfg_path, raw_token)
 
 
 def install_probe_configuration(args, collector_mod, cfg_path, raw_token):
-    existing = json.loads(cfg_path.read_text()) if cfg_path.is_file() else {}
+    existing = json.loads(cfg_path.read_bytes()) if cfg_path.is_file() else {}
     signing_key = derive_signing_key(raw_token) if raw_token else existing.get("signingKey", "")
     if not re.fullmatch(r"[0-9a-f]{64}", signing_key):
         raise ValueError("缺少有效的探针令牌 (请通过 CODEXBAR_TOKEN 环境变量传入)")
@@ -2137,7 +2200,7 @@ def install_probe_configuration(args, collector_mod, cfg_path, raw_token):
         "nodeID": args.node,
         "signingKey": signing_key,
         "enabledProviders": providers,
-        "bridgeStatusLine": not args.pure_readonly,
+        "bridgeStatusLine": sys.platform != "win32" and not args.pure_readonly,
         "codexHome": args.codex_home or existing.get("codexHome", ""),
         "claudeHome": args.claude_home or existing.get("claudeHome", ""),
         "geminiHome": args.gemini_home or existing.get("geminiHome", "")
@@ -2253,6 +2316,7 @@ def build_arg_parser():
     p.add_argument("command", choices=("install", "uninstall", "run", "once", "status", "local-live", "local-bridges"))
     p.add_argument("--hub", default="")
     p.add_argument("--node", default="")
+    p.add_argument("--token-stdin", action="store_true", help="从标准输入读取节点令牌")
     p.add_argument("--providers")
     p.add_argument("--pure-readonly", action="store_true", help="纯只读文件模式, 不包裹 statusLine")
     p.add_argument("--no-service", action="store_true", help="仅写入配置与桥接, 不注册后台服务")
@@ -2261,7 +2325,9 @@ def build_arg_parser():
     p.add_argument("--codex-home", default="")
     p.add_argument("--claude-home", default="")
     p.add_argument("--gemini-home", default="")
-    p.add_argument("--additional-dirs", help="替换附加目录列表(JSON), 省略时沿用现有配置")
+    dirs = p.add_mutually_exclusive_group()
+    dirs.add_argument("--additional-dirs", help="替换附加目录列表(JSON), 省略时沿用现有配置")
+    dirs.add_argument("--additional-dirs-base64", help="使用 Base64 编码传递安装目录列表")
     return p
 
 

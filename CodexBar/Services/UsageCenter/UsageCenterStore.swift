@@ -252,14 +252,14 @@ actor UsageCenterStore {
             .integer(source.includesCodex ? 1 : 0),
             .integer(source.includesClaude ? 1 : 0),
             .integer(source.includesGemini ? 1 : 0),
-            directories.map { try .text(UsageDataDirectory.validatedJSON(for: $0)) } ?? .null
+            directories.map { try .text(UsageDataDirectory.validatedJSON(for: $0, windows: source.isWindowsProbe)) } ?? .null
         ])
     }
 
-    func setProbeDirectories(_ directories: [UsageDataDirectory]?, nodeID: String) throws {
+    func setProbeDirectories(_ directories: [UsageDataDirectory]?, nodeID: String, windows: Bool = false) throws {
         try execute(
             "UPDATE sources SET additional_dirs=? WHERE id=? AND json_extract(payload,'$.transport')='probe'",
-            [directories.map { try .text(UsageDataDirectory.validatedJSON(for: $0)) } ?? .null, .text(nodeID)]
+            [directories.map { try .text(UsageDataDirectory.validatedJSON(for: $0, windows: windows)) } ?? .null, .text(nodeID)]
         )
         guard try sqlite3_changes(connect()) == 1 else { throw UsageCenterError(message: "探针节点已移除") }
     }

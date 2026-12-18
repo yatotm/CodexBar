@@ -6,7 +6,6 @@ import argparse
 import bisect
 import datetime as dt
 import hashlib
-import fcntl
 import json
 import math
 import os
@@ -29,6 +28,22 @@ VALID_PROVIDERS = ("codex", "claude", "gemini")
 GEMINI_SWITCH_RE = re.compile(r"`Model Selection` from (.+?) to ([^.\n<]+)")
 COUNTERS = ("input", "output", "cacheRead", "cacheWrite", "reasoning", "turns",
             "tools", "permissions", "compactions", "subagents", "durationMs")
+
+
+def lock_file(file, *, shared=False, blocking=False):
+    if sys.platform != "win32":
+        import fcntl
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(file, mode if blocking else mode | fcntl.LOCK_NB)
+        return
+    import msvcrt
+    # Windows 锁从当前位置开始, 读配置也短暂独占同一个字节
+    fd = file if isinstance(file, int) else file.fileno()
+    os.lseek(fd, 0, os.SEEK_SET)
+    try:
+        msvcrt.locking(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+    except PermissionError as error:
+        raise BlockingIOError from error
 
 
 def parse_providers(raw):
@@ -63,8 +78,13 @@ def validate_additional_dirs(entries):
         api_only = entry.get("isAPIOnly", False)
         if provider not in VALID_PROVIDERS or type(api_only) is not bool or (api_only and provider != "codex"):
             raise ValueError("附加数据目录的渠道或身份无效")
-        if (not isinstance(path, str) or not path.startswith(("/", "~/")) or len(path) > 1024
+        if (not isinstance(path, str) or len(path) > 1024
                 or any(ord(c) < 32 or ord(c) == 127 for c in path)):
+            raise ValueError("附加数据目录需要使用绝对路径或 ~/ 开头的路径")
+        if sys.platform == "win32":
+            if not re.match(r"^(?:[A-Za-z]:|~)[\\/]", path):
+                raise ValueError("Windows 附加数据目录需要使用盘符绝对路径或 ~/ 开头的路径")
+        elif not path.startswith(("/", "~/")):
             raise ValueError("附加数据目录需要使用绝对路径或 ~/ 开头的路径")
         checked.append(dict(provider=provider, path=path, isAPIOnly=api_only))
     return checked
@@ -1296,7 +1316,7 @@ class Collector:
                     self.is_extra = False
                     self.track_home_role = False
                     self.deadline = deadline
-            if "codex" in self.providers:
+            if "codex" in self.providers and sys.platform != "win32":
                 self.read_shared_codex_events()
             expired = self.db.connection.execute("DELETE FROM records WHERE day<?", (self.cutoff.strftime("%Y-%m-%d"),))
             if expired.rowcount:
@@ -2145,7 +2165,7 @@ def configure_claude(claude_home, uninstall=False, include_hooks=True):
     journal_path = bridge / "installation.json"
     lock = open(bridge / "installation.lock", "a")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(lock)
         original = settings_path.read_bytes() if settings_path.exists() else b"{}"
         settings = json.loads(original)
         if not isinstance(settings, dict):
@@ -2233,7 +2253,7 @@ def configure_gemini(gemini_home, uninstall=False):
     journal_path = bridge / "installation.json"
     lock = open(bridge / "installation.lock", "a")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(lock)
         original = settings_path.read_bytes() if settings_path.exists() else b"{}"
         settings = json.loads(original) if original.strip() else {}
         if not isinstance(settings, dict):
@@ -2312,7 +2332,7 @@ def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, a
     live_path = bridge_dir / "live-state.json"
     lock_path = bridge_dir / "live-state.lock"
     with open(lock_path, "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(lock)
         try:
             data = json.loads(live_path.read_text()) if live_path.is_file() else {}
         except (OSError, ValueError):
@@ -2455,7 +2475,7 @@ def capture_claude(raw, claude_home, statusline=False):
     path = directory / (now.strftime("%Y-%m-%d") + ".jsonl")
     descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(descriptor)
         os.write(descriptor, (encode(record) + "\n").encode())
     finally:
         os.close(descriptor)
@@ -2588,7 +2608,7 @@ def capture_gemini(raw, gemini_home):
     path = directory / (now.strftime("%Y-%m-%d") + ".jsonl")
     descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(descriptor)
         os.write(descriptor, (encode(record) + "\n").encode())
     finally:
         os.close(descriptor)
