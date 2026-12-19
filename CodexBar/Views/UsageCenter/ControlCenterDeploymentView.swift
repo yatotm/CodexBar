@@ -178,7 +178,7 @@ struct ControlCenterDeploymentView: View {
     }
 
     var body: some View {
-        ControlCenterListScrollView {
+        ControlCenterFormScrollView(rowCount: state.nodes.count, drawsBackground: true) {
             VStack(alignment: .leading, spacing: 16) {
                 if let error = state.error {
                     errorBanner(error)
@@ -897,7 +897,7 @@ private struct ProbeInstallationSheet: View {
                 symbol: "antenna.radiowaves.left.and.right",
                 tint: .accentColor
             )
-            ControlCenterListScrollView {
+            ControlCenterFormScrollView(rowCount: directoryDraft.rows.count) {
                 VStack(alignment: .leading, spacing: 14) {
                     if isNew {
                         ControlCenterFormGroup("节点信息") {
@@ -950,9 +950,9 @@ private struct ProbeInstallationSheet: View {
                 }
                 .padding(.vertical, 2)
                 .padding(.trailing, 4)
+                .disabled(isSubmitting)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .disabled(isSubmitting)
             if let message = directoryError ?? localError {
                 Text(message).font(.caption).foregroundStyle(.orange)
             }

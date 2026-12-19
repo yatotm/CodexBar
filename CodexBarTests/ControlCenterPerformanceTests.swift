@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import SwiftUI
@@ -92,10 +93,68 @@ struct ControlCenterPerformanceTests {
         cursor.toggle("a")
         cursor.hover("b", scrolling: false)
         #expect(cursor.active == "b")
-        cursor.hover("c", scrolling: true)
+        var resolved = false
+        func resolve() -> String {
+            resolved = true
+            return "c"
+        }
+        cursor.hover(resolve(), scrolling: true)
+        #expect(!resolved)
         #expect(cursor.active == "a")
         cursor.toggle("a")
         #expect(cursor.active == nil)
+    }
+
+    @MainActor
+    @Test func longLedgerReusesRowsAndPreservesScrollUntilFilterChanges() throws {
+        let items = (0 ..< 180).map { UsageGroup(name: String($0), metrics: UsageMetrics()) }
+        func page(expanded: Set<String> = [], filter: Int = 0) -> some View {
+            ControlCenterScrollView(tracksContentHeight: true, scrollResetKey: filter) {
+                ControlCenterRows(items: items, rowHeight: 46, expanded: expanded) { item in
+                    Text(item.name).frame(height: expanded.contains(item.id) ? 146 : 46)
+                }
+            }
+        }
+        func views<T: NSView>(_ type: T.Type, in parent: NSView) -> [T] {
+            if let match = parent as? T {
+                return [match]
+            }
+            return parent.subviews.flatMap { views(type, in: $0) }
+        }
+        let rect = CGRect(x: 0, y: 0, width: 800, height: 460)
+        let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: page())
+        host.frame = rect
+        host.sizingOptions = []
+        window.contentView = host
+        func layout() {
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+        }
+        layout()
+        let scroll = try #require(views(ControlCenterResponsiveScrollView.self, in: host).first)
+        let document = try #require(scroll.documentView)
+        let table = try #require(views(NSTableView.self, in: document).first)
+        #expect(table.enclosingScrollView === scroll)
+        #expect(table.numberOfRows == items.count)
+        #expect(document.frame.height == 8280)
+        #expect(table.view(atColumn: 0, row: 179, makeIfNecessary: false) == nil)
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: 7820))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        layout()
+        #expect(table.view(atColumn: 0, row: 179, makeIfNecessary: false) != nil)
+        #expect(table.view(atColumn: 0, row: 0, makeIfNecessary: false) == nil)
+        host.rootView = page(expanded: ["175"])
+        layout()
+        #expect(document.frame.height == 8380)
+        #expect(scroll.contentView.bounds.minY == 7820)
+        host.rootView = page(filter: 1)
+        layout()
+        #expect(scroll.contentView.bounds.minY == 0)
+        #expect(document.frame.height == 8280)
     }
 
     @Test func dailyValueIgnoresOnlyGroupingAndReportMapsStableDates() {

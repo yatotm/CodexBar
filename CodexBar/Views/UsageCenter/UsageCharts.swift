@@ -9,8 +9,8 @@ final class UsageChartSelection {
         hovered ?? pinned
     }
 
-    func hover(_ id: String?, scrolling: Bool) {
-        let next = scrolling ? nil : id
+    func hover(_ id: @autoclosure () -> String?, scrolling: Bool) {
+        let next = scrolling ? nil : id()
         if hovered != next {
             hovered = next
         }
@@ -235,6 +235,8 @@ struct UsageTokenBar: View {
 }
 
 private struct UsageBreakdownRow: View {
+    static let height: CGFloat = 33
+
     let title: String
     let metrics: UsageMetrics
     let maximum: Int64
@@ -272,7 +274,7 @@ private struct UsageBreakdownRow: View {
             .frame(width: 102, alignment: .trailing)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .frame(height: Self.height)
         .contentShape(Rectangle())
         .help(detail)
         .accessibilityElement(children: .ignore)
@@ -312,15 +314,13 @@ struct UsageBreakdownView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
             } else {
-                LazyVStack(spacing: 2) {
-                    ForEach(visibleGroups) { group in
-                        UsageBreakdownRow(
-                            title: displayName(group.name),
-                            metrics: group.metrics,
-                            maximum: maximum,
-                            totalSum: totalSum
-                        )
-                    }
+                ControlCenterRows(items: visibleGroups, rowHeight: UsageBreakdownRow.height) { group in
+                    UsageBreakdownRow(
+                        title: displayName(group.name),
+                        metrics: group.metrics,
+                        maximum: maximum,
+                        totalSum: totalSum
+                    )
                 }
                 if activeGroups.count > Self.collapsedLimit {
                     Button(showAllRows ? "收起至前 \(Self.collapsedLimit) 项" : "展开其余 \(activeGroups.count - Self.collapsedLimit) 项") {

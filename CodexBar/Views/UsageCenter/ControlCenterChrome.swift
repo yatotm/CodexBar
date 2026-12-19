@@ -96,21 +96,128 @@ extension EnvironmentValues {
     @Entry var controlCenterScrollState: ControlCenterScrollState?
 }
 
-/// 长列表必须由同一 SwiftUI 滚动视口管理, 才能按可见范围创建行
-struct ControlCenterListScrollView<Content: View>: View {
-    var resetKey: AnyHashable?
-    @ViewBuilder let content: () -> Content
-    @State private var scroll = ControlCenterScrollState()
-    @State private var position = ScrollPosition(edge: .top)
+/// 编辑过程中保持同一个宿主, 避免添加目录或节点更新时丢失输入焦点
+struct ControlCenterFormScrollView<Content: View>: View {
+    @State private var usesLazyRows: Bool
+    private let drawsBackground: Bool
+    private let content: () -> Content
+
+    init(rowCount: Int, drawsBackground: Bool = false, @ViewBuilder content: @escaping () -> Content) {
+        _usesLazyRows = State(initialValue: rowCount > 12)
+        self.drawsBackground = drawsBackground
+        self.content = content
+    }
 
     var body: some View {
-        ScrollView {
-            content().environment(\.controlCenterScrollState, scroll)
+        if usesLazyRows {
+            ScrollView(content: content)
+        } else {
+            ControlCenterScrollView(drawsBackground: drawsBackground, content: content)
         }
-        .scrollPosition($position)
-        .onScrollPhaseChange { _, phase in scroll.isLiveScrolling = phase.isScrolling }
-        .onChange(of: resetKey) { position.scrollTo(edge: .top) }
-        .onDisappear { scroll.isLiveScrolling = false }
+    }
+}
+
+/// 固定高度的连续行交给 AppKit 复用, 展开的明细仍由 SwiftUI 按内容定高
+struct ControlCenterRows<Item: Identifiable, Row: View>: View {
+    let items: [Item]
+    let rowHeight: CGFloat
+    var expanded: Set<Item.ID> = []
+    @ViewBuilder let row: (Item) -> Row
+
+    private var sections: [Range<Int>] {
+        var sections: [Range<Int>] = []
+        var start = 0
+        for index in items.indices where expanded.contains(items[index].id) {
+            if start < index {
+                sections.append(start ..< index)
+            }
+            sections.append(index ..< index + 1)
+            start = index + 1
+        }
+        if start < items.count {
+            sections.append(start ..< items.count)
+        }
+        return sections
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(sections, id: \.lowerBound) { range in
+                // 默认展示的 12 项分组和 14 天账本不必创建表格
+                if range.count > 14 {
+                    ControlCenterTable(count: range.count, rowHeight: rowHeight) { index in
+                        AnyView(row(items[range.lowerBound + index]))
+                    }
+                    .frame(height: CGFloat(range.count) * rowHeight)
+                } else {
+                    ForEach(items[range], content: row)
+                }
+            }
+        }
+    }
+}
+
+/// 表格直接使用整页的裁剪区域, 不嵌套第二个滚动视图
+private struct ControlCenterTable: NSViewRepresentable {
+    let count: Int
+    let rowHeight: CGFloat
+    let row: (Int) -> AnyView
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSTableView {
+        let table = NSTableView()
+        table.style = .plain
+        table.headerView = nil
+        table.intercellSpacing = .zero
+        table.backgroundColor = .clear
+        table.selectionHighlightStyle = .none
+        table.focusRingType = .none
+        table.usesAutomaticRowHeights = false
+        table.rowHeight = rowHeight
+        let column = NSTableColumn(identifier: .init("row"))
+        column.resizingMask = .autoresizingMask
+        table.addTableColumn(column)
+        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        table.delegate = context.coordinator
+        table.dataSource = context.coordinator
+        return table
+    }
+
+    func updateNSView(_ table: NSTableView, context: Context) {
+        context.coordinator.source = self
+        table.reloadData()
+    }
+
+    final class Coordinator: NSObject, NSTableViewDelegate, NSTableViewDataSource {
+        var source: ControlCenterTable
+
+        init(_ source: ControlCenterTable) {
+            self.source = source
+        }
+
+        func numberOfRows(in _: NSTableView) -> Int {
+            source.count
+        }
+
+        func tableView(_: NSTableView, shouldSelectRow _: Int) -> Bool {
+            false
+        }
+
+        func tableView(_ table: NSTableView, viewFor _: NSTableColumn?, row: Int) -> NSView? {
+            let id = NSUserInterfaceItemIdentifier("host")
+            let content = source.row(row)
+            if let host = table.makeView(withIdentifier: id, owner: self) as? ControlCenterResponsiveHostingView {
+                host.rootView = content
+                return host
+            }
+            let host = ControlCenterResponsiveHostingView(rootView: content)
+            host.sizingOptions = []
+            host.identifier = id
+            return host
+        }
     }
 }
 
@@ -118,11 +225,27 @@ struct ControlCenterListScrollView<Content: View>: View {
 struct ControlCenterScrollView<Content: View>: NSViewRepresentable {
     var drawsBackground = true
     var showsVerticalScroller = true
+    var tracksContentHeight = false
     var scrollResetKey: AnyHashable?
     @ViewBuilder let content: () -> Content
 
     func makeCoordinator() -> ControlCenterScrollCoordinator {
         ControlCenterScrollCoordinator()
+    }
+
+    private func hostedContent(_ coordinator: ControlCenterScrollCoordinator) -> AnyView {
+        let document = content().environment(\.controlCenterScrollState, coordinator.scrollState)
+        guard tracksContentHeight else { return AnyView(document) }
+        // 表格复用行时不能让 Auto Layout 反复求整页的最小尺寸和理想尺寸
+        return AnyView(
+            document
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { [weak coordinator] height in
+                    coordinator?.heightConstraint?.constant = ceil(height)
+                }
+                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+        )
     }
 
     func makeNSView(context: Context) -> ControlCenterResponsiveScrollView {
@@ -131,11 +254,14 @@ struct ControlCenterScrollView<Content: View>: NSViewRepresentable {
             showsVerticalScroller: showsVerticalScroller
         )
         let documentView = ControlCenterFlippedDocumentView()
-        let hosted = AnyView(
-            content().environment(\.controlCenterScrollState, context.coordinator.scrollState)
-        )
-        let hostingView = ControlCenterResponsiveHostingView(rootView: hosted)
+        let hostingView = ControlCenterResponsiveHostingView(rootView: hostedContent(context.coordinator))
         hostingView.translatesAutoresizingMaskIntoConstraints = false
+        if tracksContentHeight {
+            hostingView.sizingOptions = []
+            let height = hostingView.heightAnchor.constraint(equalToConstant: 1)
+            context.coordinator.heightConstraint = height
+            height.isActive = true
+        }
         documentView.translatesAutoresizingMaskIntoConstraints = false
         documentView.addSubview(hostingView)
         scrollView.documentView = documentView
@@ -162,9 +288,7 @@ struct ControlCenterScrollView<Content: View>: NSViewRepresentable {
         if scrollView.hasVerticalScroller != showsVerticalScroller {
             scrollView.hasVerticalScroller = showsVerticalScroller
         }
-        context.coordinator.updateContent(
-            AnyView(content().environment(\.controlCenterScrollState, context.coordinator.scrollState))
-        )
+        context.coordinator.updateContent(hostedContent(context.coordinator))
         if context.coordinator.lastResetKey != scrollResetKey {
             context.coordinator.lastResetKey = scrollResetKey
             scrollView.contentView.scroll(to: .zero)
@@ -180,6 +304,7 @@ struct ControlCenterScrollView<Content: View>: NSViewRepresentable {
 /// 独立非泛型协调器, 避免 Swift 6 WMO 下泛型嵌套类析构优化触发编译器异常
 @MainActor
 final class ControlCenterScrollCoordinator {
+    weak var heightConstraint: NSLayoutConstraint?
     let scrollState = ControlCenterScrollState()
     private weak var hostingView: ControlCenterResponsiveHostingView?
     var lastResetKey: AnyHashable?

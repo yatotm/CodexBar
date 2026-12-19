@@ -29,7 +29,7 @@ struct UsageDailyValueView: View {
     }
 
     var body: some View {
-        ControlCenterListScrollView(resetKey: filter) {
+        ControlCenterScrollView(tracksContentHeight: true, scrollResetKey: filter) {
             VStack(alignment: .leading, spacing: 16) {
                 if let error {
                     HStack(spacing: 8) {
@@ -358,23 +358,21 @@ struct UsageDailyValueView: View {
 
             Divider().opacity(0.45)
 
-            LazyVStack(spacing: 0) {
-                ForEach(displayed) { day in
-                    LedgerDayRow(
-                        day: day, peak: report.peakMidpoint, colors: report.modelColorIndex,
-                        expanded: expandedDays.contains(day.id)
-                    ) {
-                        if expandedDays.contains(day.id) {
-                            expandedDays.remove(day.id)
-                        } else {
-                            expandedDays.insert(day.id)
-                        }
+            ControlCenterRows(items: displayed, rowHeight: LedgerDayRow.headerHeight, expanded: expandedDays) { day in
+                LedgerDayRow(
+                    day: day, peak: report.peakMidpoint, colors: report.modelColorIndex,
+                    expanded: expandedDays.contains(day.id)
+                ) {
+                    if expandedDays.contains(day.id) {
+                        expandedDays.remove(day.id)
+                    } else {
+                        expandedDays.insert(day.id)
                     }
-                    .equatable()
-                    .overlay(alignment: .top) {
-                        if day.id != displayed.first?.id {
-                            Divider().opacity(0.35).padding(.horizontal, 16)
-                        }
+                }
+                .equatable()
+                .overlay(alignment: .top) {
+                    if day.id != displayed.first?.id {
+                        Divider().opacity(0.35).padding(.horizontal, 16)
                     }
                 }
             }
@@ -405,6 +403,8 @@ struct UsageDailyValueView: View {
 }
 
 private struct LedgerDayRow: View, Equatable {
+    static let headerHeight: CGFloat = 46
+
     let day: DailyValueReport.Day
     let peak: Double
     let colors: [String: Int]
@@ -486,7 +486,7 @@ private struct LedgerDayRow: View, Equatable {
                         .frame(minWidth: 136, alignment: .trailing)
                 }
                 .padding(.horizontal, 16)
-                .frame(minHeight: 46)
+                .frame(minHeight: Self.headerHeight)
                 .background(expanded ? ControlCenterPalette.pillTrack(colorScheme).opacity(0.55) : .clear)
                 .contentShape(Rectangle())
             }

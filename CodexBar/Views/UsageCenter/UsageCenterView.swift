@@ -711,7 +711,7 @@ private struct UsageOverviewCanvas: View {
     }
 
     var body: some View {
-        ControlCenterListScrollView(resetKey: canvasState.filter.sourceID) {
+        ControlCenterScrollView(tracksContentHeight: true, scrollResetKey: canvasState.filter.sourceID) {
             VStack(alignment: .leading, spacing: 16) {
                 ControlCenterFilterToolbar(
                     activeProviders: canvasState.scopeFlags.activeProviders,

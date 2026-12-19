@@ -35,7 +35,7 @@ struct UsageSourceEditor: View {
                 symbol: source.id == "local" ? "laptopcomputer" : "server.rack",
                 tint: .accentColor
             )
-            ControlCenterListScrollView {
+            ControlCenterFormScrollView(rowCount: directoryDraft.rows.count) {
                 VStack(alignment: .leading, spacing: 14) {
                     basicGroup
                     channelsGroup
@@ -54,9 +54,9 @@ struct UsageSourceEditor: View {
                 }
                 .padding(.vertical, 2)
                 .padding(.trailing, 4)
+                .disabled(isSaving)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .disabled(isSaving)
             statusMessages(validation)
             footerButtons(validation)
         }
