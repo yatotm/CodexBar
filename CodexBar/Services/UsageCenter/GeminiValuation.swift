@@ -347,6 +347,56 @@ nonisolated enum GeminiValuationCalculator {
         return UsageAnalyticsValuation.merge(clipped, acrossSources: true).first
     }
 
+    static func claudeWeeklyQuota(
+        observations: [UsageQuotaObservation], history: [UsageObservedWindow], now: Double
+    ) -> UsageQuotaObservation? {
+        let week = 604800.0
+        var fallback: UsageQuotaObservation?
+        var live: [UsageObservedWindow] = []
+        for observation in observations where observation.provider == "claude" && observation.isValid && observation.observedAt <= now {
+            guard let window = observation.windows.first(where: { $0.name == "7d" }) else { continue }
+            let at = observation.observedAt
+            guard let reset = window.resetsAt else {
+                if now - at < week && at > (fallback?.observedAt ?? 0) {
+                    fallback = observation
+                }
+                continue
+            }
+            live.append(sampleWindow(reset: reset, at: at, used: window.usedPercent))
+        }
+        let candidates = (live + history).filter {
+            $0.lastAt > 0 && $0.lastAt <= now && $0.resetsAt - $0.lastAt <= week + 60 && (0 ... 100).contains($0.lastUsed)
+        }
+        // 重绘时间可以比真实采样晚, 同一周只用推进后的读数和它自己的采样时间
+        let best = candidates.max { ($0.resetsAt, $0.lastUsed, $0.lastAt) < ($1.resetsAt, $1.lastUsed, $1.lastAt) }
+        guard let best, best.resetsAt > now else {
+            guard let fallback, fallback.observedAt >= (best?.resetsAt ?? 0) else { return nil }
+            return fallback
+        }
+        let reset = best.resetsAt
+        var point = UsageQuotaPoint(at: best.lastAt, used: best.lastUsed)
+        if let changed = history.first(where: { $0.resetsAt == reset && $0.decreased }) {
+            // 重置卡不改变周截止时间, 复用估值的跨设备清零判定
+            let sources = history.filter { $0.resetsAt == reset }
+            for source in sources where source.decreased {
+                for sample in source.observations where sample.at >= reset - week && sample.at <= now && sample.used <= 100 && sample.used > point.used {
+                    point = sample
+                }
+            }
+            let period = PeriodTotals(
+                start: reset - week, end: reset, reset: reset, sample: point,
+                unreliable: false, provisional: false, recordedThrough: point.at
+            )
+            let segments = claudeSegments(period, window: changed, sources: sources, live: live, now: now)
+            if let sample = segments.last?.sample {
+                point = sample
+            }
+        }
+        return UsageQuotaObservation(provider: "claude", observedAt: point.at, windows: [
+            .init(name: "7d", usedPercent: point.used, resetsAt: reset)
+        ])
+    }
+
     private static func claudeResets(_ points: [UsageQuotaPoint]) -> [ClosedRange<Double>] {
         var resets: [ClosedRange<Double>] = []
         var peak = UsageQuotaPoint(at: 0, used: 0)
@@ -374,21 +424,23 @@ nonisolated enum GeminiValuationCalculator {
     }
 
     private static func claudeSegments(
-        _ period: PeriodTotals, window: UsageObservedWindow, sources: [UsageObservedWindow], live: UsageObservedWindow?, now: Double
+        _ period: PeriodTotals, window: UsageObservedWindow, sources: [UsageObservedWindow], live: [UsageObservedWindow], now: Double
     ) -> [PeriodTotals] {
         guard window.decreased else { return [period] }
-        let livePoint = live.flatMap { sample in
+        let livePoints = live.compactMap { sample in
             abs(sample.resetsAt - window.resetsAt) <= 2 ? sample.observations.last : nil
-        }
+        }.sorted { ($0.at, $0.used) < ($1.at, $1.used) }
         let samples = sources.compactMap { source -> (points: [UsageQuotaPoint], resets: [ClosedRange<Double>])? in
             let delta = abs(window.resetsAt - source.resetsAt)
             guard delta <= 2 || (delta <= 60 && source.firstAt <= window.lastAt && window.firstAt <= source.lastAt) else { return nil }
-            var points = source.observations.filter {
+            let points = source.observations.filter {
                 $0.at >= period.start && $0.at < period.end && $0.at <= now && (0 ... 100).contains($0.used)
             }.sorted { ($0.at, $0.used) < ($1.at, $1.used) }
             guard let last = points.last else { return nil }
-            if last.used == 0, let livePoint, livePoint.at > last.at, livePoint.at <= now, livePoint.at < period.end {
-                points.append(livePoint)
+            if last.used == 0, !livePoints.isEmpty {
+                // 实时回执可以确认归零, 但必须通过下面的旧余额检查才能计入新一段
+                let following = livePoints.filter { $0.at > last.at && $0.at <= now && $0.at < period.end }
+                return (points, claudeResets(points + following))
             }
             return (points, claudeResets(points))
         }
@@ -438,7 +490,7 @@ nonisolated enum GeminiValuationCalculator {
             guard var peak = witnesses.compactMap({ $0.max { ($0.used, $0.at) < ($1.used, $1.at) } })
                 .max(by: { ($0.used, $0.at) < ($1.used, $1.at) }) else { return [period] }
             let closed = index < resets.count
-            if !closed, let latest = livePoint, latest.at >= peak.at, latest.at <= now, latest.at < end, latest.used >= peak.used {
+            for latest in livePoints where !closed && latest.at >= peak.at && latest.at <= now && latest.at < end && latest.used >= peak.used {
                 let oldBalance = samples.contains { $0.points.last(where: { $0.at < start })?.used == latest.used }
                 if !oldBalance || latest.used <= peak.used + 1 {
                     peak = latest
@@ -507,7 +559,7 @@ nonisolated enum GeminiValuationCalculator {
                 provisional: pending,
                 recordedThrough: sample?.at ?? start
             )
-            return isGemini ? [period] : claudeSegments(period, window: window, sources: originals, live: live, now: now)
+            return isGemini ? [period] : claudeSegments(period, window: window, sources: originals, live: live.map { [$0] } ?? [], now: now)
         }
     }
 

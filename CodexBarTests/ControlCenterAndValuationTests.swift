@@ -264,6 +264,53 @@ struct ControlCenterAndValuationTests {
         #expect(abs((cPeriod.projectedDollars ?? 0) - 25.0) < 0.01)
     }
 
+    @Test func claudeWeeklyMenuRejectsRedrawsWithoutRetimingTheAcceptedReading() throws {
+        let now = 1800000000.0
+        let reset = now + 86400
+        func reading(_ used: Double, _ at: Double, fiveHour: Bool = false) -> UsageQuotaObservation {
+            var windows = [UsageQuotaObservation.Window(name: "7d", usedPercent: used, resetsAt: reset)]
+            if fiveHour {
+                windows.append(.init(name: "5h", usedPercent: 3, resetsAt: now + 3600))
+            }
+            return .init(provider: "claude", observedAt: at, windows: windows)
+        }
+        let history = UsageObservedWindow(
+            resetsAt: reset, firstAt: now - 86400, firstUsed: 0, lastAt: now - 30, lastUsed: 99,
+            maxUsed: 99, decreased: false, observations: [.init(at: now - 86400, used: 0), .init(at: now - 30, used: 99)]
+        )
+        let stale = reading(74, now - 27)
+        let recent = reading(91, now, fiveHour: true)
+        let expected = reading(99, now - 30)
+        for readings in [[stale], [recent, stale], [stale, recent]] {
+            let selected = GeminiValuationCalculator.claudeWeeklyQuota(observations: readings, history: [history], now: now)
+            #expect(selected == expected)
+        }
+        let advanced = reading(100, now - 5)
+        let live = try #require(GeminiValuationCalculator.claudeWeeklyQuota(observations: [advanced, recent], history: [history], now: now))
+        #expect(live == advanced)
+        #expect(GeminiValuationCalculator.claudeWeeklyQuota(observations: [live, stale], history: [], now: now) == advanced)
+    }
+
+    @Test func claudeWeeklyMenuHonorsExpiryAndIgnoresUnrelatedReadings() {
+        let now = 1800000000.0
+        func quota(_ at: Double, _ used: Double, _ reset: Double?, provider: String = "claude") -> UsageQuotaObservation {
+            .init(provider: provider, observedAt: at, windows: [.init(name: "7d", usedPercent: used, resetsAt: reset)])
+        }
+        let old = quota(now - 30, 99, now - 10)
+        let current = quota(now - 5, 0, now + 604790)
+        let other = quota(now, 100, now + 604790, provider: "gemini")
+        let future = quota(now + 15, 89, now + 604790)
+        let cache = quota(now - 20, 97, nil)
+        let fresh = quota(now, 1, nil)
+        func select(_ readings: [UsageQuotaObservation]) -> UsageQuotaObservation? {
+            GeminiValuationCalculator.claudeWeeklyQuota(observations: readings, history: [], now: now)
+        }
+        #expect(select([old, cache, other, future]) == nil)
+        #expect(select([old, fresh]) == fresh)
+        #expect(select([old, current, fresh, future, other]) == current)
+        #expect(select([quota(now - 604800, 99, nil)]) == nil)
+    }
+
     @Test func claudeResetCardFreezesTheOldRowAndStartsNewUsageAtTheBoundary() throws {
         let start = 1800000000.0
         let end = start + 604800
@@ -284,6 +331,12 @@ struct ControlCenterAndValuationTests {
         let confirmed = window([(-900, 50), (-300, 50), (0, 0), (300, 1), (600, 12)], decreased: true)
         let delayed = window([(-800, 50), (30, 50), (90, 0), (330, 2), (610, 12)], decreased: true)
         let stale = window([(-500, 49), (700, 49)], decreased: false)
+        func menu(_ windows: [UsageObservedWindow], live: Double) -> Double? {
+            let observation = UsageQuotaObservation(provider: "claude", observedAt: cut + 900, windows: [.init(name: "7d", usedPercent: live, resetsAt: end)])
+            return GeminiValuationCalculator.claudeWeeklyQuota(observations: [observation], history: windows, now: cut + 1200)?.windows.first?.usedPercent
+        }
+        #expect(menu([confirmed, delayed, stale], live: 49) == 12)
+        #expect(menu([confirmed, delayed, stale], live: 17) == 17)
         let records = [-800, -1, 0, 750, 1000].map { offset in
             GeminiStepUsageRecord(
                 id: String(offset),
@@ -319,16 +372,21 @@ struct ControlCenterAndValuationTests {
 
         let twice = window([(-900, 50), (0, 0), (200, 1), (320, 17), (500, 0), (750, 1), (900, 7)], decreased: true)
         let three = periods([twice, twice], now: cut + 1200)
+        #expect(menu([twice], live: 17) == 7)
         #expect(three.map(\.usedPercent) == [7, 17, 50])
         #expect(three.map(\.earlyReset) == [false, true, true])
         #expect(Set(three.map(\.id)).count == 3)
         let partial = window([(-9500, 0), (-900, 50), (600, 17)], decreased: true)
+        #expect(menu([partial], live: 17) == 50)
         #expect(periods([partial], now: cut + 1200).map(\.unreliable) == [true])
         let rebound = window([(-900, 50), (0, 0), (20, 1), (80, 50)], decreased: true)
+        #expect(menu([rebound], live: 1) == 50)
         #expect(periods([rebound], now: cut + 1200).count == 1)
         let zero = window([(-900, 50), (0, 0), (180, 0)], decreased: true)
+        #expect(menu([zero], live: 50) == 0)
         #expect(periods([zero], now: cut + 200).map(\.usedPercent) == [0, 50])
         let justCleared = window([(-900, 50), (0, 0)], decreased: true)
+        #expect(menu([justCleared], live: 3) == 3)
         #expect(periods([justCleared], now: cut + 900, live: 3).map(\.usedPercent) == [3, 50])
     }
 
@@ -490,6 +548,9 @@ struct ControlCenterAndValuationTests {
             windows: [.init(name: "7d", usedPercent: 80, resetsAt: Double(reset))]
         )
         let result = GeminiValuationCalculator.computePeriods(provider: "claude", evidences: [evidence], liveWeeklyObservation: live, now: now) { _, _ in }
+        let menu = GeminiValuationCalculator.claudeWeeklyQuota(observations: [live], history: evidence.windows, now: now.timeIntervalSince1970)
+        #expect(menu?.windows.first?.usedPercent == 91)
+        #expect(menu?.observedAt == evidence.windows.first?.lastAt)
         #expect(result.first?.usedPercent == 91)
         #expect(result.first?.unreliable == false)
     }

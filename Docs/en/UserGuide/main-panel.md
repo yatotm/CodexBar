@@ -144,7 +144,7 @@ Back to the [User Guide](README.md)
 
 ## Fork behavior
 
-The All, Codex, and Claude tabs select the menu scope. Device details start collapsed; refresh and Usage Details remain accessible. Claude quotas use the newest available passive record across configured account-matched devices. Both providers replay quota bars when opening the menu or switching tabs. The separate Usage Center filter does not change the menu scope.
+The All, Codex, and Claude tabs select the menu scope. Device details start collapsed, with refresh and Usage Details still accessible. The menu selects Claude’s five-hour and weekly readings separately. It checks weekly usage against passive records from devices on the same account so an old session redraw cannot increase the displayed balance. A new week or a confirmed reset card starts a fresh count. Both providers replay quota bars when opening the menu or switching tabs. The separate Usage Center filter does not change the menu scope.
 
 
 ### Task tokens and detail effects

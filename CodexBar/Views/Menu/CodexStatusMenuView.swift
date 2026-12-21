@@ -207,13 +207,17 @@ private extension CodexStatusMenuView {
         }
         if usageCenterViewModel.menuScope == .claude || usageCenterViewModel.menuScope == .all,
            usageCenterViewModel.isProviderEnabledAnywhere(.claude) {
-            ClaudeMenuQuotaView(title: "Claude 额度", observation: usageCenterViewModel.latestClaudeQuota)
-                .id("claude-\(usageCenterViewModel.menuScope.rawValue)")
-                .id(menuSurfaceVisibility.presentationGeneration)
+            ClaudeMenuQuotaView(
+                title: "Claude 额度", observation: usageCenterViewModel.latestClaudeQuota,
+                weeklyObservation: usageCenterViewModel.claudeWeeklyQuota
+            )
+            .id("claude-\(usageCenterViewModel.menuScope.rawValue)")
+            .id(menuSurfaceVisibility.presentationGeneration)
         }
         if usageCenterViewModel.menuScope == .gemini || usageCenterViewModel.menuScope == .all,
            usageCenterViewModel.isProviderEnabledAnywhere(.gemini) {
-            ClaudeMenuQuotaView(title: "Gemini 额度", observation: usageCenterViewModel.latestGeminiQuota)
+            let gemini = usageCenterViewModel.latestGeminiQuota
+            ClaudeMenuQuotaView(title: "Gemini 额度", observation: gemini, weeklyObservation: gemini)
                 .id("gemini-\(usageCenterViewModel.menuScope.rawValue)")
                 .id(menuSurfaceVisibility.presentationGeneration)
         }

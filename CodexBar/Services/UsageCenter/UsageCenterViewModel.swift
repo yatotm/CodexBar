@@ -8,6 +8,7 @@ final class UsageCenterViewModel: ObservableObject {
         didSet {
             // 心跳只更新展示状态, 不触发连接和历史来源的重新协调
             guard sources.map(\.collectionConfiguration) != oldValue.map(\.collectionConfiguration) else { return }
+            updateClaudeWeeklyQuota(reset: true)
             analytics.history.setSources(effectiveSources)
             remoteActivity.setSources(sources)
             updateLocalLiveReader()
@@ -47,6 +48,7 @@ final class UsageCenterViewModel: ObservableObject {
             guard topologyMode != oldValue else { return }
             UserDefaults.standard.set(topologyMode.rawValue, forKey: "ControlCenter.topologyMode")
             filter.localOnly = (topologyMode == .localOnly)
+            updateClaudeWeeklyQuota(reset: true)
             analytics.history.setSources(effectiveSources)
             reconcileMenuScope()
             reloadDashboard()
@@ -70,7 +72,16 @@ final class UsageCenterViewModel: ObservableObject {
         }
     }
 
-    @Published private(set) var statuses: [String: UsageSourceStatus] = [:]
+    @Published private(set) var statuses: [String: UsageSourceStatus] = [:] {
+        didSet {
+            // 节点心跳不需要重新核对整周记录
+            if effectiveSources.contains(where: { UsageMenuScope.claude.includes($0) && oldValue[$0.id]?.quotas != statuses[$0.id]?.quotas }) {
+                updateClaudeWeeklyQuota()
+            }
+        }
+    }
+
+    @Published private(set) var claudeWeeklyQuota: UsageQuotaObservation?
     @Published private(set) var dashboard = UsageDashboard()
     @Published private(set) var dashboardFilter: UsageFilter?
     @Published private(set) var dailyValueRevision = 0
@@ -146,8 +157,14 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     private var hubGeminiEvidence = GeminiValuationEvidence.empty
-    private var localClaudeEvidence = GeminiValuationEvidence.empty
-    private var hubClaudeEvidence = GeminiValuationEvidence.empty
+    private var localClaudeEvidence = GeminiValuationEvidence.empty {
+        didSet { updateClaudeWeeklyQuota() }
+    }
+
+    private var hubClaudeEvidence = GeminiValuationEvidence.empty {
+        didSet { updateClaudeWeeklyQuota() }
+    }
+
     private var valuationTask: Task<Void, Never>?
     private var hubLiveRevision: Int64 = 0
     private var hubGeneration: UInt = 0
@@ -207,14 +224,6 @@ final class UsageCenterViewModel: ObservableObject {
         menuDashboards[menuScope]
     }
 
-    var latestClaudeQuota: UsageQuotaObservation? {
-        latestQuota(for: "claude", scope: .claude)
-    }
-
-    var latestGeminiQuota: UsageQuotaObservation? {
-        latestQuota(for: "gemini", scope: .gemini)
-    }
-
     private var currentLocalGeminiAccount: String? {
         guard effectiveSources.contains(where: { $0.id == "local" && UsageMenuScope.gemini.includes($0) }) else { return nil }
         return localLiveGeminiAccount ?? localGeminiEvidence.confirmedAccount
@@ -258,12 +267,12 @@ final class UsageCenterViewModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
+                hubClaudeEvidence = await store.restoreValuation("claudeValuation")
                 try await bootstrapInitialSources()
                 for source in sources {
                     statuses[source.id] = try await store.status(for: source)
                 }
                 hubGeminiEvidence = await store.restoreValuation("geminiValuation")
-                hubClaudeEvidence = await store.restoreValuation("claudeValuation")
                 recalculateGeminiValuation()
                 reloadDashboard()
                 reloadMenuDashboards()
@@ -1142,6 +1151,35 @@ final class UsageCenterViewModel: ObservableObject {
             filter.provider = ""
         }
     }
+}
+
+extension UsageCenterViewModel {
+    var latestClaudeQuota: UsageQuotaObservation? {
+        latestQuota(for: "claude", scope: .claude)
+    }
+
+    var latestGeminiQuota: UsageQuotaObservation? {
+        latestQuota(for: "gemini", scope: .gemini)
+    }
+
+    private func updateClaudeWeeklyQuota(reset: Bool = false) {
+        let enabled = effectiveSources.filter(UsageMenuScope.claude.includes)
+        var observations = enabled.flatMap { statuses[$0.id]?.quotas ?? [] }
+        // 两次周记录同步之间, 同一探针可能反复上报其他会话的旧读数
+        if !reset, let claudeWeeklyQuota {
+            observations.append(claudeWeeklyQuota)
+        }
+        var history = enabled.contains { $0.id == "local" } ? localClaudeEvidence.windows : []
+        if enabled.contains(where: { $0.transport == .probe }) {
+            history += hubClaudeEvidence.windows
+        }
+        let selected = GeminiValuationCalculator.claudeWeeklyQuota(
+            observations: observations, history: history, now: Date().timeIntervalSince1970
+        )
+        if selected != claudeWeeklyQuota {
+            claudeWeeklyQuota = selected
+        }
+    }
 
     private func latestQuota(for provider: String, scope: UsageMenuScope) -> UsageQuotaObservation? {
         var latest: UsageQuotaObservation?
@@ -1171,7 +1209,7 @@ final class UsageCenterViewModel: ObservableObject {
         return LiveValuationWindows(
             geminiAccount: gemini?.accountKey,
             gemini: gemini?.windows.first { $0.name == "7d" },
-            claude: latestClaudeQuota?.windows.first { $0.name == "7d" }
+            claude: claudeWeeklyQuota?.windows.first { $0.name == "7d" }
         )
     }
 
@@ -1186,7 +1224,7 @@ final class UsageCenterViewModel: ObservableObject {
             + (localOnly ? [] : [hubClaudeEvidence])
         let liveG = latestGeminiQuota
         let geminiAccount = currentLocalGeminiAccount ?? liveG?.accountKey ?? (localOnly ? nil : hubGeminiEvidence.confirmedAccount)
-        let liveC = latestClaudeQuota
+        let liveC = claudeWeeklyQuota
         let book = geminiPriceBook
 
         valuationTask = Task { [weak self, store] in
@@ -1208,7 +1246,9 @@ final class UsageCenterViewModel: ObservableObject {
             }
         }
     }
+}
 
+extension UsageCenterViewModel {
     private func reloadDashboard() {
         dashboardTask?.cancel()
         guard centerVisible else { return }
