@@ -129,9 +129,7 @@ struct CodexActivityCard: View {
 
     private func statusRow(_ content: ActivityCardContent) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: content.symbolName)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(content.tint)
+            CodexActivityStatusIcon(symbolName: content.symbolName, tint: content.tint, fast: content.isFastMode, size: 14)
                 .frame(width: 20)
 
             VStack(alignment: .leading, spacing: 3) {
@@ -338,7 +336,8 @@ struct CodexActivityCard: View {
             isAnonymous: task.isAnonymous,
             tokenUsage: task.tokenUsage,
             taskID: task.id,
-            help: CodexActivityTaskDetails.help(for: task, now: now, isWaiting: isWaiting)
+            help: CodexActivityTaskDetails.help(for: task, now: now, isWaiting: isWaiting),
+            isFastMode: !isWaiting && task.isFastMode
         )
     }
 
@@ -402,6 +401,37 @@ private struct ActivityCardContent: Equatable {
     var tokenUsage: CodexTokenUsage?
     var taskID: UUID?
     var help: String?
+    var isFastMode = false
+}
+
+struct CodexActivityStatusIcon: View {
+    let symbolName: String
+    let tint: Color
+    let fast: Bool
+    let size: CGFloat
+
+    private var bolt: some View {
+        Image(systemName: "bolt.fill")
+            .resizable()
+            .scaledToFit()
+            .frame(width: size * 0.65, height: size)
+    }
+
+    var body: some View {
+        if fast {
+            HStack(spacing: 0) {
+                bolt
+                bolt
+            }
+            .foregroundStyle(.orange)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: "Fast"))
+        } else {
+            Image(systemName: symbolName)
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(tint)
+        }
+    }
 }
 
 struct CodexActivityAnonymousIcon: View {

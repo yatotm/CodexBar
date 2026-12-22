@@ -1075,6 +1075,65 @@ class GeminiAndHubTests(unittest.TestCase):
         self.assertEqual(len(val_export["records"]), 1)
         self.assertEqual(val_export["records"][0]["tokens"]["input"], 12000)
 
+    def test_claude_five_hour_progress_survives_redraw_scan_and_live_merge(self):
+        now = int(time.time())
+        def capture(session, used, week, reset):
+            limits = {"five_hour": {"used_percentage": used, "resets_at": reset}}
+            if week is not None:
+                limits["seven_day"] = {"used_percentage": week, "resets_at": now + 86400}
+            collector.capture_claude(json.dumps({"session_id": session, "rate_limits": limits}), self.claude, statusline=True)
+
+        def merged(exported):
+            quota, = probe_mod.merge_quotas_with_live(exported, {"claude": self.claude}, ["claude"], collector, time.time())
+            return quota
+
+        capture("a", 16, 3, now + 3600)
+        first = merged([])
+        capture("b", 10, 2, now + 3600)
+        self.assertEqual(merged([]), first)
+        db = collector.Database(self.root / "claude-state")
+        self.addCleanup(db.connection.close)
+        collector.Collector(db, self.codex, self.claude, ["claude"]).collect()
+        self.assertEqual(db.export("", 0, 100)["quotas"], [first])
+        capture("a", 20, None, now + 3600)
+        self.assertEqual(merged([first])["windows"][0]["usedPercent"], 20)
+        capture("a", 1, 4, now + 17000)
+        self.assertEqual(merged([first])["windows"][0]["usedPercent"], 1)
+        capture("a", 0, 0, now + 17000)
+        self.assertEqual(merged([first])["windows"][0]["usedPercent"], 0)
+
+    def test_claude_effort_and_fast_are_live_only_and_clear_on_switch(self):
+        sessions = self.claude / "sessions"
+        sessions.mkdir()
+        session = "claude-mode"
+        now = time.time()
+        (sessions / f"{os.getpid()}.json").write_text(json.dumps(
+            dict(pid=os.getpid(), sessionId=session, status="busy", startedAt=now-120, statusUpdatedAt=now-45)))
+
+        def read(model, **fields):
+            payload = dict(session_id=session, model={"id": model}, **fields)
+            collector.capture_claude(json.dumps(payload), self.claude, statusline=True)
+            task, = probe_mod.read_claude_live_tasks(self.claude, collector, time.time())
+            self.assertTrue(hub_mod.valid_live_task(task))
+            self.assertEqual(task["modelName"], model)
+            self.assertEqual(task["lastProgressAt"], now-45)
+            return task
+
+        for level in ("low", "medium", "high", "xhigh", "max"):
+            task = read("claude-opus-5-6", effort={"level": level}, fast_mode=True)
+            self.assertEqual(task["effort"], level)
+            self.assertIs(task["fastMode"], True)
+        self.assertFalse(hub_mod.valid_live_task(dict(task, fastMode="true")))
+        task = read("claude-sonnet-5-6", effort={"level": "medium"}, fast_mode=False)
+        self.assertIs(task["fastMode"], False)
+        for fields in ({}, {"effort": {"level": "other"}, "fast_mode": 1}, {"effort": "high", "fast_mode": "false"}):
+            task = read("claude-sonnet-5-6", **fields)
+            self.assertNotIn("effort", task)
+            self.assertNotIn("fastMode", task)
+        for path in (self.claude / "codexbar-usage/signals").glob("*.jsonl"):
+            self.assertNotIn("fastMode", path.read_text())
+            self.assertNotIn("effort", path.read_text())
+
     def test_claude_statusline_supplies_quota_and_metadata_without_creating_a_task(self):
         session = "shell-owner"
         payload = {"session_id": session, "cwd": "/root", "model": {"id": "claude-opus-5-5"},
@@ -1195,6 +1254,14 @@ class GeminiAndHubTests(unittest.TestCase):
             row = get(84, "shell", memo)
             self.assertEqual((row["startedAt"], row["state"], row["lifecycleComplete"]), (now+80, "running", True))
         self.assertNotIn("private", json.dumps(cache))
+
+    def test_claude_schema_failure_closes_turn_without_closing_pending_tasks(self):
+        failure = {"type": "assistant", "message": {"stop_reason": "schema_enforcement_failed"}}
+        for pending, queued, agents in [({}, set(), 0), ({"worker": 100}, set(), 0), ({}, {"notice"}, 0), ({}, set(), 1)]:
+            clock = {"start": 100, "closedAt": None}
+            probe_mod.advance_claude_clock(dict(failure, pendingBackgroundAgentCount=agents), 150, clock, pending, queued)
+            probe_mod.advance_claude_clock({"type": "user", "message": {"content": "next"}}, 160, clock, pending, queued)
+            self.assertEqual(clock["start"], 100 if pending or queued or agents else 160)
 
     def test_idle_claude_worker_waits_for_all_current_shell_receipts(self):
         now = int(time.time())
@@ -1432,8 +1499,11 @@ class GeminiAndHubTests(unittest.TestCase):
         store = hub_mod.HubStore(self.root / "cw1h_hub")
         try:
             store.upsert_node({"id": "n1", "enabled": True, "enabledProviders": ["claude"], "signingKey": "1" * 64})
+            store.ingest_push({"id": "n1"}, {"records": [dict(usage2[0], speed="fast")], "quotas": [], "liveTasks": []})
             store.ingest_push({"id": "n1"}, {"records": usage2, "quotas": [], "liveTasks": []})
             pulled = store.pull("", 0, 100)
+            self.assertEqual(pulled["records"][0]["speed"], "fast")
+            self.assertFalse(hub_mod.valid_record(dict(usage2[0], speed="private")))
             self.assertEqual(pulled["records"][0]["cacheWrite1h"], 700)
             legacy_rec = dict(usage2[0])
             legacy_rec.pop("cacheWrite1h", None)

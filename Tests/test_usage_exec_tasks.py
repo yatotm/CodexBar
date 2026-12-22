@@ -310,6 +310,23 @@ class StandaloneCodexTuiTests(unittest.TestCase):
             with self.subTest(rejected=argv):
                 self.assertFalse(probe.is_standalone_tui_argv(argv))
 
+    def test_standalone_speed_is_bound_to_the_native_turn_once(self):
+        path, _, turn, _, _ = self.rollout()
+        self.sql(self.history, "ALTER TABLE thread_turns ADD COLUMN rollout_byte_offset INTEGER")
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {"type": "thread_settings_applied",
+                                    "thread_settings": {"service_tier": "priority"}}}) + "\n")
+            offset = stream.tell()
+            stream.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": turn}}) + "\n")
+        self.sql(self.history, "UPDATE thread_turns SET rollout_byte_offset=?", (offset,))
+        self.assertIsNone(probe.native_fast_mode(path, "other", offset))
+        self.assertTrue(self.read({path})[0]["fastMode"])
+        with patch.object(probe, "native_fast_mode", side_effect=AssertionError("不应逐帧读日志")):
+            self.assertTrue(self.read({path}, self.now + 2)[0]["fastMode"])
+            self.sql(self.history, "UPDATE thread_turns SET status='completed',completed_at=?", (self.now + 3,))
+            self.tracker = probe.StandaloneCodexTuiTracker()
+            self.assertEqual(self.read({path}, self.now + 4), [])
+
     def test_active_cli_vscode_and_custom_sources_emit_safe_live_tasks(self):
         sources = ("cli", "vscode", json.dumps({"custom": "chatgpt"}))
         created = [self.rollout(source=source) for source in sources]

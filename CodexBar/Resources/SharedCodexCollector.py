@@ -264,7 +264,7 @@ class RPC:
 
     def initialize(self):
         result = self.request("initialize", {"clientInfo": {"name": "codexbar_shared_collector", "version": "1.0"},
-                                             "capabilities": {"experimentalApi": False}})
+                                             "capabilities": {"experimentalApi": True}})
         agent = text(result.get("userAgent"), 1024) or ""
         match = re.match(r"[^ /]+/(\d+)\.(\d+)\.(\d+)(?:[ +.-]|$)", agent)
         if not match:
@@ -365,6 +365,7 @@ class TaskGraph:
         project = text(Path(cwd).name, 100) if isinstance(cwd, str) and len(cwd) < 16384 else None
         current = {"project": project or old.get("project", ""), "model": text(value.get("model"), 100) or old.get("model"),
                    "effort": text(value.get("reasoningEffort"), 40) or old.get("effort"),
+                   "fastMode": value.get("serviceTier") in ("fast", "priority", "ultrafast") if "serviceTier" in value else old.get("fastMode"),
                    "parent": parent or old.get("parent"), "origin": origin if source is not None else old.get("origin", origin),
                    "threadSource": text(value.get("threadSource"), 100) or old.get("threadSource"),
                    "status": self.status(value.get("status")) if "status" in value else old.get("status", {})}
@@ -507,6 +508,12 @@ class TaskGraph:
         if thread not in self.threads:
             self.metadata(dict(id=thread))
         if self.ignores(thread):
+            return
+        if method == "thread/settings/updated":
+            # 速度档位更新仅改变展示, 不推进任务时间或重置静默保护
+            settings = params.get("threadSettings")
+            if isinstance(settings, dict) and "serviceTier" in settings:
+                self.metadata(dict(id=thread, serviceTier=settings["serviceTier"]))
             return
         if method == "thread/status/changed":
             status = self.status(params.get("status"))
@@ -785,6 +792,8 @@ class TaskGraph:
                         lifecycleComplete=not unknown and not pending_children and not detached_end and all(value["verified"] for value in active),
                         lastProgressAt=max(node["started"], updated),
                         protectionIdentifier=digest("CodexBar.ActivityProtection.v1", "turn", *root))
+            if meta.get("fastMode") is not None:
+                task["fastMode"] = meta["fastMode"]
             token_values = [self.tokens.get(digest("codex", *key)) for key in members]
             complete = not pending_children and all(value and value["complete"] for value in token_values)
             if any(token_values):
@@ -1132,10 +1141,13 @@ class Observer:
         if identifier in loaded and identifier not in self.subscribed and self.graph.threads[identifier]["status"].get("type") != "notLoaded":
             # 只订阅刚确认已加载的会话, 绝不恢复历史会话或设置模型/审批策略
             subscribed_revision = self.graph.thread_revisions.get(identifier, 0)
-            joined = request("thread/resume", dict(threadId=identifier, excludeTurns=True)).get("thread")
+            response = request("thread/resume", dict(threadId=identifier, excludeTurns=True))
+            joined = response.get("thread")
             if not isinstance(joined, dict) or joined.get("id") != identifier:
                 raise CollectorError("invalid-thread")
             if self.graph.thread_revisions.get(identifier, 0) == subscribed_revision:
+                if "serviceTier" in response:
+                    joined = dict(joined, serviceTier=response["serviceTier"])
                 self.graph.metadata(joined)
             self.subscribed.add(identifier)
         page = request("thread/turns/list", dict(threadId=identifier, limit=10, itemsView="notLoaded"))

@@ -527,6 +527,32 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(records[0]["output"], 5)
         self.assertEqual(sum(records[0][k] for k in ("input", "output", "cacheRead", "cacheWrite")), 65)
 
+    def test_claude_speed_requires_request_evidence_and_survives_streaming(self):
+        def message(identity, speed, out):
+            value = claude_message(out)
+            value["fast_mode"] = True
+            value["message"].update(id=identity, model="claude-opus-5-6")
+            if speed is not None:
+                value["message"]["usage"]["speed"] = speed
+            return value
+        self.write([message("a", "fast", 1), message("a", None, 23), message("b", "standard", 15),
+                    message("c", None, 17), message("d", "private", 31)], self.claude / "projects/usage.jsonl")
+        self.scan()
+        self.assertEqual({r["output"]: r.get("speed") for r in self.records()}, {23: "fast", 15: "standard", 17: None, 31: None})
+
+    def test_codex_daily_speed_follows_turn_and_explicit_request(self):
+        self.write([row("session_meta", {"id": "thread", "model": "gpt-6.2-sol"}),
+                    row("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "priority"}}),
+                    row("turn_context", {"turn_id": "first"}),
+                    codex_request("a", 10, turn_id="first"),
+                    row("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "default"}}),
+                    codex_request("b", 12, turn_id="first"),
+                    row("turn_context", {"turn_id": "second"}),
+                    codex_request("c", 14, turn_id="second"),
+                    codex_request("d", 16, turn_id="second", service_tier="fast")])
+        self.scan()
+        self.assertEqual({r["input"]: r.get("speed") for r in self.records()}, {10: "fast", 12: "fast", 14: "standard", 16: "fast"})
+
     def test_prompt_tool_and_credentials_are_not_exported(self):
         message = claude_message()
         message["message"]["content"].append({"type": "tool_use", "id": "tool1", "input": {"key": "SECRET_TOOL"}})

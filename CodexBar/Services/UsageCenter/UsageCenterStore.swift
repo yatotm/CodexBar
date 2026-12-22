@@ -115,7 +115,7 @@ actor UsageCenterStore {
             tools INTEGER NOT NULL, permissions INTEGER NOT NULL, compactions INTEGER NOT NULL,
             subagents INTEGER NOT NULL, durationMs INTEGER NOT NULL,
             cacheWrite1h INTEGER NOT NULL DEFAULT 0, cacheWrite1hKnown INTEGER NOT NULL DEFAULT 0,
-            requestInputTokens INTEGER, subscriptionEligible INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(source, id));
+            requestInputTokens INTEGER, subscriptionEligible INTEGER NOT NULL DEFAULT 1, speed TEXT, PRIMARY KEY(source, id));
         CREATE INDEX IF NOT EXISTS usage_day ON records(day);
         CREATE INDEX IF NOT EXISTS usage_identity ON records(id);
         """
@@ -193,6 +193,10 @@ actor UsageCenterStore {
         if !columns.contains("requestInputTokens"),
            sqlite3_exec(connection, "ALTER TABLE records ADD COLUMN requestInputTokens INTEGER", nil, nil, nil) != SQLITE_OK {
             let verify = try statement("SELECT requestInputTokens FROM records LIMIT 0")
+            sqlite3_finalize(verify)
+        }
+        if !columns.contains("speed"), sqlite3_exec(connection, "ALTER TABLE records ADD COLUMN speed TEXT", nil, nil, nil) != SQLITE_OK {
+            let verify = try statement("SELECT speed FROM records LIMIT 0")
             sqlite3_finalize(verify)
         }
     }
@@ -333,12 +337,13 @@ actor UsageCenterStore {
         INSERT OR REPLACE INTO records(
             source,id,provider,auth,day,session,model,project,kind,state,observed,
             input,output,cacheRead,cacheWrite,reasoning,turns,tools,permissions,compactions,subagents,durationMs,
-            cacheWrite1h,cacheWrite1hKnown,requestInputTokens,subscriptionEligible
+            cacheWrite1h,cacheWrite1hKnown,requestInputTokens,subscriptionEligible,speed
         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
             COALESCE(?,(SELECT cacheWrite1h FROM records WHERE source=? AND id=?),0),
             CASE WHEN ? IS NOT NULL THEN 1 ELSE COALESCE((SELECT cacheWrite1hKnown FROM records WHERE source=? AND id=?),0) END,
             COALESCE(?,(SELECT CASE WHEN input=? THEN requestInputTokens END FROM records WHERE source=? AND id=?)),
-            COALESCE(?,(SELECT subscriptionEligible FROM records WHERE source=? AND id=?),1))
+            COALESCE(?,(SELECT subscriptionEligible FROM records WHERE source=? AND id=?),1),
+            COALESCE(?,(SELECT speed FROM records WHERE source=? AND id=?)))
         """, [
             .text(sourceID), .text(record.id), .text(record.provider), .text(record.auth), .text(record.day),
             .text(record.session), .text(record.model), .text(record.project), .text(record.kind), .text(record.state),
@@ -348,7 +353,8 @@ actor UsageCenterStore {
             cw1hParam, .text(sourceID), .text(record.id),
             cw1hParam, .text(sourceID), .text(record.id),
             reqInParam, .integer(record.input), .text(sourceID), .text(record.id),
-            record.subscriptionEligible.map { .integer($0 ? 1 : 0) } ?? .null, .text(sourceID), .text(record.id)
+            record.subscriptionEligible.map { .integer($0 ? 1 : 0) } ?? .null, .text(sourceID), .text(record.id),
+            record.speed.map(UsageSQLValue.text) ?? .null, .text(sourceID), .text(record.id)
         ])
     }
 
@@ -454,17 +460,17 @@ actor UsageCenterStore {
     func forEachClaudeUsageRecord(since start: Double, localOnly: Bool, visit: (GeminiStepUsageRecord) -> Void) throws {
         // +id 保持原先的累计顺序, 不让 SQLite 为排序改走全库的 ID 索引
         let rank = """
-        ROW_NUMBER() OVER(PARTITION BY r.id ORDER BY (r.input+r.output+r.cacheRead+r.cacheWrite) DESC,r.cacheWrite1h DESC,r.observed DESC,r.source)
+        ROW_NUMBER() OVER(PARTITION BY r.id ORDER BY (r.input+r.output+r.cacheRead+r.cacheWrite) DESC,r.cacheWrite1h DESC,(r.speed IS NOT NULL) DESC,r.observed DESC,r.source)
         """
         let duplicate = try needsRanking(UsageFilter(localOnly: localOnly))
         let sql = """
         WITH ranked AS (
-            SELECT r.id,r.observed,r.model,r.input,r.cacheRead,r.cacheWrite,r.output,r.cacheWrite1h,\(duplicate ? rank : "1") AS pos
+            SELECT r.id,r.observed,r.model,r.input,r.cacheRead,r.cacheWrite,r.output,r.cacheWrite1h,r.speed,\(duplicate ? rank : "1") AS pos
             FROM records r JOIN sources s ON s.id=r.source
             WHERE s.enabled=1 AND s.claude=1 AND (?=0 OR s.id='local') AND r.provider='claude'
             AND r.kind='usage' AND r.auth!='api' AND r.subscriptionEligible=1 AND r.observed>=?
         )
-        SELECT id,observed,model,input,cacheRead,cacheWrite,output,cacheWrite1h FROM ranked WHERE pos=1 ORDER BY +id
+        SELECT id,observed,model,input,cacheRead,cacheWrite,output,cacheWrite1h,speed FROM ranked WHERE pos=1 ORDER BY +id
         """
         let query = try statement(sql, values: [.integer(localOnly ? 1 : 0), .real(start)])
         defer { sqlite3_finalize(query) }
@@ -476,7 +482,8 @@ actor UsageCenterStore {
                     input: sqlite3_column_int64(query, 3), cached: sqlite3_column_int64(query, 4),
                     cacheWrite: sqlite3_column_int64(query, 5), cacheWrite1h: cw1h > 0 ? cw1h : nil,
                     output: sqlite3_column_int64(query, 6)
-                )
+                ),
+                speed: sqlite3_column_type(query, 8) == SQLITE_NULL ? nil : string(query, 8)
             ))
         }
     }
@@ -710,7 +717,8 @@ actor UsageCenterStore {
         MAX(CASE WHEN auth='oauth' THEN 2 WHEN sourceAuth='oauth' THEN 1 ELSE 0 END) OVER evidence AS oauthEvidence,
         MAX(CASE WHEN auth='api' THEN 2 WHEN sourceAuth='api' THEN 1 ELSE 0 END) OVER evidence AS apiEvidence
         FROM available
-        WINDOW byRequest AS (PARTITION BY id ORDER BY (\(Self.tokenCountSQL)) DESC,(cacheRead+cacheWrite) DESC,cacheWrite1hKnown DESC,cacheWrite1h DESC,(requestInputTokens IS NOT NULL) DESC,observed DESC,(auth!='unknown') DESC,source),
+        WINDOW byRequest AS (PARTITION BY id ORDER BY (\(Self.tokenCountSQL)) DESC,(cacheRead+cacheWrite) DESC,cacheWrite1hKnown DESC,cacheWrite1h DESC,
+            (requestInputTokens IS NOT NULL) DESC,(speed IS NOT NULL) DESC,observed DESC,(auth!='unknown') DESC,source),
         evidence AS (byRequest ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)),
         attributed AS (SELECT *,CASE WHEN oauthEvidence>apiEvidence THEN 'oauth' WHEN apiEvidence>oauthEvidence THEN 'api' ELSE 'unknown' END AS authGroup
         FROM ranked WHERE position=1),
@@ -757,7 +765,7 @@ actor UsageCenterStore {
         // 按原有 ID 顺序累加金额, 只对日期范围内的记录排序
         let selection = try recordSelection(filter: filter, onlyUsage: true, deduplicate: needsRanking(filter))
         let sql = selection.sql + """
-         SELECT day,provider,model,authGroup,observed,input,cacheRead,cacheWrite,cacheWrite1h,output,cacheWrite1hKnown,requestInputTokens FROM chosen ORDER BY +id
+         SELECT day,provider,model,authGroup,observed,input,cacheRead,cacheWrite,cacheWrite1h,output,cacheWrite1hKnown,requestInputTokens,speed FROM chosen ORDER BY +id
         """
         let query = try statement(sql, values: selection.values)
         defer { sqlite3_finalize(query) }
@@ -773,7 +781,8 @@ actor UsageCenterStore {
             )
             valuation.add(
                 day: string(query, 0), provider: string(query, 1), model: string(query, 2), auth: string(query, 3),
-                at: sqlite3_column_double(query, 4), tokens: tokens, requestInputTokens: requestInputTokens
+                at: sqlite3_column_double(query, 4), tokens: tokens, requestInputTokens: requestInputTokens,
+                speed: sqlite3_column_type(query, 12) == SQLITE_NULL ? nil : string(query, 12)
             )
         }
         try Task.checkCancellation()

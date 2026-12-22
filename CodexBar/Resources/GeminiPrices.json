@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "asOf": "2026-11-25",
+  "asOf": "2026-12-21",
   "geminiApiSource": "https://ai.google.dev/gemini-api/docs/pricing",
   "claudeApiSource": "https://docs.anthropic.com/en/docs/about-claude/pricing",
   "rates": [
@@ -83,6 +83,18 @@
       "longOutput": 18.0
     },
     {
+      "id": "claude-mythos-5.2",
+      "provider": "claude",
+      "match": ["fable-5-2", "fable-5.2", "mythos-5-2", "mythos-5.2"],
+      "input": 8.0,
+      "cachedInput": 0.2,
+      "cacheWrite": 10.0,
+      "cacheWrite1h": 16.0,
+      "output": 40.0,
+      "fastMultiplier": 2.0,
+      "longThreshold": null
+    },
+    {
       "id": "claude-mythos-5.1",
       "provider": "claude",
       "match": ["fable-5-1", "fable-5.1", "mythos-5-1", "mythos-5.1"],
@@ -105,6 +117,18 @@
       "longThreshold": null
     },
     {
+      "id": "claude-opus-5.6",
+      "provider": "claude",
+      "match": ["opus-5-6", "opus-5.6"],
+      "input": 4.0,
+      "cachedInput": 0.2,
+      "cacheWrite": 5.0,
+      "cacheWrite1h": 8.0,
+      "output": 20.0,
+      "fastMultiplier": 2.0,
+      "longThreshold": null
+    },
+    {
       "id": "claude-opus-5.5",
       "provider": "claude",
       "match": ["opus-5-5", "opus-5.5"],
@@ -113,6 +137,7 @@
       "cacheWrite": 5.0,
       "cacheWrite1h": 8.0,
       "output": 20.0,
+      "fastMultiplier": 2.0,
       "longThreshold": null
     },
     {
@@ -124,6 +149,7 @@
       "cacheWrite": 6.25,
       "cacheWrite1h": 10.0,
       "output": 25.0,
+      "fastMultiplier": 2.0,
       "longThreshold": null
     },
     {
@@ -152,6 +178,17 @@
       "longCacheWrite": 12.5,
       "longCacheWrite1h": 20.0,
       "longOutput": 37.5
+    },
+    {
+      "id": "claude-sonnet-5.6",
+      "provider": "claude",
+      "match": ["sonnet-5-6", "sonnet-5.6"],
+      "input": 2.0,
+      "cachedInput": 0.1,
+      "cacheWrite": 2.5,
+      "cacheWrite1h": 4.0,
+      "output": 10.0,
+      "longThreshold": null
     },
     {
       "id": "claude-sonnet-5.5",

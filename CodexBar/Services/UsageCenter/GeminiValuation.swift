@@ -41,8 +41,18 @@ nonisolated struct GeminiPriceBook: Decodable {
         var longCacheWrite1h: Double?
         let longOutput: Double?
         let promo: Promotion?
+        var fastMultiplier: Double?
 
-        func unitRates(at timestamp: Double, promptTokens: Int64) -> UnitRates {
+        func unitRates(at timestamp: Double, promptTokens: Int64, speed: String? = nil) -> UnitRates {
+            let base = standardRates(at: timestamp, promptTokens: promptTokens)
+            guard speed == "fast", let factor = fastMultiplier else { return base }
+            return UnitRates(
+                inRate: base.inRate * factor, crRate: base.crRate * factor,
+                cwRate: base.cwRate * factor, cw1hRate: base.cw1hRate * factor, outRate: base.outRate * factor
+            )
+        }
+
+        private func standardRates(at timestamp: Double, promptTokens: Int64) -> UnitRates {
             if let promo, timestamp < promo.endExclusive {
                 return UnitRates(
                     inRate: promo.input,
@@ -80,7 +90,7 @@ nonisolated struct GeminiPriceBook: Decodable {
 
     static let fallback = GeminiPriceBook(
         schema: 1,
-        asOf: "2026-11-26",
+        asOf: "2026-12-21",
         geminiApiSource: "https://ai.google.dev/gemini-api/docs/pricing",
         claudeApiSource: "https://docs.anthropic.com/en/docs/about-claude/pricing",
         rates: [
@@ -107,19 +117,29 @@ nonisolated struct GeminiPriceBook: Decodable {
                 promo: Promotion(endExclusive: 1798761600, input: 0.75, cachedInput: 0.075, cacheWrite: 0.75, output: 3.75)
             ),
             Rate(
+                id: "claude-mythos-5.2", provider: "claude", match: ["fable-5-2", "fable-5.2", "mythos-5-2", "mythos-5.2"],
+                input: 8.0, cachedInput: 0.2, cacheWrite: 10.0, cacheWrite1h: 16.0, output: 40.0,
+                longThreshold: nil, longInput: nil, longCachedInput: nil, longCacheWrite: nil, longOutput: nil, promo: nil, fastMultiplier: 2.0
+            ),
+            Rate(
                 id: "claude-mythos-5", provider: "claude", match: ["fable", "mythos"],
                 input: 8.0, cachedInput: 0.2, cacheWrite: 10.0, cacheWrite1h: 16.0, output: 40.0,
                 longThreshold: nil, longInput: nil, longCachedInput: nil, longCacheWrite: nil, longOutput: nil, promo: nil
             ),
             Rate(
+                id: "claude-opus-5.6", provider: "claude", match: ["opus-5-6", "opus-5.6"],
+                input: 4.0, cachedInput: 0.2, cacheWrite: 5.0, cacheWrite1h: 8.0, output: 20.0,
+                longThreshold: nil, longInput: nil, longCachedInput: nil, longCacheWrite: nil, longOutput: nil, promo: nil, fastMultiplier: 2.0
+            ),
+            Rate(
                 id: "claude-opus-5.5", provider: "claude", match: ["opus-5-5", "opus-5.5"],
                 input: 4.0, cachedInput: 0.2, cacheWrite: 5.0, cacheWrite1h: 8.0, output: 20.0,
-                longThreshold: nil, longInput: nil, longCachedInput: nil, longCacheWrite: nil, longOutput: nil, promo: nil
+                longThreshold: nil, longInput: nil, longCachedInput: nil, longCacheWrite: nil, longOutput: nil, promo: nil, fastMultiplier: 2.0
             ),
             Rate(
                 id: "claude-opus-5", provider: "claude", match: ["opus-5", "opus 5"],
                 input: 5.0, cachedInput: 0.5, cacheWrite: 6.25, cacheWrite1h: 10.0, output: 25.0,
-                longThreshold: nil, longInput: nil, longCachedInput: nil, longCacheWrite: nil, longOutput: nil, promo: nil
+                longThreshold: nil, longInput: nil, longCachedInput: nil, longCacheWrite: nil, longOutput: nil, promo: nil, fastMultiplier: 2.0
             ),
             Rate(
                 id: "claude-opus-legacy", provider: "claude", match: ["opus"],
@@ -127,7 +147,12 @@ nonisolated struct GeminiPriceBook: Decodable {
                 longThreshold: 200000, longInput: 10.0, longCachedInput: 1.0, longCacheWrite: 12.5, longCacheWrite1h: 20.0, longOutput: 37.5, promo: nil
             ),
             Rate(
-                id: "claude-sonnet-5.5", provider: "claude", match: ["sonnet-5", "sonnet 5"],
+                id: "claude-sonnet-5.6", provider: "claude", match: ["sonnet-5-6", "sonnet-5.6"],
+                input: 2.0, cachedInput: 0.1, cacheWrite: 2.5, cacheWrite1h: 4.0, output: 10.0,
+                longThreshold: nil, longInput: nil, longCachedInput: nil, longCacheWrite: nil, longOutput: nil, promo: nil
+            ),
+            Rate(
+                id: "claude-sonnet-5.5", provider: "claude", match: ["sonnet-5-5", "sonnet-5.5", "sonnet-5", "sonnet 5"],
                 input: 2.0, cachedInput: 0.1, cacheWrite: 2.5, cacheWrite1h: 4.0, output: 10.0,
                 longThreshold: nil, longInput: nil, longCachedInput: nil, longCacheWrite: nil, longOutput: nil, promo: nil
             ),
@@ -157,6 +182,11 @@ nonisolated struct GeminiPriceBook: Decodable {
     func knownRate(for model: String, provider: String = "gemini") -> Rate? {
         let lower = model.lowercased()
         let candidates = rates.filter { $0.provider == nil || $0.provider == provider }
+        // 新的次版本不能仅凭系列前缀套用旧单价
+        if provider == "claude", let range = lower.range(of: #"\b(opus|sonnet)[- ]([5-9]|[1-9]\d+)\b([.-]\d{1,3}\b)?"#, options: .regularExpression) {
+            let version = lower[range].replacingOccurrences(of: " ", with: "-")
+            return candidates.first { $0.match.contains(version) }
+        }
         return candidates.first { candidate in candidate.match.contains { lower.contains($0) } }
     }
 
@@ -199,6 +229,7 @@ nonisolated struct GeminiModelPeriodBreakdown: Identifiable, Equatable {
     let model: String
     var tokens: GeminiStepTokens
     var dollars: Double
+    var hasFastUsage = false
 
     var id: String {
         model
@@ -671,7 +702,7 @@ nonisolated enum GeminiValuationCalculator {
         var unknownModels: Set<String> = []
 
         mutating func add(_ record: GeminiStepUsageRecord, rate: GeminiPriceBook.Rate, unknownModel: Bool) {
-            let unit = rate.unitRates(at: record.at, promptTokens: record.tokens.promptTotal)
+            let unit = rate.unitRates(at: record.at, promptTokens: record.tokens.promptTotal, speed: record.speed)
             let cost = unit.dollars(for: record.tokens)
             tokens += record.tokens
             dollars += cost
@@ -684,6 +715,9 @@ nonisolated enum GeminiValuationCalculator {
             var model = models[record.model] ?? GeminiModelPeriodBreakdown(model: record.model, tokens: .zero, dollars: 0)
             model.tokens += record.tokens
             model.dollars += cost
+            if record.speed == "fast", rate.fastMultiplier != nil {
+                model.hasFastUsage = true
+            }
             models[record.model] = model
             if unknownModel {
                 unknownModels.insert(record.model)

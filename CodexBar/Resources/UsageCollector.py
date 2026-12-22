@@ -154,6 +154,23 @@ def claude_quota_priority(quota, now):
     return complete, reset if complete else 0, weekly_reset if complete else 0, evidence, observed
 
 
+def prefer_quota(incoming, previous, now):
+    current = claude_quota_priority(incoming, now)
+    prior = claude_quota_priority(previous, now)
+    if incoming.get("provider") != "claude" or not current[0] or current[:2] != prior[:2]:
+        return current >= prior
+    new = {w.get("name"): w.get("usedPercent") for w in incoming["windows"]}
+    old = {w.get("name"): w.get("usedPercent") for w in previous["windows"]}
+    if any(type(w.get("5h")) not in (int, float) or not 0 <= w["5h"] <= 100 for w in (new, old)):
+        return current >= prior
+    # 清零不会移动截止时间, 让 Mac 使用原始周记录确认是否用卡
+    if current[2] == prior[2] and current[2] > now and (new["5h"] == new.get("7d") == 0 or old["5h"] == old.get("7d") == 0):
+        return incoming["observedAt"] >= previous["observedAt"]
+    if new["5h"] != old["5h"]:
+        return new["5h"] > old["5h"]
+    return current >= prior
+
+
 def state_directory():
     root = pathlib.Path(os.environ.get("XDG_STATE_HOME", str(pathlib.Path.home() / ".local/state")))
     return root / "codexbar-usage"
@@ -504,12 +521,22 @@ def apply_codex_settings(scope, settings, include_account):
         scope.pop("auth", None)
         scope.pop("account", None)
         scope.pop("pending", None)
+        scope.pop("speed", None)
     if "auth_mode" in settings:
         mode = codex_login_mode(settings["auth_mode"])
         if mode != scope.get("auth"):
             scope.pop("pending", None)
             scope.pop("account", None)
+            scope.pop("speed", None)
             scope["auth"] = mode
+    if "service_tier" in settings:
+        tier = settings["service_tier"]
+        if tier in ("fast", "priority", "ultrafast"):
+            scope["speed"] = "fast" if tier == "priority" else tier
+        elif tier in (None, "default", "standard"):
+            scope["speed"] = "standard"
+        else:
+            scope.pop("speed", None)
     if include_account:
         account = settings.get("account_id")
         if isinstance(account, str) and account:
@@ -680,6 +707,8 @@ class Database:
             # 同一目录的流式响应可能多次落盘, 各计数只保留最大值
             for key in COUNTERS:
                 record[key] = max(record[key], previous.get(key, 0))
+            if "speed" in previous and "speed" not in record:
+                record["speed"] = previous["speed"]
             has_cw1h = "cacheWrite1h" in record or "cacheWrite1h" in previous
             if record["cacheWrite"] > 0 and has_cw1h:
                 record["cacheWrite1h"] = min(max(record.get("cacheWrite1h", 0), previous.get("cacheWrite1h", 0)), record["cacheWrite"])
@@ -824,7 +853,7 @@ class Collector:
         if provider in ("claude", "gemini"):
             # 有效的 5h 完整快照优先, 用量与时间始终保留在同一份观察中
             now = time.time()
-            replace = claude_quota_priority(observation, now) >= claude_quota_priority(previous, now)
+            replace = prefer_quota(observation, previous, now)
         else:
             replace = observed_at >= previous.get("observedAt", 0)
         if replace:
@@ -854,7 +883,7 @@ class Collector:
         auth = actual.get("auth", "unknown")
         fallback = auth == "unknown" and bool(state.get("apiHome"))
         return {"provider": "codex", "session": state["session"], "project": state.get("project", "未知"),
-                "model": actual.get("model", "未知"), "auth": "api" if fallback else auth, "apiFallback": fallback,
+                "model": actual.get("model", "未知"), "auth": "api" if fallback else auth, "apiFallback": fallback, "speed": actual.get("speed"),
                 "pending": scope.setdefault("pending", []) if not fallback and auth == "unknown" and actual.get("origin") == "openai" else None}
 
     def codex(self, row, state, date):
@@ -925,6 +954,8 @@ class Collector:
     def emit_codex_usage(self, state, identity, usage, date, single_request=False):
         supplied = number(usage.get("input_tokens"))
         extra = {"requestInputTokens": supplied} if single_request else {}
+        if single_request and state.get("speed"):
+            extra["speed"] = state["speed"]
         self.emit(state, "usage", identity, date, input=supplied,
                   output=number(usage.get("output_tokens")), cacheRead=number(usage.get("cached_input_tokens")),
                   cacheWrite=number(usage.get("cache_write_input_tokens")), reasoning=number(usage.get("reasoning_output_tokens")),
@@ -956,6 +987,8 @@ class Collector:
                 )
                 cw_1h = number(cache_detail.get("ephemeral_1h_input_tokens")) if has_detail else 0
                 extra = {"cacheWrite1h": min(cw_1h, cw_total)} if cw_total > 0 and has_detail else {}
+                if usage.get("speed") in ("fast", "standard"):
+                    extra["speed"] = usage["speed"]
                 self.emit(state, "usage", message["id"], date,
                           input=number(usage.get("input_tokens")), output=number(usage.get("output_tokens")),
                           cacheRead=number(usage.get("cache_read_input_tokens")), cacheWrite=cw_total, **extra)
@@ -2352,7 +2385,7 @@ def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, a
         chosen_quota = existing_quota
         quota_accepted = bool(latest_quota)
         if latest_quota:
-            if not existing_quota or claude_quota_priority(latest_quota, now_ts) >= claude_quota_priority(existing_quota, now_ts):
+            if not existing_quota or prefer_quota(latest_quota, existing_quota, now_ts):
                 chosen_quota = latest_quota
             elif claude_quota_priority(existing_quota, now_ts)[0] and not claude_quota_priority(latest_quota, now_ts)[0]:
                 # 同一账号已有未过期 5h 完整快照时, 缺失 5h 的临时兜底快照不覆盖指纹或写入信号
@@ -2456,18 +2489,21 @@ def capture_claude(raw, claude_home, statusline=False):
                     "output_tokens": out_t,
                     "total_tokens": total_in + out_t
                 }
+        entry = {
+            "id": session_hash, "provider": "claude", "state": "running",
+            "project": project_name or "未知", "modelName": model_name or None,
+            "updatedAt": now_ts, "tokenUsage": token_usage,
+            "quotaFingerprint": encode(rate_limits) if rate_limits else ""
+        }
+        effort = payload.get("effort")
+        level = effort.get("level") if isinstance(effort, dict) else None
+        if level in ("low", "medium", "high", "xhigh", "max"):
+            entry["effort"] = level
+        # 会话开关只用于实时展示, 不能据此认定某次请求按加速价计费
+        if isinstance(payload.get("fast_mode"), bool):
+            entry["fastMode"] = payload["fast_mode"]
         try:
-            update_live_state_file(
-                bridge_dir,
-                session_hash,
-                {
-                    "id": session_hash, "provider": "claude", "state": "running",
-                    "project": project_name or "未知", "modelName": model_name or None,
-                    "updatedAt": now_ts, "tokenUsage": token_usage,
-                    "quotaFingerprint": encode(rate_limits) if rate_limits else ""
-                },
-                latest_quota=format_quota_windows("claude", rate_limits, now_ts)
-            )
+            update_live_state_file(bridge_dir, session_hash, entry, latest_quota=format_quota_windows("claude", rate_limits, now_ts))
         except (OSError, BlockingIOError):
             pass
     directory = bridge_dir / "signals"

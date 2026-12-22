@@ -264,6 +264,31 @@ struct ControlCenterAndValuationTests {
         #expect(abs((cPeriod.projectedDollars ?? 0) - 25.0) < 0.01)
     }
 
+    @Test func claudeFiveHourQuotaKeepsPeakUntilRolloverOrConfirmedReset() {
+        let now = 1800000000.0
+        func sample(_ at: Double, _ short: Double, _ week: Double, reset: Double? = 1800003600) -> UsageQuotaObservation {
+            .init(provider: "claude", observedAt: now + at, windows: [
+                .init(name: "5h", usedPercent: short, resetsAt: reset), .init(name: "7d", usedPercent: week, resetsAt: now + 86400)
+            ])
+        }
+        let peak = sample(-60, 16, 3)
+        let stale = sample(-30, 10, 2)
+        let zero = sample(-20, 0, 0)
+        let advanced = sample(-10, 18, 3)
+        let next = sample(-5, 1, 3, reset: now + 17000)
+        func select(_ live: [UsageQuotaObservation], _ previous: UsageQuotaObservation?, week: UsageQuotaObservation) -> UsageQuotaObservation? {
+            UsageQuotaObservation.claudeFiveHourQuota(observations: live, previous: previous, weekly: week, now: now)
+        }
+        #expect(select([peak, stale], nil, week: peak) == peak)
+        #expect(select([stale], peak, week: peak) == peak)
+        #expect(select([advanced, stale], peak, week: peak) == advanced)
+        #expect(select([next], peak, week: peak) == next)
+        #expect(select([zero], peak, week: peak) == peak)
+        #expect(select([zero], peak, week: zero) == zero)
+        #expect(select([peak, stale], zero, week: zero) == zero)
+        #expect(select([sample(1, 80, 3), sample(-1, 60, 3, reset: nil)], peak, week: peak) == peak)
+    }
+
     @Test func claudeWeeklyMenuRejectsRedrawsWithoutRetimingTheAcceptedReading() throws {
         let now = 1800000000.0
         let reset = now + 86400
@@ -895,6 +920,30 @@ struct ControlCenterAndValuationTests {
         ) { _, _ in }
         #expect(periods.first?.usedPercent == 10 && periods.first?.dollars == 6 && periods.first?.projectedDollars == 30)
         #expect(periods.first?.valuedThrough == Date(timeIntervalSince1970: t - 600))
+    }
+
+    @Test func claude56PricesCoverBothCatalogsAndFullContext() throws {
+        let bundle = Bundle(for: AppUpdater.self)
+        let url = try #require(bundle.url(forResource: "GeminiPrices", withExtension: "json"))
+        let bundled = try JSONDecoder().decode(GeminiPriceBook.self, from: Data(contentsOf: url))
+        let tokens = GeminiStepTokens(input: 100000, cached: 800000, cacheWrite: 100000, cacheWrite1h: 60000, output: 50000)
+        for book in [bundled, .fallback] {
+            for (family, factor) in [("opus", 1.0), ("sonnet", 0.5)] {
+                for model in ["claude-\(family)-5-6", "global.anthropic.claude-\(family)-5-6-v1:0", "Claude \(family) 5.6", "claude-\(family)-5.6[1m]"] {
+                    let rate = try #require(book.knownRate(for: model, provider: "claude"))
+                    #expect(rate.id == "claude-\(family)-5.6")
+                    for context: Int64 in [1, 200001, 1000000] {
+                        let unit = rate.unitRates(at: 1797934800, promptTokens: context)
+                        #expect([unit.inRate, unit.crRate, unit.cwRate, unit.cw1hRate, unit.outRate] == [4, 0.2, 5, 8, 20].map { $0 * factor })
+                        #expect(abs(unit.dollars(for: tokens) - 2.24 * factor) < 0.000001)
+                    }
+                }
+                #expect(book.knownRate(for: "claude-\(family)-5-7", provider: "claude") == nil)
+                #expect(book.knownRate(for: "claude-\(family)-5-60", provider: "claude") == nil)
+            }
+            #expect(book.knownRate(for: "claude-opus-5-5", provider: "claude")?.id == "claude-opus-5.5")
+            #expect(book.knownRate(for: "claude-opus-5", provider: "claude")?.input == 5)
+        }
     }
 
     @Test

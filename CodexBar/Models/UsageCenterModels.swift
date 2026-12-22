@@ -381,6 +381,7 @@ nonisolated struct UsageRecord: Codable {
     var nodeId: String?
     var subscriptionEligible: Bool?
     var requestInputTokens: Int64?
+    var speed: String?
 
     var isValid: Bool {
         let counters = [input, output, cacheRead, cacheWrite, reasoning, turns, tools, permissions, compactions, subagents, durationMs]
@@ -393,6 +394,7 @@ nonisolated struct UsageRecord: Codable {
             && model.count <= 120 && project.count <= 120 && kind.count <= 30 && state.count <= 30
             && observedAt.isFinite && observedAt > 0 && observedAt < Date().timeIntervalSince1970 + 86400
             && counters.allSatisfy { $0 >= 0 && $0 <= 1000000000000 }
+            && (speed.map { kind == "usage" && ["standard", "fast", "ultrafast"].contains($0) } ?? true)
             && validCacheWrite1h
             && validRequestInput
     }
@@ -459,6 +461,34 @@ nonisolated struct UsageQuotaObservation: Codable, Identifiable, Equatable {
             }
         }
         return observedAt > other.observedAt
+    }
+
+    static func claudeFiveHourQuota(
+        observations: [Self], previous: Self?, weekly: Self?, now: Double
+    ) -> Self? {
+        let week = weekly?.windows.first { $0.name == "7d" }
+        var best: Self?
+        for sample in observations + (previous.map { [$0] } ?? []) where sample.provider == "claude" && sample.isValid && sample.observedAt <= now {
+            guard let window = sample.windows.first(where: { $0.name == "5h" }) else { continue }
+            if let reset = window.resetsAt, reset > now, reset - sample.observedAt > 5 * 3600 + 60 {
+                continue
+            }
+            // 同周已确认清零后, 旧段的 5h 峰值也随之失效
+            if let week, let reset = week.resetsAt, let paired = sample.windows.first(where: { $0.name == "7d" }),
+               paired.resetsAt == reset, paired.usedPercent > week.usedPercent {
+                continue
+            }
+            if let best {
+                if sample.hasCurrentFiveHourReset(at: now), best.hasCurrentFiveHourReset(at: now),
+                   let prior = best.windows.first(where: { $0.name == "5h" }), window.resetsAt == prior.resetsAt {
+                    guard (window.usedPercent, sample.observedAt) > (prior.usedPercent, best.observedAt) else { continue }
+                } else if !sample.isPreferred(over: best, at: now) {
+                    continue
+                }
+            }
+            best = sample
+        }
+        return best
     }
 
     private func hasCurrentFiveHourReset(at now: Double) -> Bool {

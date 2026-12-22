@@ -284,13 +284,13 @@ private struct ProviderPeriodDetails: View {
                     metricCell("缓存读取", tokensText(row.tokens.cached))
                     metricCell("缓存写入", tokensText(row.tokens.cw))
                 }
-                unitPriceCaption(for: row.model)
+                unitPriceCaption(for: row)
             }
         }
     }
 
-    private func unitPriceCaption(for modelName: String) -> some View {
-        let rate = priceBook.rate(for: modelName, provider: provider)
+    private func unitPriceCaption(for row: GeminiModelPeriodBreakdown) -> some View {
+        let rate = priceBook.rate(for: row.model, provider: provider)
         let startTs = period.start.timeIntervalSince1970
         let refTs = period.recordedThrough.timeIntervalSince1970
         if let promo = rate.promo, startTs < promo.endExclusive, refTs >= promo.endExclusive {
@@ -303,11 +303,12 @@ private struct ProviderPeriodDetails: View {
             .foregroundStyle(.tertiary)
         }
         let unit = rate.unitRates(at: refTs, promptTokens: 0)
+        let fast = row.hasFastUsage ? rate.fastMultiplier.map { " · Fast 请求 ×\($0.formatted())" } ?? "" : ""
         let writeText = unit.cw1hRate != unit.cwRate
             ? "缓存写入(5m/1h) \(currency(unit.cwRate))/\(currency(unit.cw1hRate))"
             : "缓存写入 \(currency(unit.cwRate))"
         return Text(
-            "API 单价 / 百万 Token · 输入 \(currency(unit.inRate)) · 缓存读取 \(currency(unit.crRate)) · \(writeText) · 输出 \(currency(unit.outRate))"
+            "API 单价 / 百万 Token · 输入 \(currency(unit.inRate)) · 缓存读取 \(currency(unit.crRate)) · \(writeText) · 输出 \(currency(unit.outRate))\(fast)"
         )
         .font(.system(size: 11))
         .foregroundStyle(.tertiary)

@@ -4,6 +4,44 @@ import SwiftUI
 import Testing
 
 struct UsageDailyValueTests {
+    @Test func mixedFastAndStandardRequestsKeepTheirOwnPricesInBothViews() async throws {
+        let directory = try TestDirectory()
+        defer { try? directory.remove() }
+        let store = UsageCenterStore(directory: directory.url)
+        let now = Date()
+        let at = now.timeIntervalSince1970
+        let node = UsageSource(id: "probe", name: "Probe", transport: .probe, includesClaude: true)
+        try await store.save(node)
+        func opus(_ id: String, speed: String?) -> UsageRecord {
+            var record = evidenceRecord(
+                id, provider: "claude", auth: "oauth", model: "claude-opus-5-6",
+                input: 100000, output: 50000, cacheRead: 800000, cacheWrite: 100000, cacheWrite1h: 60000, now: now
+            )
+            record.speed = speed
+            return record
+        }
+        var codex = evidenceRecord("c", provider: "codex", auth: "oauth", model: "gpt-6.2-sol", input: 100000, now: now)
+        codex.speed = "fast"
+        let rows = [opus("a", speed: "fast"), opus("b", speed: "standard"), opus("d", speed: nil), codex]
+        try await store.apply(makeEvidenceEnvelope(rows, now: now), source: node)
+        var legacy = opus("a", speed: nil)
+        legacy.nodeId = node.id
+        try await store.applyHubBatch(epoch: UUID().uuidString, cursor: 1, reset: false, generatedAt: at, nodes: [node], nodeStatuses: [:], records: [legacy])
+        let daily = try await store.dailyValues(filter: .init())
+        let items = try #require(daily.first?.rows)
+        let claude = try #require(items.first { $0.provider == "claude" }?.dollars)
+        #expect(abs(claude.lowerBound - 8.96) < 1e-8 && claude.upperBound == claude.lowerBound)
+        let accelerated = try #require(items.first { $0.provider == "codex" }?.dollars)
+        #expect(abs(accelerated.lowerBound - 0.4) < 1e-8)
+        let weekly = UsageQuotaObservation(provider: "claude", observedAt: at, windows: [.init(name: "7d", usedPercent: 50, resetsAt: at + 86400)])
+        let periods = try await store.claudeValuationPeriods(evidences: [], weekly: weekly, localOnly: false, prices: .fallback, now: now)
+        let period = try #require(periods.first)
+        #expect(period.models.first?.hasFastUsage == true)
+        #expect(abs(period.dollars - 8.96) < 1e-8)
+        #expect(abs((period.projectedDollars ?? 0) - 17.92) < 1e-8)
+        #expect(!opus("x", speed: "custom").isValid)
+    }
+
     @Test func dailyValuesKeepTheLargestCopyAndResolveLoginAcrossSources() async throws {
         let directory = try TestDirectory()
         defer { try? directory.remove() }

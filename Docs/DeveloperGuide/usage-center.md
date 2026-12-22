@@ -148,7 +148,11 @@ Apple 对弹窗尺寸动画的说明见 [NSPopover.contentSize](https://develope
 
 Claude Code 从 `2.1.251` 起通过原生状态栏的 `rate_limits.five_hour` 和 `seven_day` 提供用量与各自的 `resets_at`，由被动包装器接收，不主动请求 Anthropic。原有状态栏的命令、输出、退出码和刷新设置保留；原生字段通常在当前会话首次收到 API 响应后出现。字段依据见[官方状态栏文档](https://code.claude.com/docs/en/statusline#available-data)
 
-已有 ccline 额度缓存按白名单读取，单文件上限为 64 KiB。兼容旧 Python 的时间解析会把纳秒截取为微秒，单一 `resets_at` 只归属七天窗口。采集端和菜单的 `5h` 优先选择五小时内观察到、窗口尚有效且带重置时间的完整快照。同等完整时依次比较 `5h`、`7d` 的重置时间，窗口相同才比较观察时间。
+已有 ccline 额度缓存按白名单读取，单文件上限为 64 KiB。兼容旧 Python 的时间解析会把纳秒截取为微秒，单一 `resets_at` 只归属七天窗口。采集端和菜单的 `5h` 优先选择五小时内观察到、窗口尚有效且带重置时间的完整快照。同一截止时间内优先保留更高的已用量及其原始采样时间。两窗同时归零的回执保留给 Mac 核对，确认同周清零后排除清零前的短窗峰值。
+
+Claude 状态栏的 `effort.level` 和布尔型 `fast_mode` 只用于任务展示，缺失时清除旧值。Codex 从已加载会话的订阅响应和 `thread/settings/updated` 通知读取 `serviceTier`，独立终端只在首次观察该轮时按原生偏移量有界读取相邻设置。切换速度不推进任务进度。结构化输出失败的 `schema_enforcement_failed` 参与轮次计时，未完成的后台任务仍保留。依据见 [Claude 状态栏](https://code.claude.com/docs/en/statusline) 和 [终止原因](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)
+
+逐请求 `speed` 是可选字段。Claude 只取响应的 `message.usage.speed`，Codex 每日价值使用请求或所属轮次的速度。未记录速度时不追溯推断。Claude 每日价值和周限外推共用价格表及内置降级价格，按实际模型和速度分别折算输入、输出、缓存读取和两档写入。明确识别 `claude-opus-5-6` 和 `claude-sonnet-5-6`，未收录的后续次版本不直接套用系列价格。见 [Claude API 价格表](https://platform.claude.com/docs/en/about-claude/pricing)
 
 菜单的 `7d` 独立核对已启用来源的快照、本机和中枢的周记录。旧会话重绘会更新观察时间，同一截止时间内按已用量选取读数并保留其采样时间。周记录出现回落时，复用 `claudeSegments` 确认同周清零，只采用当前段。两次同步之间保留已采纳的周读数，来源范围改变后重新选择。已知窗口结束前的无时间缓存不能恢复过期用量。菜单结果不写回设备快照。
 

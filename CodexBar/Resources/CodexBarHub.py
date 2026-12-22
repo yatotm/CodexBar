@@ -80,6 +80,8 @@ def valid_record(rec):
         return False
     if "subscriptionEligible" in rec and type(rec["subscriptionEligible"]) is not bool:
         return False
+    if "speed" in rec and (rec.get("kind") != "usage" or rec["speed"] not in ("standard", "fast", "ultrafast")):
+        return False
     if not isinstance(rec.get("day"), str) or not re.fullmatch(r"20[0-9]{2}-[01][0-9]-[0-3][0-9]", rec["day"]):
         return False
     if any(not isinstance(rec.get(k), str) or len(rec[k]) > lim for k, lim in (("model", 120), ("project", 120), ("kind", 30), ("state", 30))):
@@ -129,6 +131,8 @@ def valid_live_task(task):
     if not isinstance(task.get("id"), str) or not re.fullmatch(r"[0-9a-f]{64}", task["id"]):
         return False
     if task.get("provider") not in VALID_PROVIDERS:
+        return False
+    if "fastMode" in task and not isinstance(task["fastMode"], bool):
         return False
     if task.get("state") not in ("running", "waiting", "completed", "ended", "unknown"):
         return False
@@ -501,6 +505,8 @@ class HubStore:
                             rec.setdefault("accountKey", prev["accountKey"])
                         for k in COUNTERS:
                             rec[k] = max(rec[k], prev.get(k, 0))
+                        if "speed" in prev and "speed" not in rec:
+                            rec["speed"] = prev["speed"]
                         has_cw1h = "cacheWrite1h" in rec or "cacheWrite1h" in prev
                         if rec["cacheWrite"] > 0 and has_cw1h:
                             rec["cacheWrite1h"] = min(max(rec.get("cacheWrite1h", 0), prev.get("cacheWrite1h", 0)), rec["cacheWrite"])

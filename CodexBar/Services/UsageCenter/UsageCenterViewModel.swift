@@ -8,7 +8,7 @@ final class UsageCenterViewModel: ObservableObject {
         didSet {
             // 心跳只更新展示状态, 不触发连接和历史来源的重新协调
             guard sources.map(\.collectionConfiguration) != oldValue.map(\.collectionConfiguration) else { return }
-            updateClaudeWeeklyQuota(reset: true)
+            updateClaudeQuotas(reset: true)
             analytics.history.setSources(effectiveSources)
             remoteActivity.setSources(sources)
             updateLocalLiveReader()
@@ -48,7 +48,7 @@ final class UsageCenterViewModel: ObservableObject {
             guard topologyMode != oldValue else { return }
             UserDefaults.standard.set(topologyMode.rawValue, forKey: "ControlCenter.topologyMode")
             filter.localOnly = (topologyMode == .localOnly)
-            updateClaudeWeeklyQuota(reset: true)
+            updateClaudeQuotas(reset: true)
             analytics.history.setSources(effectiveSources)
             reconcileMenuScope()
             reloadDashboard()
@@ -76,11 +76,12 @@ final class UsageCenterViewModel: ObservableObject {
         didSet {
             // 节点心跳不需要重新核对整周记录
             if effectiveSources.contains(where: { UsageMenuScope.claude.includes($0) && oldValue[$0.id]?.quotas != statuses[$0.id]?.quotas }) {
-                updateClaudeWeeklyQuota()
+                updateClaudeQuotas()
             }
         }
     }
 
+    @Published private(set) var latestClaudeQuota: UsageQuotaObservation?
     @Published private(set) var claudeWeeklyQuota: UsageQuotaObservation?
     @Published private(set) var dashboard = UsageDashboard()
     @Published private(set) var dashboardFilter: UsageFilter?
@@ -158,11 +159,11 @@ final class UsageCenterViewModel: ObservableObject {
 
     private var hubGeminiEvidence = GeminiValuationEvidence.empty
     private var localClaudeEvidence = GeminiValuationEvidence.empty {
-        didSet { updateClaudeWeeklyQuota() }
+        didSet { updateClaudeQuotas() }
     }
 
     private var hubClaudeEvidence = GeminiValuationEvidence.empty {
-        didSet { updateClaudeWeeklyQuota() }
+        didSet { updateClaudeQuotas() }
     }
 
     private var valuationTask: Task<Void, Never>?
@@ -767,7 +768,10 @@ final class UsageCenterViewModel: ObservableObject {
         var changed = false
         for q in liveQuotas where q.isValid {
             if let existing = byProvider[q.provider] {
-                if q.isPreferred(over: existing, at: now, confirmedGeminiRead: confirmedGeminiRead), q != existing {
+                // Claude 的短窗可能单独推进, 周窗缺失时也要送入分窗选择
+                let shortAdvanced = q.provider == "claude" && q.observedAt >= existing.observedAt
+                    && q.windows.contains { $0.name == "5h" && ($0.resetsAt ?? 0) > now }
+                if q != existing, shortAdvanced || q.isPreferred(over: existing, at: now, confirmedGeminiRead: confirmedGeminiRead) {
                     byProvider[q.provider] = q
                     changed = true
                 }
@@ -1154,40 +1158,37 @@ final class UsageCenterViewModel: ObservableObject {
 }
 
 extension UsageCenterViewModel {
-    var latestClaudeQuota: UsageQuotaObservation? {
-        latestQuota(for: "claude", scope: .claude)
-    }
-
-    var latestGeminiQuota: UsageQuotaObservation? {
-        latestQuota(for: "gemini", scope: .gemini)
-    }
-
-    private func updateClaudeWeeklyQuota(reset: Bool = false) {
+    private func updateClaudeQuotas(reset: Bool = false) {
         let enabled = effectiveSources.filter(UsageMenuScope.claude.includes)
-        var observations = enabled.flatMap { statuses[$0.id]?.quotas ?? [] }
+        let observations = enabled.flatMap { statuses[$0.id]?.quotas ?? [] }
+        let now = Date().timeIntervalSince1970
         // 两次周记录同步之间, 同一探针可能反复上报其他会话的旧读数
-        if !reset, let claudeWeeklyQuota {
-            observations.append(claudeWeeklyQuota)
-        }
+        let previousWeek = reset ? [] : claudeWeeklyQuota.map { [$0] } ?? []
         var history = enabled.contains { $0.id == "local" } ? localClaudeEvidence.windows : []
         if enabled.contains(where: { $0.transport == .probe }) {
             history += hubClaudeEvidence.windows
         }
         let selected = GeminiValuationCalculator.claudeWeeklyQuota(
-            observations: observations, history: history, now: Date().timeIntervalSince1970
+            observations: observations + previousWeek, history: history, now: now
         )
+        let short = UsageQuotaObservation.claudeFiveHourQuota(
+            observations: observations, previous: reset ? nil : latestClaudeQuota, weekly: selected, now: now
+        )
+        if short != latestClaudeQuota {
+            latestClaudeQuota = short
+        }
         if selected != claudeWeeklyQuota {
             claudeWeeklyQuota = selected
         }
     }
 
-    private func latestQuota(for provider: String, scope: UsageMenuScope) -> UsageQuotaObservation? {
+    var latestGeminiQuota: UsageQuotaObservation? {
         var latest: UsageQuotaObservation?
         let now = Date().timeIntervalSince1970
         let geminiAccount = currentLocalGeminiAccount ?? (topologyMode == .localOnly ? nil : hubGeminiEvidence.confirmedAccount)
-        for source in effectiveSources where scope.includes(source) {
-            for quota in statuses[source.id]?.quotas ?? [] where quota.provider == provider {
-                if provider == "gemini", let account = geminiAccount, quota.accountKey != account {
+        for source in effectiveSources where UsageMenuScope.gemini.includes(source) {
+            for quota in statuses[source.id]?.quotas ?? [] where quota.provider == "gemini" {
+                if let account = geminiAccount, quota.accountKey != account {
                     continue
                 }
                 if latest.map({ quota.isPreferred(over: $0, at: now) }) ?? true {

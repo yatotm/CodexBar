@@ -139,7 +139,6 @@ struct CodexActivityCenterView: View {
                                     modelName: CodexActivityDisplayFormat.modelMetadata(
                                         modelName: task.modelName, effort: task.effort, machineName: task.machineName
                                     ),
-                                    effort: nil,
                                     isAnonymous: task.isAnonymous,
                                     detail: "等待重新确认任务状态"
                                 )
@@ -282,7 +281,7 @@ struct CodexActivityCenterView: View {
             tint: tint,
             projectName: task.projectName,
             modelName: CodexActivityDisplayFormat.modelMetadata(modelName: task.modelName, effort: task.effort, machineName: task.machineName),
-            effort: nil,
+            fast: !isWaiting && task.isFastMode,
             isAnonymous: task.isAnonymous,
             detail: taskDetail(task, now: now, isWaiting: isWaiting),
             tokenUsage: task.tokenUsage
@@ -296,7 +295,6 @@ struct CodexActivityCenterView: View {
             tint: .green,
             projectName: completion.projectName,
             modelName: CodexActivityDisplayFormat.modelMetadata(modelName: completion.modelName, effort: completion.effort, machineName: completion.machineName),
-            effort: nil,
             isAnonymous: completion.isAnonymous,
             detail: historyDetail(
                 duration: completion.duration,
@@ -315,7 +313,6 @@ struct CodexActivityCenterView: View {
             tint: .red,
             projectName: termination.projectName,
             modelName: CodexActivityDisplayFormat.modelMetadata(modelName: termination.modelName, effort: termination.effort, machineName: termination.machineName),
-            effort: nil,
             isAnonymous: termination.isAnonymous,
             detail: historyDetail(
                 duration: termination.duration,
@@ -333,7 +330,7 @@ struct CodexActivityCenterView: View {
         tint: Color,
         projectName: String?,
         modelName: String?,
-        effort: String?,
+        fast: Bool = false,
         isAnonymous: Bool,
         detail: String,
         tokenUsage: CodexTokenUsage? = nil
@@ -343,18 +340,12 @@ struct CodexActivityCenterView: View {
                 CodexActivityAnonymousIcon()
                     .frame(width: Metrics.symbolWidth, height: Metrics.titleLineHeight)
             } else {
-                Image(systemName: symbolName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(tint)
+                CodexActivityStatusIcon(symbolName: symbolName, tint: tint, fast: fast, size: 11)
                     .frame(width: Metrics.symbolWidth, height: Metrics.titleLineHeight)
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                titleLine(
-                    projectName: projectName,
-                    modelName: modelName,
-                    effort: effort
-                )
+                titleLine(projectName: projectName, modelName: modelName)
 
                 HStack(spacing: 6) {
                     Text(detail)
@@ -374,11 +365,7 @@ struct CodexActivityCenterView: View {
         .transition(Metrics.contentTransition)
     }
 
-    private func titleLine(
-        projectName: String?,
-        modelName: String?,
-        effort: String?
-    ) -> some View {
+    private func titleLine(projectName: String?, modelName: String?) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(projectName ?? String(localized: "common.codex"))
                 .font(.caption.weight(.semibold))
@@ -387,10 +374,7 @@ struct CodexActivityCenterView: View {
 
             Spacer(minLength: 4)
 
-            if let metadata = CodexActivityDisplayFormat.modelMetadata(
-                modelName: modelName,
-                effort: effort
-            ) {
+            if let metadata = modelName {
                 Text(metadata)
                     .font(.caption2)
                     .foregroundStyle(.secondary)

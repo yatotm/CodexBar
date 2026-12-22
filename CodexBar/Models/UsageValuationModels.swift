@@ -527,4 +527,5 @@ nonisolated struct GeminiStepUsageRecord: Codable, Identifiable, Equatable {
     let at: Double
     let model: String
     let tokens: GeminiStepTokens
+    var speed: String?
 }

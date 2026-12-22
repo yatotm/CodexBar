@@ -685,6 +685,29 @@ class SharedHistoryTests(unittest.TestCase):
 
 
 class ObserverTests(unittest.TestCase):
+    def test_fast_tier_is_observed_without_setting_or_progressing_the_thread(self):
+        graph = active_graph()
+        rpc = self.rpc(graph, ["root"])
+        original = rpc.request
+
+        def request(method, params):
+            reply = original(method, params)
+            if method == "thread/resume":
+                reply["serviceTier"] = "priority"
+            return reply
+        rpc.request = request
+        observer = shared.Observer(rpc, graph)
+        observer.reconcile(force=True, now=1001)
+        first, = graph.tasks(1001)
+        self.assertTrue(first["fastMode"])
+        for tier in ("default", "fast", None, "ultrafast", "other"):
+            graph.consume(event("thread/settings/updated", threadSettings={"serviceTier": tier}), 1002)
+            observer.reconcile(force=True, now=1003)
+            row, = graph.tasks(1003)
+            self.assertEqual(row["fastMode"], tier in ("fast", "ultrafast"))
+            self.assertEqual(row["lastProgressAt"], first["lastProgressAt"])
+        self.assertEqual([p for method, p in rpc.calls if method == "thread/resume"], [dict(threadId="root", excludeTurns=True)])
+
     def test_stale_thread_read_cannot_restart_subscription_after_lifecycle_change(self):
         for change in ("thread/closed", "thread/archived", "thread/deleted"):
             with self.subTest(change=change):

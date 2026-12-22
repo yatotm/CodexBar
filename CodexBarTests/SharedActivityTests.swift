@@ -1,9 +1,31 @@
 import Combine
 import Foundation
+import SwiftUI
 import Testing
 
 @MainActor
 struct SharedActivityTests {
+    @Test(arguments: ["claude", "codex", "gemini"])
+    func fastUsesTheRunningSymbolWithoutChangingMetadata(_ provider: String) throws {
+        let raw = #"{"id":"c","provider":"\#(provider)","state":"running","project":"p","updatedAt":120,"startedAt":90,"modelName":"m","effort":"high","fastMode":true}"#
+        var task = try JSONDecoder().decode(RemoteActivityTask.self, from: Data(raw.utf8))
+        let row = ActivityPresentationModel.taskSnapshot(task, id: UUID(), machine: "test")
+        #expect(row.isFastMode == (provider != "gemini"))
+        #expect(CodexActivityDisplayFormat.modelMetadata(modelName: row.modelName, effort: row.effort, machineName: row.machineName) == "m • high • test")
+        task.fastMode = false
+        #expect(!ActivityPresentationModel.taskSnapshot(task, id: UUID()).isFastMode)
+        task.fastMode = nil
+        #expect(!ActivityPresentationModel.taskSnapshot(task, id: UUID()).isFastMode)
+    }
+
+    @Test func fastBoltsFitTheExistingIconColumns() {
+        for (size, width) in [(14.0, 20.0), (11.0, 16.0)] {
+            let view = CodexActivityStatusIcon(symbolName: "bolt.fill", tint: .blue, fast: true, size: size)
+            let fitting = NSHostingView(rootView: view).fittingSize
+            #expect(fitting.width > 0 && fitting.width <= width)
+        }
+    }
+
     @Test func onlyLivePrimaryCompletionCanStartTheSleepDelay() throws {
         let directory = try TestDirectory()
         defer { try? directory.remove() }

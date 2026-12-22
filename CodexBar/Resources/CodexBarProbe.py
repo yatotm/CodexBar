@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROBE_VERSION = "2.4.1"
+PROBE_VERSION = "2.5.1"
 VALID_PROVIDERS = ("codex", "claude", "gemini")
 
 
@@ -587,6 +587,29 @@ def resolve_root_thread(connection, thread, source_predicate, cache):
     return None
 
 
+def native_fast_mode(path, turn, offset):
+    # 独立终端没有共享后台的设置通知, 只核对原生轮次起点前紧邻的设置
+    if type(offset) is not int or offset <= 0 or path.is_symlink() or not path.is_file():
+        return None
+    try:
+        with path.open("rb") as stream:
+            size = min(offset, 32768)
+            stream.seek(offset - size)
+            before = stream.read(size).rstrip(b"\r\n").rsplit(b"\n", 1)[-1]
+            started = json.loads(stream.readline(8192)).get("payload", {})
+        if started.get("type") != "task_started" or started.get("turn_id") != turn:
+            return None
+        event = json.loads(before)
+        payload = event.get("payload", {})
+        if event.get("type") == "event_msg" and payload.get("type") == "thread_settings_applied":
+            settings = payload.get("thread_settings")
+            if isinstance(settings, dict) and "service_tier" in settings:
+                return settings["service_tier"] in ("fast", "priority", "ultrafast")
+    except (OSError, ValueError, AttributeError, OverflowError, RecursionError):
+        pass
+    return None
+
+
 def native_codex_turns(home, owned, previous, source_predicate, fold_subagents=False):
     paths = {path: [] for path in owned}
     for (path, turn), (row, _) in previous.items():
@@ -601,7 +624,9 @@ def native_codex_turns(home, owned, previous, source_predicate, fold_subagents=F
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA trusted_schema=OFF")
         connection.execute("ATTACH DATABASE ? AS history", (history.as_uri() + "?mode=ro",))
-        sql = "SELECT turn_id,status,started_at,completed_at FROM history.thread_turns WHERE thread_id=?"
+        has_offset = any(row[1] == "rollout_byte_offset" for row in connection.execute("PRAGMA history.table_info(thread_turns)"))
+        offset = "rollout_byte_offset" if has_offset else "NULL"
+        sql = f"SELECT turn_id,status,started_at,completed_at,{offset} FROM history.thread_turns WHERE thread_id=?"
         entries = []
         source_cache = {}
         active_children = {}
@@ -633,14 +658,18 @@ def native_codex_turns(home, owned, previous, source_predicate, fold_subagents=F
             extra_paths = child_paths.get(thread, ())
             newest = connection.execute(sql + " ORDER BY rollout_ordinal DESC LIMIT 1", (thread,)).fetchone() if path in owned else None
             if newest:
-                yield path, thread, meta, newest, True, children, extra_paths
+                seen = previous.get((path, newest[0]))
+                fast = seen[0].get("fastMode") if seen else None
+                if not seen and newest[1] == "inProgress":
+                    fast = native_fast_mode(path, newest[0], newest[4])
+                yield path, thread, (*meta, fast), newest[:4], True, children, extra_paths
             for turn in prior:
                 if newest and newest[0] == turn:
                     continue
                 # 即使进程已退出, 也只核对先前亲眼观察到的那一轮
                 record = connection.execute(sql + " AND turn_id=?", (thread, turn)).fetchone()
                 if record:
-                    yield path, thread, meta, record, False, 0, ()
+                    yield path, thread, (*meta, None), record[:4], False, 0, ()
     except (OSError, sqlite3.Error):
         pass
     finally:
@@ -701,6 +730,8 @@ class ClaudeCodexExecTracker:
                 row["modelName"] = model
             if effort := collector.text(meta[2], 40):
                 row["effort"] = effort
+            if meta[3] is not None:
+                row["fastMode"] = meta[3]
             result[key] = (row, now)
         for key, (row, last_seen) in self.tasks.items():
             if key in result:
@@ -763,6 +794,8 @@ class StandaloneCodexTuiTracker:
                 row["modelName"] = model
             if effort := collector.text(meta[2], 40):
                 row["effort"] = effort
+            if meta[3] is not None:
+                row["fastMode"] = meta[3]
             result[key] = (row, now)
         for key, (row, last_seen) in self.tasks.items():
             if key in result:
@@ -940,7 +973,7 @@ def merge_quotas_with_live(exported_quotas, homes, enabled, collector_mod, now_t
             continue
         prev_q = by_provider.get(provider, {})
         switched = provider == "gemini" and live_q.get("accountKey") and live_q.get("accountKey") != prev_q.get("accountKey")
-        if not prev_q or switched or collector_mod.claude_quota_priority(live_q, now_ts) >= collector_mod.claude_quota_priority(prev_q, now_ts):
+        if not prev_q or switched or collector_mod.prefer_quota(live_q, prev_q, now_ts):
             by_provider[provider] = live_q
     return list(by_provider.values())
 
@@ -1035,7 +1068,9 @@ def advance_claude_clock(row, at, clock, pending, queued):
     typ = row.get("type")
     msg = row.get("message")
     turn_ended = typ == "system" and row.get("subtype") == "turn_duration"
-    assistant_ended = typ == "assistant" and isinstance(msg, dict) and msg.get("stop_reason") in ("end_turn", "stop_sequence")
+    # 结构化输出失败也结束本轮计时, 任务状态仍由原生会话和后台任务决定
+    assistant_ended = typ == "assistant" and isinstance(msg, dict) and msg.get("stop_reason") in (
+        "end_turn", "stop_sequence", "schema_enforcement_failed")
     if turn_ended or assistant_ended:
         if not pending and not queued and not row.get("pendingBackgroundAgentCount"):
             clock["closedAt"] = at
@@ -1304,6 +1339,10 @@ def read_claude_live_tasks(claude_home, collector_mod, now_ts, clocks=None):
             row["stage"] = stage
         if event_name:
             row["eventName"] = event_name
+        if base.get("effort") in ("low", "medium", "high", "xhigh", "max"):
+            row["effort"] = base["effort"]
+        if isinstance(base.get("fastMode"), bool):
+            row["fastMode"] = base["fastMode"]
         if isinstance(base.get("tokenUsage"), dict):
             row["tokenUsage"] = base["tokenUsage"]
         result.append(row)

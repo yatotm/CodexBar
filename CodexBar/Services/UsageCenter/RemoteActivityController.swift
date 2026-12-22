@@ -12,6 +12,7 @@ nonisolated struct RemoteActivityTask: Decodable, Identifiable, Equatable, Senda
     let modelName: String?
     var stateChangedAt: TimeInterval?
     var effort: String?
+    var fastMode: Bool?
     var eventName: String?
     var toolName: String?
     var activeSubagentCount: Int?

@@ -204,7 +204,8 @@ final class ActivityPresentationModel: ObservableObject {
             machineName: machine, tokenUsage: task.tokenUsageComplete == false ? nil : task.tokenUsage,
             stageTitle: stageTitle(task), recentEvent: recentEventTitle(task.recentEvent),
             planCompleted: task.planCompleted, planTotal: task.planTotal,
-            pendingInputCount: task.pendingInputCount, hasBlockingInputRequest: task.hasBlockingInputRequest
+            pendingInputCount: task.pendingInputCount, hasBlockingInputRequest: task.hasBlockingInputRequest,
+            isFastMode: task.fastMode == true && (task.provider == "codex" || task.provider == "claude")
         )
     }
 
