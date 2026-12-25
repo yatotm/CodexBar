@@ -551,11 +551,9 @@ struct ControlCenterAndValuationTests {
         let now = Date()
         let reset = Int(now.timeIntervalSince1970) + 86400
         let payload: [String: Any] = [
-            "cached_at": ISO8601DateFormatter().string(from: now.addingTimeInterval(-60)),
-            "seven_day_utilization": 91,
-            "seven_day_resets_at": reset
+            "quota": ["seven_day": ["used_percentage": 91, "resets_at": reset, "observed_at": Int(now.timeIntervalSince1970) - 60]]
         ]
-        try JSONSerialization.data(withJSONObject: payload).write(to: cache.appendingPathComponent(".api_usage_cache.json"))
+        try JSONSerialization.data(withJSONObject: payload).write(to: cache.appendingPathComponent(".native_usage.json"))
         let script = try #require(Bundle(for: AppUpdater.self).url(forResource: "UsageCollector", withExtension: "py"))
         let pythonCandidates = (ProcessInfo.processInfo.environment["PATH"] ?? "")
             .split(separator: ":").map { "\($0)/python3" }

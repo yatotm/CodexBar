@@ -388,6 +388,7 @@ actor UsageCollectorClient {
         let tasks: [RemoteActivityTask]
         let quotas: [UsageQuotaObservation]
         let geminiAccountKey: String?
+        var claudeQuotaSync: Bool?
 
         var isValid: Bool {
             let frame = RemoteActivityFrame(

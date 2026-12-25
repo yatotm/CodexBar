@@ -146,9 +146,11 @@ Apple 对弹窗尺寸动画的说明见 [NSPopover.contentSize](https://develope
 
 可选接入在独立目录保存包装器和安装记录。状态栏原始输入通过临时文件恢复为标准输入，再用 `exec` 执行原命令，保留输出和退出码。Hook 只写经过筛选的元数据，不产生审批决定。
 
-Claude Code 从 `2.1.251` 起通过原生状态栏的 `rate_limits.five_hour` 和 `seven_day` 提供用量与各自的 `resets_at`，由被动包装器接收，不主动请求 Anthropic。原有状态栏的命令、输出、退出码和刷新设置保留；原生字段通常在当前会话首次收到 API 响应后出现。字段依据见[官方状态栏文档](https://code.claude.com/docs/en/statusline#available-data)
+Claude Code 从 `2.1.80` 起通过原生状态栏的 `rate_limits.five_hour` 和 `seven_day` 提供用量与各自的 `resets_at`，由被动包装器接收，不主动请求 Anthropic。原有状态栏的命令、输出、退出码和刷新设置保留；原生字段通常在当前会话首次收到 API 响应后出现。字段依据见[官方状态栏文档](https://code.claude.com/docs/en/statusline#available-data)
 
-已有 ccline 额度缓存按白名单读取，单文件上限为 64 KiB。兼容旧 Python 的时间解析会把纳秒截取为微秒，单一 `resets_at` 只归属七天窗口。采集端和菜单的 `5h` 优先选择五小时内观察到、窗口尚有效且带重置时间的完整快照。同一截止时间内优先保留更高的已用量及其原始采样时间。两窗同时归零的回执保留给 Mac 核对，确认同周清零后排除清零前的短窗峰值。
+状态栏包装器和 CC Line 接收同一份输入。主目录未安装包装器时，采集器也能读取 `ccline/.native_usage.json` 的 `quota` 字段，文件上限为 64 KiB。旧 `.api_usage_cache.json` 不再参与实时或周限计算。各窗口按截止时间、有效观察与同窗进度选择，时间不同时用可选的窗口级 `observedAt` 保留原采样时间。重绘不能刷新采样时间。两窗归零后由周账本核对后续变化，确认同周重置后排除旧段读数。五小时到期仅在界面恢复满额，不写入预测读数。
+
+启用 `codexbar_sync` 后，本机仅在允许联网时向已配置的中枢发送经管理令牌验证的 `POST /v1/claude-quota`，目标仅限已启用 Claude 的探针。中枢只在内存保留展示数据和已获授权的目标，Mac 在数据变化时更新，运行中每分钟续发一次。签名上报的可选 `claudeQuotaSync` 字段仅交换主目录的窗口百分比、采样与截止时间、已确认的清零时间。旧中枢或未启用的客户端沿用原有采集。探针只把结果写入 `codexbar-usage/claude-quota.json`，该文件不参与采集和上报。中枢重启后需要 Mac 重新授权。状态栏没有订阅标识，部署时必须把不同订阅分开。
 
 Claude 状态栏的 `effort.level` 和布尔型 `fast_mode` 只用于任务展示，缺失时清除旧值。Codex 从已加载会话的订阅响应和 `thread/settings/updated` 通知读取 `serviceTier`，独立终端只在首次观察该轮时按原生偏移量有界读取相邻设置。切换速度不推进任务进度。结构化输出失败的 `schema_enforcement_failed` 参与轮次计时，未完成的后台任务仍保留。依据见 [Claude 状态栏](https://code.claude.com/docs/en/statusline) 和 [终止原因](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)
 

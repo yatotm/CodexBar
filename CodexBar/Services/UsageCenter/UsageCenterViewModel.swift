@@ -141,6 +141,11 @@ final class UsageCenterViewModel: ObservableObject {
     private var hubEventTask: Task<Void, Never>?
     private var localLiveTask: Task<Void, Never>?
     private var localLiveSource: UsageSource?
+    private var claudeClearTime = 0.0
+    private var claudeDisplayTask: Task<Void, Never>?
+    private var lastClaudeDisplay: ClaudeQuotaDisplay?
+    private var nextClaudePublish = Date.distantPast
+    private var needsClaudeRevocation = false
     private var localGeminiEvidence = GeminiValuationEvidence.empty {
         didSet {
             if localGeminiEvidence.confirmedAccount != oldValue.confirmedAccount {
@@ -330,6 +335,7 @@ final class UsageCenterViewModel: ObservableObject {
         dashboardTask?.cancel()
         menuDashboardTask?.cancel()
         valuationTask?.cancel()
+        cancelClaudeDisplaySync()
         hubEventTask?.cancel()
         updateLocalLiveReader()
         Task { await hubClient.stopLanHub() }
@@ -353,6 +359,7 @@ final class UsageCenterViewModel: ObservableObject {
         cancelRefresh()
         timerTask?.cancel()
         timerTask = nil
+        cancelClaudeDisplaySync()
         hubEventTask?.cancel()
         hubEventTask = nil
         Task { await hubClient.stopLanHub() }
@@ -616,6 +623,7 @@ final class UsageCenterViewModel: ObservableObject {
 
     private func restartTopologyLoops() {
         // 同一端点的监听器重启时保留进行中的分页请求
+        cancelClaudeDisplaySync()
         hubEventTask?.cancel()
         hubEventTask = nil
         updateLocalLiveReader()
@@ -674,6 +682,7 @@ final class UsageCenterViewModel: ObservableObject {
         let previous = localLiveTask
         previous?.cancel()
         localLiveSource = target
+        cancelClaudeDisplaySync()
         if !isStarted || remoteActivity.canReadLocal {
             remoteActivity.invalidateLocalProbe(clearTasks: true)
         }
@@ -715,6 +724,59 @@ final class UsageCenterViewModel: ObservableObject {
             recalculateGeminiValuation()
         }
         applyLocalLiveQuotas(staleGemini ? snapshot.quotas.filter { $0.provider != "gemini" } : snapshot.quotas)
+        syncClaudeDisplay(enabled: snapshot.claudeQuotaSync == true)
+    }
+
+    private func cancelClaudeDisplaySync() {
+        claudeDisplayTask?.cancel()
+        claudeDisplayTask = nil
+        nextClaudePublish = .distantPast
+    }
+
+    private func syncClaudeDisplay(enabled: Bool) {
+        guard let local = localLiveSource, claudeDisplayTask == nil, !savingHub else { return }
+        let active = enabled && local.includesClaude
+        guard active || lastClaudeDisplay != nil || needsClaudeRevocation else { return }
+        let targets = active ? effectiveSources.filter {
+            $0.transport == .probe && UsageMenuScope.claude.includes($0)
+        }.map(\.id).sorted() : []
+        let display = ClaudeQuotaDisplay(
+            fiveHour: active ? .init(latestClaudeQuota, name: "5h") : nil,
+            sevenDay: active ? .init(claudeWeeklyQuota, name: "7d") : nil,
+            clearedAt: active ? Int64(claudeClearTime) : 0,
+            targets: targets
+        )
+        guard (active ? display : nil) != lastClaudeDisplay || Date() >= nextClaudePublish else { return }
+        // 单独发送展示数据, 中枢慢响应不能挡住本机实时任务管道
+        let generation = hubGeneration
+        claudeDisplayTask = Task {
+            defer {
+                if !Task.isCancelled {
+                    claudeDisplayTask = nil
+                }
+            }
+            guard !Task.isCancelled, generation == hubGeneration, isRefreshAllowed else { return }
+            if targets.isEmpty, lastClaudeDisplay?.targets.isEmpty == false {
+                needsClaudeRevocation = true
+            }
+            do {
+                try await hubClient.writeClaudeDisplay(active ? display : nil, home: local.claudeHome)
+                guard !Task.isCancelled, generation == hubGeneration else { return }
+                lastClaudeDisplay = active ? display : nil
+                nextClaudePublish = Date().addingTimeInterval(60)
+                guard !targets.isEmpty || needsClaudeRevocation,
+                      let endpoint = try await activeHubEndpoint(), !Task.isCancelled, generation == hubGeneration else { return }
+                try await hubClient.publishClaudeDisplay(display, hubURL: endpoint.url, readToken: endpoint.token, allowHTTP: endpoint.allowHTTP)
+                if !Task.isCancelled, generation == hubGeneration {
+                    needsClaudeRevocation = false
+                }
+            } catch {
+                // 旧中枢没有展示接口, 保留原有采集和本机显示
+                if !Task.isCancelled {
+                    nextClaudePublish = Date().addingTimeInterval(60)
+                }
+            }
+        }
     }
 
     private func updateLocalGeminiQuotaPolling() {
@@ -846,6 +908,7 @@ final class UsageCenterViewModel: ObservableObject {
         let token = readToken.trimmingCharacters(in: .whitespacesAndNewlines)
         hubGeneration &+= 1
         hubLiveRevision = 0
+        cancelClaudeDisplaySync()
         hubEventTask?.cancel()
         refreshTask?.cancel()
         await refreshTask?.value
@@ -1162,8 +1225,8 @@ extension UsageCenterViewModel {
         let enabled = effectiveSources.filter(UsageMenuScope.claude.includes)
         let observations = enabled.flatMap { statuses[$0.id]?.quotas ?? [] }
         let now = Date().timeIntervalSince1970
-        // 两次周记录同步之间, 同一探针可能反复上报其他会话的旧读数
-        let previousWeek = reset ? [] : claudeWeeklyQuota.map { [$0] } ?? []
+        // 清零证据到达后只核对各设备与周账本, 上次显示的旧峰值不能充当独立回执
+        let previousWeek = reset || claudeClearTime > 0 ? [] : claudeWeeklyQuota.map { [$0] } ?? []
         var history = enabled.contains { $0.id == "local" } ? localClaudeEvidence.windows : []
         if enabled.contains(where: { $0.transport == .probe }) {
             history += hubClaudeEvidence.windows
@@ -1171,8 +1234,9 @@ extension UsageCenterViewModel {
         let selected = GeminiValuationCalculator.claudeWeeklyQuota(
             observations: observations + previousWeek, history: history, now: now
         )
+        claudeClearTime = GeminiValuationCalculator.claudeClearTime(history: history, weekly: selected)
         let short = UsageQuotaObservation.claudeFiveHourQuota(
-            observations: observations, previous: reset ? nil : latestClaudeQuota, weekly: selected, now: now
+            observations: observations, previous: reset ? nil : latestClaudeQuota, weekly: selected, now: now, clearedAt: claudeClearTime
         )
         if short != latestClaudeQuota {
             latestClaudeQuota = short

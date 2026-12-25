@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROBE_VERSION = "2.5.1"
+PROBE_VERSION = "2.5.3"
 VALID_PROVIDERS = ("codex", "claude", "gemini")
 
 
@@ -968,12 +968,17 @@ def merge_quotas_with_live(exported_quotas, homes, enabled, collector_mod, now_t
             active = gemini_state.get("activeAccount")
             if active and by_provider.get(provider, {}).get("accountKey") != active:
                 by_provider.pop(provider, None)
-        live_q = read_live_quota(homes[provider], provider, gemini_state if provider == "gemini" else None)
+        live_q = (collector_mod.read_claude_live_quota(homes[provider]) if provider == "claude"
+                  else read_live_quota(homes[provider], provider, gemini_state))
         if not live_q:
             continue
         prev_q = by_provider.get(provider, {})
         switched = provider == "gemini" and live_q.get("accountKey") and live_q.get("accountKey") != prev_q.get("accountKey")
-        if not prev_q or switched or collector_mod.prefer_quota(live_q, prev_q, now_ts):
+        if provider == "claude":
+            merged = collector_mod.merge_claude_quota(live_q, prev_q, now_ts, live=True)
+            if merged:
+                by_provider[provider] = merged
+        elif not prev_q or switched or collector_mod.prefer_quota(live_q, prev_q, now_ts):
             by_provider[provider] = live_q
     return list(by_provider.values())
 
@@ -1780,7 +1785,9 @@ class LiveTaskReader:
         gemini = read_live_state(self.homes["gemini"]) if "gemini" in enabled else {}
         quotas = merge_quotas_with_live([], self.homes, enabled, self.collector, now, gemini)
         return {"tasks": self.read(enabled, now, include_primary_codex=False), "quotas": quotas,
-                "geminiAccountKey": gemini.get("activeAccount")}
+                "geminiAccountKey": gemini.get("activeAccount"),
+                "claudeQuotaSync": "claude" in enabled and self.collector.native_claude_cache(
+                    self.homes["claude"]).get("codexbar_sync") is True}
 
 
 class ProbeAgent:
@@ -1909,6 +1916,24 @@ class ProbeAgent:
     def write_sync_cursor(self, state):
         self.collector_mod.atomic_write(self.state_dir / "push_cursor.json", self.collector_mod.encode(state).encode())
 
+    def update_claude_display(self, synced):
+        directory = self.homes["claude"] / "codexbar-usage"
+        path = directory / "claude-quota.json"
+        if directory.is_symlink() or path.is_symlink():
+            return
+        try:
+            snapshot = self.collector_mod.clean_claude_snapshot(synced, time.time())
+            if not snapshot:
+                path.unlink(missing_ok=True)
+                return
+            data = self.collector_mod.encode(snapshot).encode()
+            if path.is_file() and path.stat().st_size == len(data) and path.read_bytes() == data:
+                return
+            directory.mkdir(mode=0o700, exist_ok=True)
+            self.collector_mod.atomic_write(path, data)
+        except OSError:
+            pass
+
     def push_once(self, force_scan=False):
         now_mono = time.monotonic()
         live_tasks = self.live.read(self.config["enabledProviders"])
@@ -1994,6 +2019,10 @@ class ProbeAgent:
                     payload["geminiValuation"] = None
                 if payload["geminiAccountKey"] != self.gemini_account:
                     payload["geminiPlan"] = None
+            if "claude" in enabled:
+                cache = self.collector_mod.native_claude_cache(self.homes["claude"])
+                if cache.get("codexbar_sync") is True:
+                    payload["claudeQuotaSync"] = self.collector_mod.clean_claude_snapshot(cache.get("quota"), now_ts)
             body = self.collector_mod.encode(payload).encode()
 
             def send_signed_push(bypass_proxy):
@@ -2043,6 +2072,10 @@ class ProbeAgent:
             if not isinstance(reply, dict) or reply.get("ok") is not True or not isinstance(reply.get("desiredProviders"), list):
                 raise ValueError("中枢未确认本次同步")
             desired = reply["desiredProviders"]
+            if "claude" in enabled:
+                # 仅供状态栏显示, 不允许把中枢读数作为本机采集结果发回
+                synced = reply.get("claudeQuotaSync") if "claude" in desired and "claudeQuotaSync" in payload else None
+                self.update_claude_display(synced)
             if enabled and set(desired) == set(enabled):
                 self.write_sync_cursor({"epoch": exported["epoch"], "cursor": exported["cursor"]})
             self._save_config_updates(desired, reply.get("bridgeStatusLine"))

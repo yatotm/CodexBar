@@ -95,7 +95,12 @@ class GeminiAndHubTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.temp.name)
+        # 渠道切换会同时对账未启用的桥接, 所有默认目录也必须位于测试目录
         paths = patch.dict(os.environ, {
+            "HOME": str(self.root),
+            "CODEX_HOME": str(self.root / "codex"),
+            "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
+            "GEMINI_CLI_HOME": str(self.root / "gemini"),
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "XDG_DATA_HOME": str(self.root / "share"),
             "XDG_STATE_HOME": str(self.root / "state-home"),
@@ -576,6 +581,8 @@ class GeminiAndHubTests(unittest.TestCase):
         cfg.with_suffix(".api-homes.json").write_text(json.dumps([str(api_home)]))
         agent = probe_mod.ProbeAgent(cfg, self.root / "probe-state")
         self.addCleanup(agent.live.close)
+        self.assertEqual(agent.homes["claude"], self.claude)
+        self.assertEqual(agent.homes["gemini"], self.gemini)
         shared = probe_mod.probe_module("SharedCodexCollector", None)
         now = time.time() - 5
         streams = {"codex": [], "api": []}
@@ -1074,6 +1081,32 @@ class GeminiAndHubTests(unittest.TestCase):
         self.assertAlmostEqual(val_export["windows"][0]["resetsAt"], reset_b, delta=2)
         self.assertEqual(len(val_export["records"]), 1)
         self.assertEqual(val_export["records"][0]["tokens"]["input"], 12000)
+
+    def test_claude_existing_incremental_peak_yields_to_session_filtered_live_pair(self):
+        now = int(time.time())
+        bridge = self.claude / "codexbar-usage"
+        bridge.mkdir()
+        def snapshot(at, short, week):
+            return {"provider": "claude", "observedAt": at, "windows": [
+                {"name": "5h", "usedPercent": short, "resetsAt": now + 3600},
+                {"name": "7d", "usedPercent": week, "resetsAt": now + 86400}]}
+        stale = snapshot(now - 10, 40, 96)
+        stale["windows"][0]["observedAt"] = now - 50
+        live = snapshot(now - 20, 40, 5)
+        (bridge / "live-state.json").write_text(json.dumps({"latestQuota": live}))
+        merged, = probe_mod.merge_quotas_with_live([stale], {"claude": self.claude}, ["claude"], collector, now)
+        self.assertEqual(merged["windows"][1]["usedPercent"], 5)
+        self.assertEqual(merged["observedAt"], now - 20)
+        self.assertEqual(merged["windows"][0]["observedAt"], now - 50)
+        db = collector.Database(self.root / "stale")
+        self.addCleanup(db.connection.close)
+        db.set("quotas", json.dumps([stale]))
+        db.connection.commit()
+        collector.Collector(db, self.codex, self.claude, ["claude"]).collect()
+        self.assertEqual(db.export("", 0, 100)["quotas"], [merged])
+        advanced = snapshot(now - 2, 42, 6)
+        newer, = probe_mod.merge_quotas_with_live([advanced], {"claude": self.claude}, ["claude"], collector, now)
+        self.assertEqual(newer, advanced)
 
     def test_claude_five_hour_progress_survives_redraw_scan_and_live_merge(self):
         now = int(time.time())
@@ -1871,6 +1904,190 @@ class GeminiAndHubTests(unittest.TestCase):
         self.assertEqual(len(exported["windows"]), 1)
         self.assertAlmostEqual(exported["windows"][0]["resetsAt"], real_7d_reset, delta=2)
         self.assertAlmostEqual(exported["windows"][0]["lastUsed"], 27.14, places=2)
+
+
+class ClaudeQuotaSyncTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+        self.now = int(time.time())
+        self.token = "cbr_" + "r" * 40
+        self.store = hub_mod.HubStore(self.root / "hub", read_token_hash=hub_mod.hash_read_token(self.token))
+        self.addCleanup(self.store.close)
+        for node in ("a", "b", "c"):
+            self.configure(node)
+
+    def configure(self, node, providers=("claude",), enabled=True):
+        self.store.upsert_node({"id": node, "name": node, "enabled": enabled,
+                                "signingKey": hub_mod.derive_signing_key("cbw_" + node * 40),
+                                "enabledProviders": list(providers), "bridgeStatusLine": False})
+
+    def sample(self, used, age=10, reset=3600):
+        return {"used_percentage": used, "observed_at": self.now - age, "resets_at": self.now + reset}
+
+    def push(self, node, **fields):
+        payload = dict(records=[], quotas=[], liveTasks=[], **fields)
+        return self.store.ingest_push({"id": node}, payload)
+
+    def start_server(self):
+        server = hub_mod.HubHTTPServer(("127.0.0.1", 0), self.store)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_management_authorization_and_explicit_opt_in(self):
+        url = self.start_server() + "/v1/claude-quota"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        snapshot = {"five_hour": self.sample(35)}
+
+        def publish(token, targets):
+            headers = {"Authorization": "Bearer " + token} if token else {}
+            body = json.dumps(dict(snapshot, targets=targets)).encode()
+            with opener.open(urllib.request.Request(url, data=body, headers=headers), timeout=3) as reply:
+                return json.load(reply)
+
+        for token, targets, expected in [(None, ["a"], 401), ("cbw_" + "a" * 40, ["a"], 401),
+                                         (self.token, ["bad-id/"], 400), (self.token, "a", 400)]:
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                publish(token, targets)
+            self.assertEqual(error.exception.code, expected)
+        self.assertFalse(self.push("a", claudeQuotaSync={}).get("claudeQuotaSync"))
+        self.assertTrue(publish(self.token, ["a"])["ok"])
+        self.assertNotIn("claudeQuotaSync", self.push("a"))
+        self.assertFalse(self.push("b", claudeQuotaSync={}).get("claudeQuotaSync"))
+        self.assertEqual(self.push("a", claudeQuotaSync={})["claudeQuotaSync"], snapshot)
+        self.assertTrue(publish(self.token, [])["ok"])
+        self.assertFalse(self.push("a", claudeQuotaSync={}).get("claudeQuotaSync"))
+
+    def test_channel_disable_removal_and_reuse_revoke_both_directions(self):
+        for action in ("disable", "codex-only", "delete"):
+            with self.subTest(action=action):
+                baseline = {"five_hour": self.sample(22)}
+                self.store.publish_claude_display(dict(baseline, targets=["a", "b"]))
+                self.push("a", claudeQuotaSync={"five_hour": self.sample(60)})
+                self.assertEqual(self.push("b", claudeQuotaSync={})["claudeQuotaSync"]["five_hour"], self.sample(60))
+                if action == "delete":
+                    self.store.delete_node("a")
+                else:
+                    self.configure("a", ["codex"] if action == "codex-only" else ["claude"], enabled=action != "disable")
+                    self.assertNotIn("claudeQuotaSync", self.push("a", claudeQuotaSync={}))
+                self.configure("a")
+                self.assertFalse(self.push("a", claudeQuotaSync={}).get("claudeQuotaSync"))
+                self.assertEqual(self.push("b", claudeQuotaSync={})["claudeQuotaSync"], baseline)
+
+    def test_peer_redraw_rollover_and_confirmed_reset_keep_original_sample_times(self):
+        self.store.publish_claude_display({"targets": ["a", "b", "c"], "five_hour": self.sample(48, 70),
+                                           "seven_day": self.sample(92, 80, 86400)})
+        self.push("a", claudeQuotaSync={"five_hour": self.sample(14, 50), "seven_day": self.sample(99, 60, 86400)})
+        self.assertEqual(self.push("c", claudeQuotaSync={})["claudeQuotaSync"],
+                         {"five_hour": self.sample(48, 70), "seven_day": self.sample(99, 60, 86400)})
+        self.push("b", claudeQuotaSync={"five_hour": self.sample(1, 45, 17000)})
+        self.assertEqual(self.push("c", claudeQuotaSync={})["claudeQuotaSync"]["five_hour"], self.sample(1, 45, 17000))
+        for used, age in [(0, 30), (5, 10)]:
+            fresh = {"five_hour": self.sample(used, age, 17000), "seven_day": self.sample(used, age, 86400),
+                     "cleared_at": self.now - 30}
+            self.push("b", claudeQuotaSync=fresh)
+            self.push("a", claudeQuotaSync={"seven_day": self.sample(96, 40, 86400)})
+            self.assertEqual(self.push("c", claudeQuotaSync={})["claudeQuotaSync"], fresh)
+        self.assertTrue(all(not n["quotas"] for n in self.store.pull("", 0, 100)["nodes"]))
+
+    def test_delayed_or_empty_peer_update_cannot_replace_newer_windows(self):
+        targets = ["a", "b"]
+        self.store.publish_claude_display({"targets": targets})
+        snapshot = {"five_hour": self.sample(41), "seven_day": self.sample(24, 15, 86400)}
+        self.push("a", claudeQuotaSync=snapshot)
+        for delayed in ({"seven_day": self.sample(13, 60, 86400)}, {}):
+            self.push("a", claudeQuotaSync=delayed)
+            self.assertEqual(self.push("b", claudeQuotaSync={})["claudeQuotaSync"], snapshot)
+        self.store.publish_claude_display({"targets": []})
+        self.store.publish_claude_display({"targets": targets})
+        self.assertFalse(self.push("b", claudeQuotaSync={}).get("claudeQuotaSync"))
+
+    def test_own_confirmed_reset_blocks_pre_reset_peer_data_without_self_echo(self):
+        self.store.publish_claude_display({"targets": ["a", "b"], "five_hour": self.sample(90, 90)})
+        self.push("b", claudeQuotaSync={"seven_day": self.sample(92, 50, 86400)})
+        fresh = {"cleared_at": self.now - 30, "seven_day": self.sample(1, 20, 86400)}
+        self.assertFalse(self.push("a", claudeQuotaSync=fresh).get("claudeQuotaSync"))
+        self.assertEqual(self.push("b", claudeQuotaSync={})["claudeQuotaSync"], fresh)
+        updated = self.sample(4, 10)
+        self.push("b", claudeQuotaSync={"five_hour": updated})
+        self.assertEqual(self.push("a", claudeQuotaSync=fresh)["claudeQuotaSync"], {"five_hour": updated})
+
+    def test_only_valid_window_fields_are_shared(self):
+        self.store.publish_claude_display({"targets": ["a", "b"], "session": "private",
+                                           "five_hour": dict(self.sample(0), token="private"),
+                                           "seven_day": self.sample(90, 200, -20)})
+        for bad in (self.sample(True), self.sample(101), self.sample(1, -3600), self.sample(8, 10, 605000)):
+            self.push("a", claudeQuotaSync={"seven_day": bad, "cleared_at": self.now + 1, "sessions": ["private"]})
+            self.assertEqual(self.push("b", claudeQuotaSync={})["claudeQuotaSync"], {"five_hour": self.sample(0)})
+        self.push("a", claudeQuotaSync={"seven_day": dict(self.sample(2), token="private")})
+        self.assertEqual(self.push("b", claudeQuotaSync={})["claudeQuotaSync"],
+                         {"five_hour": self.sample(0), "seven_day": self.sample(2)})
+
+    def test_signed_probe_only_uploads_local_samples_and_clears_disabled_sync(self):
+        home = self.root / "claude"
+        cache = home / "ccline/.native_usage.json"
+        cache.parent.mkdir(parents=True)
+        shared = home / "codexbar-usage/claude-quota.json"
+        config = self.root / "config.json"
+        config.write_text(json.dumps({"nodeID": "a", "signingKey": hub_mod.derive_signing_key("cbw_" + "a" * 40),
+                                      "hubURL": self.start_server(), "enabledProviders": ["claude"], "bridgeStatusLine": False,
+                                      "claudeHome": str(home), "codexHome": str(self.root / "codex"),
+                                      "geminiHome": str(self.root / "gemini")}))
+        extra = self.root / "separate"
+        (extra / "ccline").mkdir(parents=True)
+        (extra / "ccline/.native_usage.json").write_text(json.dumps({
+            "codexbar_sync": True, "quota": {"five_hour": self.sample(98)}
+        }))
+        config.with_suffix(".dirs.json").write_text(json.dumps([{"provider": "claude", "path": str(extra)}]))
+        agent = probe_mod.ProbeAgent(config, self.root / "state")
+        self.addCleanup(agent.live.close)
+        local = {"five_hour": self.sample(11, 60), "seven_day": self.sample(4, 50, 86400)}
+        remote = {"five_hour": self.sample(35), "seven_day": self.sample(5, 20, 86400)}
+        self.store.publish_claude_display(dict(remote, targets=["a"]))
+        data = dict(sessions=["private"], quota=dict(local, token="private"))
+        cache.write_text(json.dumps(data))
+        with patch.object(self.store, "ingest_push", wraps=self.store.ingest_push) as ingest:
+            self.assertFalse(agent.live.read_local_snapshot(["claude"]).get("claudeQuotaSync"))
+            agent.push_once(force_scan=True)
+            self.assertNotIn("claudeQuotaSync", ingest.call_args.args[1])
+            self.assertFalse(shared.exists())
+            data["codexbar_sync"] = True
+            cache.write_text(json.dumps(data))
+            self.assertTrue(agent.live.read_local_snapshot(["claude"])["claudeQuotaSync"])
+            legacy = {"ok": True, "desiredProviders": ["claude"], "bridgeStatusLine": False}
+            with patch.object(self.store, "ingest_push", return_value=legacy):
+                agent.push_once(force_scan=True)
+                self.assertFalse(shared.exists())
+            for _ in range(2):
+                agent.push_once(force_scan=True)
+                payload = ingest.call_args.args[1]
+                self.assertEqual(payload["claudeQuotaSync"], local)
+                self.assertNotIn("private", json.dumps(payload))
+                self.assertEqual({w["name"]: w["usedPercent"] for w in payload["quotas"][0]["windows"]},
+                                 {"5h": 11, "7d": 4})
+                self.assertEqual(json.loads(shared.read_text()), remote)
+                self.assertEqual(json.loads(cache.read_text()), data)
+            self.assertFalse((extra / "codexbar-usage/claude-quota.json").exists())
+            with patch.object(self.store, "ingest_push", return_value=legacy):
+                agent.push_once(force_scan=True)
+                self.assertFalse(shared.exists())
+            agent.push_once(force_scan=True)
+            self.assertEqual(json.loads(shared.read_text()), remote)
+            self.store.publish_claude_display({"targets": []})
+            agent.push_once(force_scan=True)
+            self.assertFalse(shared.exists())
+            self.store.publish_claude_display(dict(remote, targets=["a"]))
+            agent.push_once(force_scan=True)
+            self.assertEqual(json.loads(shared.read_text()), remote)
+            self.configure("a", providers=[])
+            agent.push_once(force_scan=True)
+            self.assertFalse(shared.exists())
+            self.assertEqual(json.loads(cache.read_text()), data)
 
 
 if __name__ == "__main__":

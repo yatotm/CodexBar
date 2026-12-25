@@ -119,10 +119,41 @@ def valid_quota(quota):
         used = win.get("usedPercent")
         if isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used) or not (0 <= used <= 100):
             return False
+        when = win.get("observedAt", at)
+        if type(when) not in (float, int) or not 0 < when <= at:
+            return False
         rst = win.get("resetsAt")
         if rst is not None and (isinstance(rst, bool) or not isinstance(rst, (int, float)) or not math.isfinite(rst) or rst <= 0):
             return False
     return True
+
+
+def claude_display(value, now):
+    result = {}
+    for key, duration in (("five_hour", 18000), ("seven_day", 604800)):
+        window = value.get(key)
+        if not isinstance(window, dict):
+            continue
+        at, reset, used = window.get("observed_at"), window.get("resets_at"), window.get("used_percentage")
+        if (type(at) is int and type(reset) is int and 0 < at <= now and at < reset <= at + duration + 60
+                and type(used) in (int, float) and 0 <= used <= 100 and (key == "five_hour" or reset > now)):
+            result[key] = {"observed_at": at, "resets_at": reset, "used_percentage": used}
+    cut = value.get("cleared_at")
+    if type(cut) is int and now - 604800 < cut <= result.get("seven_day", {}).get("observed_at", 0):
+        result["cleared_at"] = cut
+    return result
+
+
+def merge_claude_displays(samples, cut=0):
+    cut = max([cut] + [s.get("cleared_at", 0) for s in samples])
+    result = {}
+    for name in ("five_hour", "seven_day"):
+        candidates = [s[name] for s in samples if name in s and s[name]["observed_at"] >= cut]
+        if candidates:
+            result[name] = max(candidates, key=lambda w: (w["resets_at"], w["used_percentage"], -w["observed_at"]))
+    if cut and "seven_day" in result:
+        result["cleared_at"] = cut
+    return result
 
 
 def valid_live_task(task):
@@ -219,6 +250,9 @@ class HubStore:
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.directory / "hub-v1.sqlite"
         self.lock = threading.RLock()
+        self.claude_targets = set()
+        self.claude_display = {}
+        self.claude_peers = {}
         self.condition = threading.Condition(self.lock)
         self.nonces = {}
         self.auth_failures = {}
@@ -405,6 +439,8 @@ class HubStore:
                     bridge_statusline=excluded.bridge_statusline
             """, (node_id, name, signing_key, enabled, ",".join(providers), bridge))
             allowed = set(providers) if enabled else set()
+            if "claude" not in allowed or not existing or existing[0] != signing_key:
+                self.revoke_claude_display(node_id)
             for tid, raw in self.conn.execute("SELECT id,payload FROM live_tasks WHERE node=?", (node_id,)).fetchall():
                 if json.loads(raw).get("provider") not in allowed:
                     self.conn.execute("DELETE FROM live_tasks WHERE node=? AND id=?", (node_id, tid))
@@ -417,8 +453,13 @@ class HubStore:
             self.condition.notify_all()
             return self._nodes_list_locked()
 
+    def revoke_claude_display(self, node_id):
+        self.claude_peers.pop(node_id, None)
+        self.claude_targets.discard(node_id)
+
     def delete_node(self, node_id):
         with self.lock:
+            self.revoke_claude_display(node_id)
             self.conn.execute("DELETE FROM records WHERE node=?", (node_id,))
             self.conn.execute("DELETE FROM live_tasks WHERE node=?", (node_id,))
             self.conn.execute("DELETE FROM gemini_val_usage WHERE node=?", (node_id,))
@@ -431,6 +472,31 @@ class HubStore:
             self.set_meta("liveRevision", live_rev)
             self.conn.commit()
             self.condition.notify_all()
+
+    def publish_claude_display(self, payload):
+        targets = payload.get("targets")
+        if (not isinstance(targets, list) or len(targets) > 256 or
+                not all(isinstance(t, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", t) for t in targets)):
+            raise ValueError("额度接收节点无效")
+        with self.lock:
+            allowed = {node for node, providers in self.conn.execute("SELECT id,providers FROM nodes WHERE enabled=1")
+                       if "claude" in providers.split(",")}
+            # 只有管理端明确选中的 Claude 节点能收到汇总, 不给探针任何查询权限
+            self.claude_targets = allowed.intersection(targets)
+            self.claude_peers = {k: v for k, v in self.claude_peers.items() if k in self.claude_targets}
+            self.claude_display = claude_display(payload, time.time())
+
+    def exchange_claude_display(self, node, incoming, now):
+        if not isinstance(incoming, dict) or node not in self.claude_targets:
+            self.claude_peers.pop(node, None)
+            return {}
+        previous = claude_display(self.claude_peers.get(node, {}), now)
+        local = merge_claude_displays([previous, claude_display(incoming, now)])
+        self.claude_peers[node] = local
+        # Mac 休眠时仍允许已授权的节点互通, 无需把对端记录存入账本
+        samples = [claude_display(self.claude_display, now)]
+        samples.extend(claude_display(v, now) for k, v in self.claude_peers.items() if k != node)
+        return merge_claude_displays(samples, local.get("cleared_at", 0))
 
     def ingest_push(self, node_info, payload):
         node_id = node_info["id"]
@@ -596,6 +662,10 @@ class HubStore:
                     self.condition.notify_all()
                 else:
                     self.conn.commit()
+                if "claude" in allowed:
+                    shared = self.exchange_claude_display(node_id, payload.get("claudeQuotaSync"), now)
+                    if isinstance(payload.get("claudeQuotaSync"), dict):
+                        reply["claudeQuotaSync"] = shared
                 return reply
             except Exception:
                 self.conn.rollback()
@@ -901,14 +971,17 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 self.respond(400, {"error": str(err)[:160]})
             return
 
-        if parsed.path in ("/v1/nodes/upsert", "/v1/nodes/delete"):
+        if parsed.path in ("/v1/nodes/upsert", "/v1/nodes/delete", "/v1/claude-quota"):
             if not self.require_viewer_auth():
                 return
             try:
                 payload = json.loads(body)
                 if not isinstance(payload, dict):
                     raise ValueError("请求格式无效")
-                if parsed.path == "/v1/nodes/upsert":
+                if parsed.path == "/v1/claude-quota":
+                    self.server.store.publish_claude_display(payload)
+                    self.respond(200, {"ok": True})
+                elif parsed.path == "/v1/nodes/upsert":
                     nodes = self.server.store.upsert_node(payload)
                     self.respond(200, {"ok": True, "nodes": nodes})
                 else:

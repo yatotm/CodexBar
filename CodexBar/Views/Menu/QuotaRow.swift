@@ -3,6 +3,7 @@ import SwiftUI
 /// 单个额度窗口行, 布局宽度固定以避免不同文案撑宽菜单面板
 struct QuotaRow: View {
     let window: QuotaWindow
+    var missingResetText = "--"
     @Environment(\.mainPanelEntranceAnimationsEnabled) private var animatesEntrance
     @State private var revealedPercent: Double = 0
 
@@ -57,7 +58,7 @@ private extension QuotaRow {
 
     var resetText: String {
         guard window.hasData, let resetsAt = window.resetsAt else {
-            return "--"
+            return missingResetText
         }
 
         return Self.resetFormatter.string(from: resetsAt)

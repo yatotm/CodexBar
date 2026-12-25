@@ -80,22 +80,83 @@ class CollectorTests(unittest.TestCase):
         return [json.loads(r[0]) for r in self.db.connection.execute("SELECT payload FROM records")
                 if json.loads(r[0])["kind"] == kind]
 
-    def test_existing_claude_cache_is_read_without_running_statusline(self):
+    def test_claude_only_uses_native_cache_and_ignores_shared_display(self):
+        now = int(dt.datetime.now(dt.timezone.utc).timestamp())
         directory = self.claude / "ccline"
         directory.mkdir()
-        reset = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=6)
         (directory / ".api_usage_cache.json").write_text(json.dumps({
-            "five_hour_utilization": 53.5, "seven_day_utilization": 6,
-            "resets_at": reset.isoformat(), "cached_at": NOW, "secret": "DO_NOT_EXPORT"
+            "five_hour_utilization": 53.5, "seven_day_utilization": 90,
+            "resets_at": dt.datetime.fromtimestamp(now + 86400, dt.timezone.utc).isoformat(), "cached_at": NOW
         }))
-        result = self.scan()
-        quota = result.quotas["claude"]
-        self.assertEqual(quota["windows"][0]["usedPercent"], 53.5)
-        self.assertIsNone(quota["windows"][0]["resetsAt"])
-        self.assertAlmostEqual(quota["windows"][1]["resetsAt"], reset.timestamp(), delta=1)
+        bridge = self.claude / "codexbar-usage"
+        bridge.mkdir()
+        (bridge / "claude-quota.json").write_text(json.dumps({
+            "five_hour": {"used_percentage": 92, "observed_at": now, "resets_at": now + 3600}
+        }))
+        self.assertNotIn("claude", self.scan().quotas)
+        self.assertEqual(collector.scan_claude_weekly_windows(self.claude, directory=self.root / "state")["windows"], [])
+        (directory / ".native_usage.json").write_text(json.dumps({"quota": {
+            "five_hour": {"used_percentage": 35, "observed_at": now - 5, "resets_at": now + 3600},
+            "seven_day": {"used_percentage": 5.5, "observed_at": now - 20, "resets_at": now + 86400}},
+            "secret": "DO_NOT_EXPORT"}))
+        quota = self.scan().quotas["claude"]
+        self.assertEqual(quota["observedAt"], now - 5)
+        self.assertEqual(quota["windows"][0]["usedPercent"], 35)
+        self.assertEqual(quota["windows"][1]["observedAt"], now - 20)
+        self.assertEqual(quota["windows"][1]["usedPercent"], 5.5)
         self.assertNotIn("DO_NOT_EXPORT", json.dumps(self.db.export("", 0, 3000)))
-        result.observe_quota("claude", {"five_hour": {"utilization": 1}}, quota["observedAt"] - 20)
-        self.assertEqual(result.quotas["claude"]["windows"][0]["usedPercent"], 53.5)
+
+    def test_claude_partial_windows_do_not_retime_or_regress_the_other_window(self):
+        now = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        value = collector.Collector(self.db, self.codex, self.claude, ["claude"])
+        def observe(age, five=None, week=None):
+            windows = {}
+            for key, used, duration in [("five_hour", five, 900), ("seven_day", week, 86400)]:
+                if used is not None:
+                    windows[key] = {"used_percentage": used, "resets_at": now + duration}
+            value.observe_quota("claude", windows, now - age)
+        observe(90, 30, 2)
+        observe(60, week=5)
+        observe(30, 30, 4)
+        observe(1, 2, 1)
+        observe(-30, 100, 100)
+        value.observe_quota("claude", {"five_hour": {"used_percentage": 99, "resets_at": now + 36000}}, now)
+        sample = value.quotas["claude"]
+        self.assertEqual(sample["observedAt"], now - 60)
+        self.assertEqual(sample["windows"], [
+            {"name": "5h", "usedPercent": 30, "resetsAt": now + 900, "observedAt": now - 90},
+            {"name": "7d", "usedPercent": 5, "resetsAt": now + 86400}
+        ])
+
+    def test_same_week_reset_ignores_other_session_redraws_and_older_files(self):
+        now = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        def sample(session, age, used, short=None):
+            limits = {"seven_day": {"used_percentage": used, "resets_at": now + 86400}}
+            if short is not None:
+                limits["five_hour"] = {"used_percentage": short, "resets_at": now + 3600}
+            return {"type": "codexbar_signal", "event": "statusline", "session": session * 64,
+                    "timestamp": dt.datetime.fromtimestamp(now - age, dt.timezone.utc).isoformat(),
+                    "rateLimits": limits}
+        root = self.claude / "codexbar-usage/signals"
+        self.write([sample("a", 86400, 96)], root / "01.jsonl")
+        current = self.write([sample("b", 600, 96), sample("c", 595, 92), sample("a", 590, 99, 75),
+                              sample("a", 500, 0, 0), sample("b", 490, 96), sample("c", 470, 92),
+                              sample("a", 400, 1, 4), sample("a", 80, 5, 38)], root / "02.jsonl")
+        for _ in range(2):
+            quota = self.scan().quotas["claude"]
+            self.assertEqual([w["usedPercent"] for w in quota["windows"]], [38, 5])
+            self.assertEqual(quota["observedAt"], now - 80)
+            self.write([sample("b", 10, 96), sample("c", 5, 92)], current, append=True)
+
+    def test_gemini_missing_short_only_keeps_a_known_expired_window_for_the_same_account(self):
+        previous = {"provider": "gemini", "accountKey": "a", "observedAt": 80,
+                    "windows": [{"name": "5h", "usedPercent": 83, "resetsAt": 99}]}
+        latest = {"provider": "gemini", "accountKey": "a", "observedAt": 100,
+                  "windows": [{"name": "7d", "usedPercent": 26, "resetsAt": 1000}]}
+        self.assertEqual(collector.keep_expired_gemini_window(latest, previous, 100)["windows"][0],
+                         dict(previous["windows"][0], observedAt=80))
+        other = dict(latest, accountKey="b")
+        self.assertEqual(collector.keep_expired_gemini_window(other, previous, 100), other)
 
     def test_nanosecond_cache_timestamp_supports_older_python(self):
         value = collector.timestamp("2026-09-09T04:16:26.569515188+00:00")
@@ -210,13 +271,13 @@ class CollectorTests(unittest.TestCase):
         directory = self.claude / "ccline"
         directory.mkdir()
         target = self.root / "outside.json"
-        target.write_text(json.dumps({"five_hour_utilization": 50, "cached_at": NOW}))
-        cache = directory / ".api_usage_cache.json"
+        target.write_text(json.dumps({"quota": {"five_hour": {"used_percentage": 50, "observed_at": 10, "resets_at": 100}}}))
+        cache = directory / ".native_usage.json"
         cache.symlink_to(target)
         self.assertNotIn("claude", self.scan().quotas)
         cache.unlink()
-        cache.write_text(json.dumps({"five_hour_utilization": 50,
-                                     "cached_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)).isoformat()}))
+        cache.write_text(json.dumps({"quota": {"five_hour": {"used_percentage": 50,
+                                     "observed_at": 2100000000, "resets_at": 2100003600}}}))
         self.assertNotIn("claude", self.scan().quotas)
 
     def test_cumulative_duplicates_and_incremental_tail(self):
@@ -676,8 +737,9 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(len(installed["hooks"]["Stop"]), 2)
         collector.configure_claude(self.claude)
         self.assertEqual(json.loads(settings.read_text()), installed)
+        reset = int(dt.datetime.now(dt.timezone.utc).timestamp()) + 3600
         raw = json.dumps({"session_id": "private-session", "cwd": "/private/project",
-                          "rate_limits": {"five_hour": {"used_percentage": 23, "resets_at": 2000000000}},
+                          "rate_limits": {"five_hour": {"used_percentage": 23, "resets_at": reset}},
                           "access_token": "SECRET_CREDENTIAL"}).encode()
         result = subprocess.run(installed["statusLine"]["command"], shell=True, input=raw, capture_output=True)
         self.assertEqual(result.stdout, raw)
@@ -688,7 +750,23 @@ class CollectorTests(unittest.TestCase):
         self.scan()
         quotas = json.loads(self.db.get("quotas"))
         self.assertEqual(quotas[0]["windows"][0]["usedPercent"], 23)
-        self.assertEqual(quotas[0]["windows"][0]["resetsAt"], 2000000000)
+        self.assertEqual(quotas[0]["windows"][0]["resetsAt"], reset)
+        collector.configure_claude(self.claude, uninstall=True)
+        self.assertEqual(json.loads(settings.read_text()), original)
+
+    def test_claude_refresh_interval_is_specific_to_this_installation(self):
+        settings = self.claude / "settings.json"
+        original = {"statusLine": {"type": "command", "command": "cat", "padding": 3}}
+        settings.write_text(json.dumps(original))
+        collector.configure_claude(self.claude, include_hooks=False)
+        journal = self.claude / "codexbar-usage/installation.json"
+        state = json.loads(journal.read_text())
+        self.assertNotIn("refreshInterval", state["installedStatusLine"])
+        state["installedStatusLine"]["refreshInterval"] = 30
+        journal.write_text(json.dumps(state))
+        settings.write_text(json.dumps({"statusLine": state["installedStatusLine"]}))
+        collector.configure_claude(self.claude, include_hooks=False)
+        self.assertEqual(json.loads(settings.read_text())["statusLine"]["refreshInterval"], 30)
         collector.configure_claude(self.claude, uninstall=True)
         self.assertEqual(json.loads(settings.read_text()), original)
 

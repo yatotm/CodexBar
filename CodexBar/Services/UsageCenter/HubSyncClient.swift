@@ -149,6 +149,39 @@ nonisolated enum HubCrypto {
     }
 }
 
+nonisolated struct ClaudeQuotaDisplay: Encodable, Equatable, Sendable {
+    struct Sample: Encodable, Equatable, Sendable {
+        let usedPercentage: Double
+        let resetsAt: Int64
+        let observedAt: Int64
+
+        init?(_ quota: UsageQuotaObservation?, name: String) {
+            guard let quota, quota.provider == "claude", quota.isValid,
+                  let window = quota.windows.first(where: { $0.name == name }), let reset = window.resetsAt else { return nil }
+            let at = window.observedAt ?? quota.observedAt
+            guard at <= Date().timeIntervalSince1970, reset > at, reset - at <= (name == "5h" ? 18060 : 604860) else { return nil }
+            usedPercentage = window.usedPercent
+            resetsAt = Int64(reset)
+            observedAt = Int64(at)
+        }
+    }
+
+    let fiveHour: Sample?
+    let sevenDay: Sample?
+    let clearedAt: Int64
+    let targets: [String]
+
+    func data(local: Bool) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        encoder.outputFormatting = .sortedKeys
+        if local {
+            return try encoder.encode(Self(fiveHour: fiveHour, sevenDay: sevenDay, clearedAt: clearedAt, targets: []))
+        }
+        return try encoder.encode(self)
+    }
+}
+
 actor HubSyncClient {
     private static let hubKeychainService = "io.github.yatotm.codexbar.hub-viewer"
     private static let nodeKeychainService = "io.github.yatotm.codexbar.probe-node"
@@ -288,6 +321,29 @@ actor HubSyncClient {
         }
         lanProcess = nil
         activeLanPort = nil
+    }
+
+    func writeClaudeDisplay(_ display: ClaudeQuotaDisplay?, home: String) throws {
+        let path = home.isEmpty ? CodexCLIResolver.environment["CLAUDE_CONFIG_DIR"] ?? "~/.claude" : home
+        let directory = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+            .appendingPathComponent("codexbar-usage", isDirectory: true)
+        let file = directory.appendingPathComponent("claude-quota.json")
+        let fm = FileManager.default
+        guard (try? directory.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { return }
+        guard let display else {
+            if fm.fileExists(atPath: file.path) {
+                try fm.removeItem(at: file)
+            }
+            return
+        }
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try display.data(local: true).write(to: file, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
+    func publishClaudeDisplay(_ display: ClaudeQuotaDisplay, hubURL: String, readToken: String, allowHTTP: Bool) async throws {
+        let url = try endpointURL(hubURL: hubURL, path: "/v1/claude-quota", query: [], allowLoopbackHTTP: allowHTTP)
+        _ = try await sendRequest(url: url, method: "POST", bearer: readToken, body: display.data(local: false), timeout: 6)
     }
 
     func checkHealth(hubURL: String) async throws -> Bool {

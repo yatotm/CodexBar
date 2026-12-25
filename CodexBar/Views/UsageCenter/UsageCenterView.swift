@@ -1086,7 +1086,14 @@ struct UsageQuotaTile: View {
             }
             .frame(minHeight: 20)
             ForEach(windowNames, id: \.self) { name in
-                windowRow(name: name, window: quota.windows.first { $0.name == name })
+                let window = quota.windows.first { $0.name == name }
+                if name == "5h", let reset = window?.resetsAt, quota.provider == "claude" || quota.provider == "gemini" {
+                    TimelineView(.explicit([.distantPast, Date(timeIntervalSince1970: reset)])) { context in
+                        windowRow(name: name, window: window, now: max(context.date, .now).timeIntervalSince1970)
+                    }
+                } else {
+                    windowRow(name: name, window: window, now: Date().timeIntervalSince1970)
+                }
             }
         }
         .lineLimit(1)
@@ -1096,15 +1103,17 @@ struct UsageQuotaTile: View {
         .help(sourceName + " · 观测时间: " + Date(timeIntervalSince1970: quota.observedAt).formatted())
     }
 
-    private func windowRow(name: String, window: UsageQuotaObservation.Window?) -> some View {
-        HStack(spacing: 8) {
+    private func windowRow(name: String, window: UsageQuotaObservation.Window?, now: Double) -> some View {
+        let restored = name == "5h" && quota.fiveHourQuotaRestored(at: now)
+        let resetTime = window?.resetsAt.map { Date(timeIntervalSince1970: $0).formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute()) }
+        return HStack(spacing: 8) {
             Text(name.uppercased())
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 26, alignment: .leading)
             if let window {
-                let expired = window.resetsAt.map { $0 <= Date().timeIntervalSince1970 } ?? false
-                let remaining = max(0, min(100, Int((100 - window.usedPercent).rounded())))
+                let expired = !restored && window.resetsAt.map { $0 <= now } == true
+                let remaining = restored ? 100 : max(0, min(100, Int((100 - window.usedPercent).rounded())))
                 let barColor = remaining <= 15 ? Color.red : remaining <= 35 ? Color.orange : accent
                 ControlCenterProportionalBar(
                     segments: expired ? [] : [.init(fraction: Double(remaining) / 100.0, color: barColor)],
@@ -1118,11 +1127,11 @@ struct UsageQuotaTile: View {
                     .frame(width: 54, alignment: .trailing)
             } else {
                 Spacer(minLength: 0)
-                Text("—")
+                Text(name == "5h" && (quota.provider == "claude" || quota.provider == "gemini") ? "--" : "—")
                     .foregroundStyle(.tertiary)
                     .accessibilityLabel("暂无额度数据")
             }
-            Text(window?.resetsAt.map { Date(timeIntervalSince1970: $0).formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute()) } ?? "")
+            Text(restored ? "—" : resetTime ?? "")
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(.tertiary)
                 .frame(width: 86, alignment: .trailing)

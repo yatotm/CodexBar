@@ -386,7 +386,7 @@ nonisolated enum GeminiValuationCalculator {
         var live: [UsageObservedWindow] = []
         for observation in observations where observation.provider == "claude" && observation.isValid && observation.observedAt <= now {
             guard let window = observation.windows.first(where: { $0.name == "7d" }) else { continue }
-            let at = observation.observedAt
+            let at = window.observedAt ?? observation.observedAt
             guard let reset = window.resetsAt else {
                 if now - at < week && at > (fallback?.observedAt ?? 0) {
                     fallback = observation
@@ -426,6 +426,14 @@ nonisolated enum GeminiValuationCalculator {
         return UsageQuotaObservation(provider: "claude", observedAt: point.at, windows: [
             .init(name: "7d", usedPercent: point.used, resetsAt: reset)
         ])
+    }
+
+    static func claudeClearTime(history: [UsageObservedWindow], weekly: UsageQuotaObservation?) -> Double {
+        guard let weekly, let reset = weekly.windows.first(where: { $0.name == "7d" })?.resetsAt else { return 0 }
+        return history.filter { $0.resetsAt == reset && $0.decreased }.compactMap { source in
+            let points = source.observations.filter { $0.at <= weekly.observedAt }.sorted { $0.at < $1.at }
+            return claudeResets(points).last?.upperBound
+        }.max() ?? 0
     }
 
     private static func claudeResets(_ points: [UsageQuotaPoint]) -> [ClosedRange<Double>] {

@@ -142,7 +142,156 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def claude_quota_priority(quota, now):
+CLAUDE_WINDOWS = (("five_hour", "5h", 18000), ("seven_day", "7d", 604800))
+
+
+def native_claude_cache(home):
+    path = home / "ccline/.native_usage.json"
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        return {}
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(65537)
+        value = json.loads(data) if len(data) <= 65536 else None
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def read_claude_live_quota(home):
+    path = home / "codexbar-usage/live-state.json"
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        return None
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(MAX_LINE + 1)
+        value = json.loads(data) if len(data) <= MAX_LINE else None
+        quota = value.get("latestQuota") if isinstance(value, dict) else None
+        if isinstance(quota, dict) and quota.get("provider") == "claude" and isinstance(quota.get("windows"), list):
+            return quota
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def clean_claude_snapshot(value, now):
+    result = {}
+    for key, _, duration in CLAUDE_WINDOWS:
+        sample = value.get(key) if isinstance(value, dict) else None
+        if not isinstance(sample, dict):
+            continue
+        used = sample.get("used_percentage")
+        at, reset = sample.get("observed_at"), sample.get("resets_at")
+        if (type(used) in (float, int) and 0 <= used <= 100 and type(at) is int and type(reset) is int
+                and 0 < at <= now and at < reset <= at + duration + 60 and (key == "five_hour" or reset > now)):
+            result[key] = {"observed_at": at, "used_percentage": used, "resets_at": reset}
+    if "seven_day" in result:
+        cut = value.get("cleared_at")
+        if type(cut) is int and 0 < cut <= result["seven_day"]["observed_at"] and now - cut < 604800:
+            result["cleared_at"] = cut
+    return result
+
+
+def claude_snapshot_quota(snapshot):
+    windows = []
+    for key, label, _ in CLAUDE_WINDOWS:
+        sample = snapshot.get(key)
+        if sample:
+            windows.append({"name": label, "usedPercent": sample["used_percentage"],
+                            "resetsAt": sample["resets_at"], "observedAt": sample["observed_at"]})
+    if not windows:
+        return None
+    return {"provider": "claude", "observedAt": max(w["observedAt"] for w in windows), "windows": windows}
+
+
+def merge_claude_quota(incoming, previous, now, *, live=False):
+    # 两个窗口可以独立缺失, 只给不同时间的窗口附加原始采样时间
+    def samples(quota):
+        result = {}
+        for w in quota.get("windows", []):
+            if not isinstance(w, dict):
+                continue
+            name = w.get("name")
+            at = w.get("observedAt", quota.get("observedAt", 0))
+            used, reset = w.get("usedPercent"), w.get("resetsAt")
+            if (name not in ("5h", "7d") or type(at) not in (float, int) or not 0 < at <= now
+                    or type(used) not in (float, int) or not 0 <= used <= 100):
+                continue
+            if reset is not None and (type(reset) not in (int, float) or not 0 < reset <= at + (18060 if name == "5h" else 604860)):
+                continue
+            result[name] = {"name": name, "observedAt": at, "usedPercent": used, "resetsAt": reset}
+        return result
+
+    old, new = samples(previous or {}), samples(incoming)
+    if not new:
+        return previous or None
+
+    def reset(pair, name):
+        return pair.get(name, {}).get("resetsAt") or 0
+
+    # 新短窗的配对周读数优先于旧短窗的重绘, 同周清零交给周账本确认
+    old_five, new_five = reset(old, "5h"), reset(new, "5h")
+    paired = min(old_five, new_five) > now and old_five != new_five
+    same_week = reset(new, "7d") == reset(old, "7d") > now
+    # 同机实时状态已经按会话排除了重绘, 旧增量库的单窗时间可能停留在清零前的高值上
+    live_short_current = (live and new_five == old_five and new_five > now
+                          and (new["5h"]["usedPercent"], new["5h"]["observedAt"])
+                          >= (old["5h"]["usedPercent"], old["5h"]["observedAt"]))
+
+    def zero(pair):
+        return all(pair.get(name, {}).get("usedPercent") == 0 for name in ("5h", "7d"))
+
+    chosen = []
+    for _, name, _ in CLAUDE_WINDOWS:
+        prior, current = old.get(name), new.get(name)
+        if not prior or not current:
+            winner = current or prior
+        else:
+            a, b = reset(old, name), reset(new, name)
+            if name == "7d" and a == b and paired:
+                take = new_five > old_five
+            elif name == "7d" and same_week and live_short_current and current["usedPercent"] != prior["usedPercent"]:
+                take = True
+            elif name == "7d" and a == b and current["observedAt"] < prior["observedAt"]:
+                # 增量扫描按文件从新到旧进行, 旧日的高值可能属于清零前
+                take = False
+            elif a == b and a > now:
+                if same_week and zero(old) != zero(new):
+                    take = current["observedAt"] > prior["observedAt"]
+                else:
+                    take = current["usedPercent"] > prior["usedPercent"]
+            elif a and b:
+                take = b > a
+            elif a or b:
+                take = current["observedAt"] >= a if a else prior["observedAt"] < b
+            else:
+                take = current["observedAt"] > prior["observedAt"]
+            winner = current if take else prior
+        if winner:
+            chosen.append(winner)
+    at = max(w["observedAt"] for w in chosen)
+    for w in chosen:
+        if w["observedAt"] == at:
+            del w["observedAt"]
+    return {"provider": "claude", "observedAt": at, "windows": chosen}
+
+
+def keep_expired_gemini_window(incoming, previous, now):
+    if (not previous or incoming.get("provider") != "gemini" or not incoming.get("accountKey")
+            or incoming["accountKey"] != previous.get("accountKey")
+            or any(w.get("name") == "5h" for w in incoming["windows"])):
+        return incoming
+    for window in previous.get("windows", []):
+        if window.get("name") != "5h":
+            continue
+        at = window.get("observedAt", previous["observedAt"])
+        reset = window.get("resetsAt") or 0
+        if at < reset <= now and at <= incoming["observedAt"]:
+            return dict(incoming, windows=[dict(window, observedAt=at)] + incoming["windows"])
+    return incoming
+
+
+def gemini_quota_priority(quota, now):
     observed = quota.get("observedAt", 0)
     window = next((w for w in quota.get("windows", []) if w.get("name") == "5h"), {})
     reset = window.get("resetsAt") or 0
@@ -155,19 +304,8 @@ def claude_quota_priority(quota, now):
 
 
 def prefer_quota(incoming, previous, now):
-    current = claude_quota_priority(incoming, now)
-    prior = claude_quota_priority(previous, now)
-    if incoming.get("provider") != "claude" or not current[0] or current[:2] != prior[:2]:
-        return current >= prior
-    new = {w.get("name"): w.get("usedPercent") for w in incoming["windows"]}
-    old = {w.get("name"): w.get("usedPercent") for w in previous["windows"]}
-    if any(type(w.get("5h")) not in (int, float) or not 0 <= w["5h"] <= 100 for w in (new, old)):
-        return current >= prior
-    # 清零不会移动截止时间, 让 Mac 使用原始周记录确认是否用卡
-    if current[2] == prior[2] and current[2] > now and (new["5h"] == new.get("7d") == 0 or old["5h"] == old.get("7d") == 0):
-        return incoming["observedAt"] >= previous["observedAt"]
-    if new["5h"] != old["5h"]:
-        return new["5h"] > old["5h"]
+    current = gemini_quota_priority(incoming, now)
+    prior = gemini_quota_priority(previous, now)
     return current >= prior
 
 
@@ -850,14 +988,18 @@ class Collector:
         if provider == "gemini" and getattr(self, "gemini_active_account", None):
             observation["accountKey"] = self.gemini_active_account
         previous = self.quotas.get(provider, {})
-        if provider in ("claude", "gemini"):
-            # 有效的 5h 完整快照优先, 用量与时间始终保留在同一份观察中
+        if provider == "claude":
+            merged = merge_claude_quota(observation, previous, time.time())
+            if merged:
+                self.quotas[provider] = merged
+            return
+        if provider == "gemini":
             now = time.time()
             replace = prefer_quota(observation, previous, now)
         else:
             replace = observed_at >= previous.get("observedAt", 0)
         if replace:
-            self.quotas[provider] = observation
+            self.quotas[provider] = keep_expired_gemini_window(observation, previous, time.time())
 
     def codex_context(self, state, payload, typ, sub):
         key, scope, actual = codex_request_context(state, payload, typ, sub)
@@ -1023,7 +1165,14 @@ class Collector:
         if event == "PermissionRequest" and isinstance(row.get("id"), str):
             self.emit(state, "permission", row["id"], date, permissions=1)
         if event == "statusline" and state["auth"] == "oauth" and isinstance(row.get("rateLimits"), dict):
-            self.observe_quota("claude", row["rateLimits"], date.timestamp())
+            # 回放旧状态栏日志时, 不能把另一个空闲终端的定时重绘当成清零后的新用量
+            seen = state.setdefault("quotaFingerprints", {})
+            fingerprint = digest(row["rateLimits"])
+            if seen.get(session) != fingerprint:
+                seen[session] = fingerprint
+                if len(seen) > 256:
+                    del seen[next(iter(seen))]
+                self.observe_quota("claude", row["rateLimits"], date.timestamp())
 
     def gemini(self, row, state, date):
         if row.get("type") == "codexbar_signal":
@@ -1311,6 +1460,12 @@ class Collector:
                     self.collect_gemini_brains(root)
                 else:
                     self.scan_root(root, provider, api_home=api_only)
+            if provider == "claude" and not self.is_extra:
+                live = read_claude_live_quota(home)
+                if live:
+                    quota = merge_claude_quota(live, self.quotas.get("claude"), time.time(), live=True)
+                    if quota:
+                        self.quotas["claude"] = quota
         finally:
             self.deadline = deadline
 
@@ -1539,27 +1694,21 @@ class Collector:
                 "model": text(value["model"]), "project": text(value["project"])}
 
     def read_claude_quota_cache(self):
-        path = self.claude_home / "ccline/.api_usage_cache.json"
-        if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+        previous = self.quotas.get("claude")
+        # 旧接口缓存没有短窗截止时间, 不再把它留在增量导出的当前额度里
+        if previous and any(w["name"] == "5h" and not w.get("resetsAt") for w in previous["windows"]):
+            self.quotas.pop("claude", None)
+            previous = None
+        if (self.claude_home / "codexbar-usage/installation.json").is_file():
             return
-        try:
-            with path.open("rb") as stream:
-                data = stream.read(65537)
-            if len(data) > 65536:
-                raise ValueError("额度缓存过大")
-            value = json.loads(data)
-            observed = timestamp(value.get("cached_at"))
-            if not observed or observed.timestamp() > time.time() + 60:
-                return
-            # ccline 旧缓存的 resets_at 仅属于七天窗口, 不借给五小时窗口
-            self.observe_quota("claude", {
-                "five_hour": {"utilization": value.get("five_hour_utilization"),
-                              "resets_at": value.get("five_hour_resets_at")},
-                "seven_day": {"utilization": value.get("seven_day_utilization"),
-                              "resets_at": value.get("seven_day_resets_at", value.get("resets_at"))}
-            }, observed.timestamp())
-        except (OSError, ValueError, AttributeError, TypeError):
-            self.warnings.add("Claude 本地额度缓存暂时无法读取")
+        cache = native_claude_cache(self.claude_home)
+        now = time.time()
+        snapshot = clean_claude_snapshot(cache.get("quota"), now)
+        quota = claude_snapshot_quota(snapshot)
+        if quota:
+            if previous and previous["observedAt"] < snapshot.get("cleared_at", 0):
+                previous = None
+            self.quotas["claude"] = merge_claude_quota(quota, previous, now)
 
 
 class ValuationLedger:
@@ -2241,6 +2390,9 @@ def configure_claude(claude_home, uninstall=False, include_hooks=True):
             command = shlex.join([sys.executable, str(script_path), "claude-statusline", "--claude-home", str(claude_home)])
             installed = dict(previous or {})
             installed.update(type="command", command=command)
+            # 升级包装器沿用安装期间的重绘间隔, 卸载仍恢复原命令的配置
+            if journal and current_sl == journal["installedStatusLine"] and "refreshInterval" in current_sl:
+                installed["refreshInterval"] = current_sl["refreshInterval"]
             had_hooks = journal.get("hadHooks", True) if journal else "hooks" in settings
             group = None
             if include_hooks:
@@ -2385,9 +2537,15 @@ def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, a
         chosen_quota = existing_quota
         quota_accepted = bool(latest_quota)
         if latest_quota:
-            if not existing_quota or prefer_quota(latest_quota, existing_quota, now_ts):
+            if latest_quota.get("provider") == "claude":
+                prev = tasks.get(session_hash)
+                if not prev or prev.get("quotaFingerprint") != entry.get("quotaFingerprint") or not existing_quota:
+                    chosen_quota = merge_claude_quota(latest_quota, existing_quota, now_ts)
+                elif prev.get("tokenUsage") == entry.get("tokenUsage"):
+                    quota_accepted = False
+            elif not existing_quota or prefer_quota(latest_quota, existing_quota, now_ts):
                 chosen_quota = latest_quota
-            elif claude_quota_priority(existing_quota, now_ts)[0] and not claude_quota_priority(latest_quota, now_ts)[0]:
+            elif gemini_quota_priority(existing_quota, now_ts)[0] and not gemini_quota_priority(latest_quota, now_ts)[0]:
                 # 同一账号已有未过期 5h 完整快照时, 缺失 5h 的临时兜底快照不覆盖指纹或写入信号
                 quota_accepted = False
         if accepted_quota_out is not None:
@@ -2435,7 +2593,7 @@ def update_live_state_file(bridge_dir, session_hash, entry, latest_quota=None, a
         if owners:
             out_payload["owners"] = owners
         if chosen_quota:
-            out_payload["latestQuota"] = chosen_quota
+            out_payload["latestQuota"] = keep_expired_gemini_window(chosen_quota, existing_quota, now_ts)
         atomic_write(live_path, encode(out_payload).encode())
         return should_append_signal
 
@@ -2503,7 +2661,12 @@ def capture_claude(raw, claude_home, statusline=False):
         if isinstance(payload.get("fast_mode"), bool):
             entry["fastMode"] = payload["fast_mode"]
         try:
-            update_live_state_file(bridge_dir, session_hash, entry, latest_quota=format_quota_windows("claude", rate_limits, now_ts))
+            accepted = []
+            update_live_state_file(bridge_dir, session_hash, entry, latest_quota=format_quota_windows("claude", rate_limits, now_ts),
+                                   accepted_quota_out=accepted)
+            # 定时重绘不构成独立回执, 尤其不能把短暂的零值续成已确认的重置
+            if not any(accepted):
+                record.pop("rateLimits", None)
         except (OSError, BlockingIOError):
             pass
     directory = bridge_dir / "signals"
@@ -3139,22 +3302,10 @@ class ClaudeWeeklyLedger(ValuationLedger):
                             if first != last and first >= self.cutoff:
                                 rows.append((session, int(reset), first, used))
                             rows.append((session, int(reset), last, used))
-        cache = self.home / "ccline/.api_usage_cache.json"
-        if cache.is_file() and not cache.is_symlink() and not cache.parent.is_symlink():
-            try:
-                with cache.open("rb") as stream:
-                    value = json.loads(stream.read(65537))
-                obs = timestamp(value.get("cached_at"))
-                raw_reset = value.get("seven_day_resets_at", value.get("resets_at"))
-                reset_date = timestamp(raw_reset)
-                reset = reset_date.timestamp() if reset_date else number(raw_reset)
-                used = value.get("seven_day_utilization")
-                if obs and type(used) in (int, float) and 0 <= used <= 100:
-                    at = obs.timestamp()
-                    if self.cutoff <= at <= time.time() + 60 and at - 60 <= reset <= at + 8 * 86400:
-                        rows.append(("ccline", reset, at, used))
-            except (OSError, ValueError, AttributeError, TypeError):
-                pass
+        if not (self.home / "codexbar-usage/installation.json").is_file():
+            week = clean_claude_snapshot(native_claude_cache(self.home).get("quota"), time.time()).get("seven_day")
+            if week:
+                rows.append(("ccline", week["resets_at"], week["observed_at"], week["used_percentage"]))
         return self.build_windows(sorted(rows, key=lambda r: (r[1], r[2], r[3])), preserve_resets=True)
 
 

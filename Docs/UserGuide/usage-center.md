@@ -28,7 +28,11 @@ Claude Code 状态栏提供思考强度时，任务卡片和任务中心会在�
 
 在来源编辑页点击 `启用补充记录` 后，原生状态栏会提供 `5h` 和 `7d` 各自的重置时间。原有状态栏样式和输出保留，CodexBar 不额外请求 Anthropic。原生额度通常在当前会话首次收到响应后出现，实时任务接入与额度接入是独立功能。
 
-未取得原生数据时，仍可读取已有的 `~/.claude/ccline/.api_usage_cache.json`。旧格式只保存七天重置时间，五小时缺失时显示 `--`，不会借用七天时间。已知窗口结束后，旧缓存不会让过期用量重新出现；没有重置时间且观察已超过窗口长度时，也显示未知。
+Claude 与 agy 的五小时窗口到期后，菜单和控制中心显示剩余 `100%`，重置时间显示 `—`。收到新响应后直接使用实际比例与截止时间。如果从未收到这个窗口的有效额度，则显示 `--`。到期显示不产生新的历史读数。
+
+离线版 CC Line 直接使用 Claude Code 提供的 `rate_limits`，按周、五小时的顺序显示已用百分比。它不读取 Claude 登录凭据，也不请求额度接口。旧版 `~/.claude/ccline/.api_usage_cache.json` 保留在原处，两个项目都不再使用其中的联网读数。旧版 CC Line 本身仍可能联网，升级 CodexBar 或探针不会替换它。
+
+如果所有参与同步的主目录共用同一 Claude 订阅，可在 Mac 和相应节点的 CC Line 用量段 `[segments.options]` 下设置 `codexbar_sync = true`，或使用 `ccline --codexbar`。默认只显示本机数据。启用后，CodexBar 通过现有中枢分发已核对的窗口，探针在上报时取回，CC Line 在下次重绘时读取。附加目录不参与。中枢不可用时，保留仍有效的最后读数。没有设备获得新的官方响应时，刷新状态栏不会获得新用量。
 
 | 指标 | 来源与边界 |
 | --- | --- |
@@ -187,7 +191,7 @@ Claude 的日志统计可以直接使用。已有额度缓存也会自动读取�
 
 采集器不读取 Claude 登录凭据、macOS 中的 Claude 凭据或 Claude 认证文件，也不向 Anthropic 发起请求。原状态栏命令原本具有的行为由该命令决定。
 
-官方目前要求 Claude Code `2.1.251` 或更高版本，且满足相应订阅条件并完成首次 API 响应后，状态栏才可能带有 `rate_limits`。这是可选状态栏接入的条件，不影响读取已经存在的 ccline 缓存。缺少字段时保持未知，不根据 Token 数倒推额度。这个字段的可用性说明见 [Claude 官方状态栏文档](https://code.claude.com/docs/en/statusline#rate-limit-usage)
+订阅额度字段由 [Claude Code 更新日志](https://code.claude.com/docs/en/changelog)记录于 `2.1.80`。符合条件的会话在第一次响应后才可能提供 `rate_limits`。两个窗口都可以单独缺失，不能通过 Token 数倒推订阅额度。具体条件见 [Claude 官方状态栏文档](https://code.claude.com/docs/en/statusline#rate-limit-usage)
 
 `移除接入` 会恢复原状态栏，并移除本程序添加的 Hook。若状态栏在接入后被你或其他程序修改，卸载会停止并保留现场。该行为用于避免覆盖之后的修改。
 

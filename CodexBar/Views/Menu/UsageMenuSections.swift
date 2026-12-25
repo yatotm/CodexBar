@@ -88,52 +88,82 @@ struct UsageMenuSummaryView: View {
     }
 }
 
+extension UsageQuotaObservation {
+    /// 截止后只恢复展示, 不产生新观测或推算下一轮截止时间
+    func fiveHourQuotaRestored(at now: Double) -> Bool {
+        guard provider == "claude" || provider == "gemini",
+              let short = windows.first(where: { $0.name == "5h" }),
+              let reset = short.resetsAt, reset > 0, reset <= now else { return false }
+        let at = short.observedAt ?? observedAt
+        return at > 0 && at <= now && reset - at <= 5 * 3600 + 60
+    }
+}
+
 struct ClaudeMenuQuotaView: View {
     let title: String
     let observation: UsageQuotaObservation?
     let weeklyObservation: UsageQuotaObservation?
 
     var body: some View {
-        let short = window(in: observation, named: "5h", kind: .primary, minutes: 300)
-        let weekly = window(in: weeklyObservation, named: "7d", kind: .secondary, minutes: 10080)
-        VStack(alignment: .leading, spacing: 8) {
+        let deadlines = [
+            observation?.windows.first { $0.name == "5h" }?.resetsAt,
+            weeklyObservation?.windows.first { $0.name == "7d" }?.resetsAt
+        ].compactMap(\.self).sorted().map { Date(timeIntervalSince1970: $0) }
+        TimelineView(.explicit([.distantPast] + deadlines)) { context in
+            rows(now: max(context.date, .now).timeIntervalSince1970)
+        }
+    }
+
+    func fiveHourRow(now: Double) -> QuotaRow {
+        if observation?.fiveHourQuotaRestored(at: now) == true {
+            let available = QuotaWindow(kind: .primary, windowDurationMins: 300, usedPercent: 0, resetsAt: nil)
+            return QuotaRow(window: available, missingResetText: "—")
+        }
+        return QuotaRow(window: window(in: observation, named: "5h", kind: .primary, minutes: 300, now: now))
+    }
+
+    private func rows(now: Double) -> some View {
+        let short = fiveHourRow(now: now)
+        let weekly = window(in: weeklyObservation, named: "7d", kind: .secondary, minutes: 10080, now: now)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(title).font(.caption.weight(.semibold))
                 Spacer()
-                Text(recordTime(short: short.hasData, weekly: weekly.hasData))
+                Text(recordTime(short: short.window.hasData, weekly: weekly.hasData))
                     .font(.caption2).foregroundStyle(.secondary)
             }
-            QuotaRow(window: short)
+            short
             QuotaRow(window: weekly)
         }
         .padding(MenuMetrics.panelPadding)
         .liquidGlassSurface(cornerRadius: MenuMetrics.panelCornerRadius)
         .help(weeklyObservation?.provider == "claude"
-            ? "5h 优先显示带重置时间的有效记录, 7d 按本周最近一次确认重置后的用量显示, 忽略旧会话重绘"
-            : "优先显示有效且带 5h 重置时间的完整记录, 同等完整时选择较新的额度窗口, 缺少时间时显示 --")
+            ? "5h 到期后显示满额, 等待下次使用确认重置时间, 7d 按本周最近一次确认重置后的用量显示, 忽略旧会话重绘"
+            : "优先显示带 5h 重置时间的完整记录, 到期后显示满额, 等待下次使用确认重置时间")
     }
 
     private func recordTime(short: Bool, weekly: Bool) -> String {
-        func time(_ observation: UsageQuotaObservation) -> String {
-            Date(timeIntervalSince1970: observation.observedAt).formatted(date: .omitted, time: .shortened)
+        func time(_ observation: UsageQuotaObservation, _ name: String) -> String {
+            let at = observation.windows.first { $0.name == name }?.observedAt ?? observation.observedAt
+            return Date(timeIntervalSince1970: at).formatted(date: .omitted, time: .shortened)
         }
-        guard weekly, let weeklyObservation else { return observation.map { time($0) + " 记录" } ?? "未记录" }
-        let weekTime = time(weeklyObservation)
-        if short, let observation, time(observation) != weekTime {
-            return "5h " + time(observation) + " · 7d " + weekTime + " 记录"
+        guard weekly, let weeklyObservation else { return observation.map { time($0, "5h") + " 记录" } ?? "未记录" }
+        let weekTime = time(weeklyObservation, "7d")
+        if short, let observation, time(observation, "5h") != weekTime {
+            return "5h " + time(observation, "5h") + " · 7d " + weekTime + " 记录"
         }
         return weekTime + " 记录"
     }
 
-    private func window(in observation: UsageQuotaObservation?, named name: String, kind: QuotaWindowKind, minutes: Int) -> QuotaWindow {
+    private func window(in observation: UsageQuotaObservation?, named name: String, kind: QuotaWindowKind, minutes: Int, now: Double) -> QuotaWindow {
         let recorded = observation?.windows.first { $0.name == name }
-        let now = Date().timeIntervalSince1970
-        let isFresh = observation.map { now >= $0.observedAt } == true
+        let at = recorded?.observedAt ?? observation?.observedAt ?? 0
+        let isFresh = at > 0 && now >= at
             && recorded.map { window in
                 if let reset = window.resetsAt {
                     return reset > now
                 }
-                return now - (observation?.observedAt ?? 0) < Double(minutes * 60)
+                return now - at < Double(minutes * 60)
             } == true
         return QuotaWindow(
             kind: kind, windowDurationMins: minutes,

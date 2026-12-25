@@ -51,7 +51,7 @@ nonisolated enum ControlCenterTopologyMode: String, Codable, CaseIterable, Ident
         switch self {
         case .localOnly: "仅采集当前 Mac, 不开启任何监听端口或外部同步"
         case .lanDirect: "Mac 开启内置局域网接收端; 休眠时各探针本地缓存, 唤醒后自动断点补推"
-        case .remoteHub: "所有外部机器单向推送至 24h 常驻中枢, Mac 在线实时同步, 离线唤醒后增量拉取"
+        case .remoteHub: "外部机器向常驻中枢上报, Mac 在线实时同步, 离线唤醒后增量拉取"
         }
     }
 }
@@ -409,6 +409,7 @@ nonisolated struct UsageQuotaObservation: Codable, Identifiable, Equatable {
         let name: String
         let usedPercent: Double
         let resetsAt: Double?
+        var observedAt: Double?
         var id: String {
             name
         }
@@ -426,6 +427,7 @@ nonisolated struct UsageQuotaObservation: Codable, Identifiable, Equatable {
         ["codex", "claude", "gemini"].contains(provider) && observedAt.isFinite && observedAt > 0
             && windows.count <= 10 && windows.allSatisfy {
                 $0.name.count <= 40 && $0.usedPercent.isFinite && (0 ... 100).contains($0.usedPercent)
+                    && ($0.observedAt == nil || ($0.observedAt! > 0 && $0.observedAt! <= observedAt))
                     && ($0.resetsAt == nil || ($0.resetsAt?.isFinite == true && $0.resetsAt! > 0))
             }
     }
@@ -464,20 +466,23 @@ nonisolated struct UsageQuotaObservation: Codable, Identifiable, Equatable {
     }
 
     static func claudeFiveHourQuota(
-        observations: [Self], previous: Self?, weekly: Self?, now: Double
+        observations: [Self], previous: Self?, weekly: Self?, now: Double, clearedAt: Double = 0
     ) -> Self? {
         let week = weekly?.windows.first { $0.name == "7d" }
         var best: Self?
         for sample in observations + (previous.map { [$0] } ?? []) where sample.provider == "claude" && sample.isValid && sample.observedAt <= now {
             guard let window = sample.windows.first(where: { $0.name == "5h" }) else { continue }
-            if let reset = window.resetsAt, reset > now, reset - sample.observedAt > 5 * 3600 + 60 {
+            let at = window.observedAt ?? sample.observedAt
+            guard at >= clearedAt else { continue }
+            if let reset = window.resetsAt, reset - at > 5 * 3600 + 60 {
                 continue
             }
             // 同周已确认清零后, 旧段的 5h 峰值也随之失效
             if let week, let reset = week.resetsAt, let paired = sample.windows.first(where: { $0.name == "7d" }),
-               paired.resetsAt == reset, paired.usedPercent > week.usedPercent {
+               (paired.observedAt ?? sample.observedAt) == at, paired.resetsAt == reset, paired.usedPercent > week.usedPercent {
                 continue
             }
+            let sample = at == sample.observedAt ? sample : Self(provider: "claude", observedAt: at, windows: [window])
             if let best {
                 if sample.hasCurrentFiveHourReset(at: now), best.hasCurrentFiveHourReset(at: now),
                    let prior = best.windows.first(where: { $0.name == "5h" }), window.resetsAt == prior.resetsAt {
@@ -492,8 +497,9 @@ nonisolated struct UsageQuotaObservation: Codable, Identifiable, Equatable {
     }
 
     private func hasCurrentFiveHourReset(at now: Double) -> Bool {
-        let age = now - observedAt
-        return age >= 0 && age < 5 * 3600 && (windows.first { $0.name == "5h" }?.resetsAt ?? 0) > now
+        guard let short = windows.first(where: { $0.name == "5h" }) else { return false }
+        let age = now - (short.observedAt ?? observedAt)
+        return age >= 0 && age < 5 * 3600 && (short.resetsAt ?? 0) > now
     }
 
     private func fiveHourEvidenceTime(at now: Double) -> Double {
