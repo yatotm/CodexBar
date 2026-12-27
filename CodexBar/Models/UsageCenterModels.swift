@@ -88,7 +88,7 @@ nonisolated enum UsageTransport: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .local: "本机"
         case .probe: "通用探针"
-        case .ssh: "SSH"
+        case .ssh: "SSH 历史"
         case .https: "HTTPS"
         }
     }

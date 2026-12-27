@@ -61,7 +61,7 @@ Documentation-only changes run format checks, lint, and build, plus relative-lin
 | Live tasks | Bootstrap without replayed alerts, approval waits, late terminals, anonymous tasks, wake read-barrier failure and recovery |
 | Notifications | Authorization denial/recovery, threshold crossing, cycle deduplication, withdrawal after progress, missing sounds |
 | Proxy | First configuration, enable/disable, disable invalid data, delete corrupt records, cancel tests, rapid actions and failure rollback |
-| Sync | SSH/HTTPS aggregation, offline recovery, and local rebuilds |
+| Sync | Probe and HTTPS aggregation, offline recovery, and local rebuilds |
 | Power and helper | First approval, running/waiting transitions, low battery, duration limit, external sleep sources, abnormal exit and restart |
 | Automatic Reset wakes | Replace schedules, disable/exit cleanup, connection loss, helper restart, clear before unregistering, fresh reads when due |
 

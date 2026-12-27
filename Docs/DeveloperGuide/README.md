@@ -12,7 +12,7 @@
 | [Hook 采集与历史聚合](hook-and-aggregation.md) | 旧 Hook 历史、事件落盘、保留期和 schema 演进 |
 | [实时任务监控](activity-monitor.md) | 各机共享后台、主子任务、状态恢复和异常保护 |
 | [防睡眠系统](sleep-prevention.md) | IOKit assertion、CodexBarHelper、XPC 租约、自动重置唤醒计划和恢复策略 |
-| [多设备统计边界](sync.md) | SSH/HTTPS、来源隔离、合并与旧云缓存保留 |
+| [多设备统计边界](sync.md) | 探针与 HTTPS、来源隔离、合并与旧云缓存保留 |
 | [通知系统](notifications.md) | 通知触发、去重、声音、触觉和点击行为 |
 | [UI 与应用生命周期](ui-and-lifecycle.md) | 菜单栏、面板、焦点、全局快捷键和服务装配 |
 | [数据与隐私边界](data-and-privacy.md) | 本地文件、网络访问、统计元数据和日志边界 |

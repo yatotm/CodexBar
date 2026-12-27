@@ -457,11 +457,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private func observeMainPanelHookState() {
         usageCenterViewModel.$sources
-            .combineLatest(usageCenterViewModel.remoteActivity.$enabledSourceIDs)
-            .sink { [weak self] sources, sourceIDs in
+            .sink { [weak self] sources in
                 guard !sources.isEmpty else { return }
                 let local = sources.contains { $0.transport == .local && $0.isEnabled && $0.validationError == nil }
-                let remote = sources.contains { $0.isEnabled && $0.transport != .https && sourceIDs.contains($0.id) && $0.validationError == nil }
+                let remote = sources.contains { $0.isEnabled && $0.transport == .probe && $0.validationError == nil }
                 self?.mainPanelSettings.updateActivitySources(local: local, hasRemote: remote)
             }
             .store(in: &cancellables)

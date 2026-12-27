@@ -20,6 +20,21 @@ nonisolated struct HubNodeRemoteDTO: Codable {
     let currentCodexAuthentication: UsageAuthentication?
 }
 
+private nonisolated struct ProbeHistoryReply: Decodable {
+    let status: String
+    let request: String?
+}
+
+nonisolated struct ProbeCodexHistory: Decodable, Sendable {
+    let quota: UsageSourceQuotaEvidence
+    let tokens: UsageSourceTokenEvidence
+
+    func isValid(for account: String) -> Bool {
+        quota.accountKey == account && tokens.accountKey == account && quota.ready && tokens.ready
+            && quota.complete && tokens.complete && quota.isValid && tokens.isValid
+    }
+}
+
 nonisolated struct HubPullResponse: Decodable {
     let `protocol`: Int
     let epoch: String
@@ -368,6 +383,44 @@ actor HubSyncClient {
             throw UsageCenterError(message: "中枢返回了不支持的协议或无效数据")
         }
         return decoded
+    }
+
+    func fetchCodexHistory(
+        nodeID: String, accountKey: String, hubURL: String, readToken: String, allowHTTP: Bool
+    ) async throws -> ProbeCodexHistory {
+        let url = try endpointURL(hubURL: hubURL, path: "/v1/codex-history", query: [], allowLoopbackHTTP: allowHTTP)
+        var request = ["nodeID": nodeID, "accountKey": accountKey]
+        for _ in 0 ..< 36 {
+            try Task.checkCancellation()
+            let data = try await sendRequest(
+                url: url, method: "POST", bearer: readToken, body: JSONEncoder().encode(request), timeout: 40
+            )
+            try Task.checkCancellation()
+            let reply = try JSONDecoder().decode(ProbeHistoryReply.self, from: data)
+            switch reply.status {
+            case "ready":
+                let history = try JSONDecoder().decode(ProbeCodexHistory.self, from: data)
+                guard history.isValid(for: accountKey) else { throw UsageCenterError(message: "探针订阅历史无效, 已保留缓存") }
+                return history
+            case "pending":
+                guard let id = reply.request, id.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
+                    throw UsageCenterError(message: "中枢历史请求无效")
+                }
+                request["request"] = id
+                try await Task.sleep(for: .seconds(4))
+            case "mismatch":
+                throw UsageCenterError(message: "探针当前 Codex 账号与 Mac 不同, 未合并新数据")
+            case "unavailable":
+                throw UsageCenterError(message: "探针无法确认主目录的 Codex 订阅账号")
+            case "offline":
+                throw UsageCenterError(message: "探针离线, 已保留历史缓存")
+            case "incomplete":
+                throw UsageCenterError(message: "订阅历史未回填完成, 下次刷新继续")
+            default:
+                throw UsageCenterError(message: "探针历史请求已失效, 请刷新")
+            }
+        }
+        throw UsageCenterError(message: "尚未收到订阅历史, 请检查中枢和探针是否已更新")
     }
 
     func waitEvents(hubURL: String, readToken: String, revision: Int64, allowHTTP: Bool, wait: Bool = true) async throws -> HubEventsResponse {

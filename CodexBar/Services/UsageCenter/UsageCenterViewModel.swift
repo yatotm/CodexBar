@@ -97,7 +97,6 @@ final class UsageCenterViewModel: ObservableObject {
     @Published var error: String?
     @Published private(set) var pendingNodes: Set<String> = []
     @Published private(set) var savingHub = false
-    @Published private(set) var configuringClaude = false
     private var queuedEdits: [String: Task<Void, Never>] = [:]
     @Published var filter = UsageFilter() {
         didSet {
@@ -183,6 +182,18 @@ final class UsageCenterViewModel: ObservableObject {
         self.refreshDefaults = refreshDefaults
         automaticRefresh = refreshDefaults.object(forKey: "UsageCenter.automaticRefresh") as? Bool ?? true
         localGeminiQuotaProbeEnabled = refreshDefaults.bool(forKey: Self.geminiProbePreference)
+        analytics.history.fetchProbe = { [weak self] source, account in
+            guard let self, isRefreshAllowed, !savingHub else { throw CancellationError() }
+            let generation = hubGeneration
+            guard let endpoint = try await activeHubEndpoint(), generation == hubGeneration else {
+                throw UsageCenterError(message: "请先连接探针中枢")
+            }
+            let history = try await hubClient.fetchCodexHistory(
+                nodeID: source.id, accountKey: account, hubURL: endpoint.url, readToken: endpoint.token, allowHTTP: endpoint.allowHTTP
+            )
+            guard generation == hubGeneration, isRefreshAllowed else { throw CancellationError() }
+            return history
+        }
     }
 
     var effectiveSources: [UsageSource] {
@@ -237,7 +248,7 @@ final class UsageCenterViewModel: ObservableObject {
 
     var latestGeminiPlan: String? {
         let active = currentLocalGeminiAccount ?? latestGeminiQuota?.accountKey
-        for source in effectiveSources where UsageMenuScope.gemini.includes(source) {
+        for source in effectiveSources where source.transport != .ssh && UsageMenuScope.gemini.includes(source) {
             if let active, statuses[source.id]?.quotas.contains(where: { $0.provider == "gemini" && $0.accountKey == active }) != true {
                 continue
             }
@@ -250,12 +261,12 @@ final class UsageCenterViewModel: ObservableObject {
 
     var hasOfflineGeminiNodes: Bool {
         guard topologyMode != .localOnly else { return false }
-        return effectiveSources.contains { $0.id != "local" && $0.isEnabled && $0.includesGemini && !$0.isOnline }
+        return effectiveSources.contains { $0.transport != .ssh && $0.id != "local" && $0.isEnabled && $0.includesGemini && !$0.isOnline }
     }
 
     var hasOfflineClaudeNodes: Bool {
         guard topologyMode != .localOnly else { return false }
-        return effectiveSources.contains { $0.id != "local" && $0.isEnabled && $0.includesClaude && !$0.isOnline }
+        return effectiveSources.contains { $0.transport != .ssh && $0.id != "local" && $0.isEnabled && $0.includesClaude && !$0.isOnline }
     }
 
     func isProviderEnabledAnywhere(_ scope: UsageMenuScope) -> Bool {
@@ -343,7 +354,7 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     func setConnectionAllowed(_ allowed: Bool, localAllowed: Bool) {
-        remoteActivity.setConnectionAllowed(allowed, localAllowed: localAllowed)
+        remoteActivity.setLocalReadAllowed(localAllowed)
         // 断网和合盖会暂停刷新, 本机任务管道有独立的开关
         updateLocalLiveReader()
         guard isRefreshAllowed != allowed else { return }
@@ -400,7 +411,7 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     private func refreshDirectSources(manual: Bool) async {
-        let candidates = effectiveSources.filter { $0.isEnabled && $0.transport != .probe }
+        let candidates = effectiveSources.filter { $0.isEnabled && ($0.transport == .local || $0.transport == .https) }
         for source in candidates {
             if Task.isCancelled {
                 break
@@ -894,7 +905,7 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     func saveHubSettings(mode: ControlCenterTopologyMode, hubURL: String, readToken: String, port: Int) async -> Bool {
-        guard !savingHub, pendingNodes.isEmpty, !configuringClaude else {
+        guard !savingHub, pendingNodes.isEmpty else {
             error = "请等待正在保存的配置完成"
             return false
         }
@@ -947,7 +958,7 @@ final class UsageCenterViewModel: ObservableObject {
     }
 
     private func beginEditing(_ id: String) throws {
-        guard !savingHub, !configuringClaude, !isRefreshing, pendingNodes.insert(id).inserted else {
+        guard !savingHub, !isRefreshing, pendingNodes.insert(id).inserted else {
             throw UsageCenterError(message: "当前正在同步或保存配置, 请稍后重试")
         }
         error = nil
@@ -1065,7 +1076,7 @@ final class UsageCenterViewModel: ObservableObject {
         // 同一节点的下一次修改基于前一次保存后的值, 避免旧快照覆盖其他渠道
         let task = Task { [weak self] in
             await previous?.value
-            guard let self, let source = source(id: id) else { return }
+            guard let self, let source = source(id: id), source.transport != .ssh else { return }
             var updated = source
             change(&updated)
             guard updated != source else { return }
@@ -1130,23 +1141,8 @@ final class UsageCenterViewModel: ObservableObject {
         refreshTask?.cancel()
     }
 
-    func configureClaude(source: UsageSource, install: Bool) async -> Bool {
-        guard !isRefreshing, !configuringClaude, !savingHub, pendingNodes.isEmpty else {
-            error = "请等待当前同步或配置完成"
-            return false
-        }
-        configuringClaude = true
-        defer { configuringClaude = false }
-        do {
-            try await client.configureClaude(source: source, install: install, includeHooks: false)
-            return true
-        } catch {
-            self.error = error.localizedDescription
-            return false
-        }
-    }
-
     func save(_ source: UsageSource, token: String) async -> Bool {
+        guard source.transport != .ssh else { return false }
         guard !isRefreshing else {
             error = "同步进行中, 请稍后重试"
             return false
@@ -1191,7 +1187,6 @@ final class UsageCenterViewModel: ObservableObject {
             }
             try await store.remove(source)
             await hubClient.deleteSecret(account: source.id, isNodeToken: true)
-            remoteActivity.setEnabled(false, sourceID: source.id)
             remoteActivity.clearProbeSnapshots(keeping: Set(sources.filter { $0.id != source.id }.map(\.id)))
             await client.deleteToken(for: source.id)
             sources = try await store.sources()
@@ -1222,7 +1217,7 @@ final class UsageCenterViewModel: ObservableObject {
 
 extension UsageCenterViewModel {
     private func updateClaudeQuotas(reset: Bool = false) {
-        let enabled = effectiveSources.filter(UsageMenuScope.claude.includes)
+        let enabled = effectiveSources.filter { $0.transport != .ssh && UsageMenuScope.claude.includes($0) }
         let observations = enabled.flatMap { statuses[$0.id]?.quotas ?? [] }
         let now = Date().timeIntervalSince1970
         // 清零证据到达后只核对各设备与周账本, 上次显示的旧峰值不能充当独立回执
@@ -1250,7 +1245,7 @@ extension UsageCenterViewModel {
         var latest: UsageQuotaObservation?
         let now = Date().timeIntervalSince1970
         let geminiAccount = currentLocalGeminiAccount ?? (topologyMode == .localOnly ? nil : hubGeminiEvidence.confirmedAccount)
-        for source in effectiveSources where UsageMenuScope.gemini.includes(source) {
+        for source in effectiveSources where source.transport != .ssh && UsageMenuScope.gemini.includes(source) {
             for quota in statuses[source.id]?.quotas ?? [] where quota.provider == "gemini" {
                 if let account = geminiAccount, quota.accountKey != account {
                     continue

@@ -5,8 +5,6 @@ struct UsageSourceEditor: View {
     @State var source: UsageSource
     @State private var token = ""
     @State private var isSaving = false
-    @State private var bridgeAction: Bool?
-    @State private var bridgeMessage: String?
     @State private var saveError: String?
     @State private var currentCodexAuthTitle: String
     @Environment(\.dismiss) private var dismiss
@@ -31,7 +29,7 @@ struct UsageSourceEditor: View {
         return VStack(alignment: .leading, spacing: 14) {
             ControlCenterSectionHeader(
                 title: source.id == "local" ? "本机目录与高级设置" : "传统统计来源设置",
-                subtitle: source.id == "local" ? "自定义本机工具目录与状态栏桥接行为" : "外部多机推荐使用「节点与部署」中的零 Hooks 单向探针模式",
+                subtitle: source.id == "local" ? "自定义本机工具目录与状态栏桥接行为" : "远端设备推荐使用「节点与部署」中的通用探针",
                 symbol: source.id == "local" ? "laptopcomputer" : "server.rack",
                 tint: .accentColor
             )
@@ -42,13 +40,8 @@ struct UsageSourceEditor: View {
                     if source.includesCodex {
                         codexAuthGroup
                     }
-                    if source.includesClaude, source.transport == .ssh {
-                        remoteBridgeGroup
-                    }
-                    if source.transport != .https {
-                        customPathsGroup
-                    }
                     if source.transport == .local {
+                        customPathsGroup
                         UsageDirectorySection(draft: $directoryDraft, isProbe: false)
                     }
                 }
@@ -62,31 +55,6 @@ struct UsageSourceEditor: View {
         }
         .padding(22)
         .frame(width: 580, height: 660)
-        .confirmationDialog("调整此机器的 Claude 状态栏配置?", isPresented: Binding(
-            get: { bridgeAction != nil },
-            set: {
-                if !$0 {
-                    bridgeAction = nil
-                }
-            }
-        )) {
-            Button(bridgeAction == true ? "保留原状态栏并接入" : "恢复原状态栏并移除") {
-                guard let install = bridgeAction else { return }
-                bridgeAction = nil
-                isSaving = true
-                saveError = nil
-                Task {
-                    if await viewModel.configureClaude(source: source, install: install) {
-                        bridgeMessage = install ? "已接入状态栏无感桥接, 下一次刷新开始记录" : "已移除接入"
-                    } else {
-                        saveError = viewModel.error
-                    }
-                    isSaving = false
-                }
-            }
-        } message: {
-            Text("接入仅包装现有 statusLine 命令, 不安装生命周期 Hooks; 原命令继续接收原始输入并显示原输出")
-        }
     }
 
     private var basicGroup: some View {
@@ -95,29 +63,6 @@ struct UsageSourceEditor: View {
                 TextField("", text: $source.name)
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
-            }
-            if source.id != "local" {
-                Divider().opacity(0.45)
-                ControlCenterFormRow(label: "连接方式") {
-                    Picker("", selection: $source.transport) {
-                        Text("SSH").tag(UsageTransport.ssh)
-                        Text("HTTPS").tag(UsageTransport.https)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 180)
-                }
-            }
-            if source.transport == .ssh {
-                Divider().opacity(0.45)
-                ControlCenterFormRow(label: "SSH 主机别名") {
-                    TextField("", text: $source.address, prompt: Text("例如 dev-a"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                }
-                Text("复用系统 ~/.ssh/config 配置与已有密钥")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             if source.transport == .https {
                 Divider().opacity(0.45)
@@ -176,18 +121,6 @@ struct UsageSourceEditor: View {
         }
     }
 
-    private var remoteBridgeGroup: some View {
-        ControlCenterFormGroup("远端状态栏桥接") {
-            HStack(spacing: 10) {
-                Button("启用状态栏桥接") { bridgeAction = true }
-                    .buttonStyle(.bordered)
-                Button("移除状态栏桥接") { bridgeAction = false }
-                    .buttonStyle(.bordered)
-            }
-            .disabled(isSaving || source.validationError != nil)
-        }
-    }
-
     private var customPathsGroup: some View {
         ControlCenterFormGroup("自定义目录路径 (留空采用默认路径)") {
             ControlCenterFormRow(label: "Codex 数据目录") {
@@ -207,17 +140,6 @@ struct UsageSourceEditor: View {
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
             }
-            if source.transport == .ssh {
-                Divider().opacity(0.45)
-                ControlCenterFormRow(label: "远端统计缓存目录") {
-                    TextField("", text: Binding(
-                        get: { source.collectorCacheDirectory ?? "" },
-                        set: { source.collectorCacheDirectory = $0.isEmpty ? nil : $0 }
-                    ), prompt: Text("可选, 如 /srv/codexbar/data"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                }
-            }
         }
     }
 
@@ -228,9 +150,6 @@ struct UsageSourceEditor: View {
         }
         if let error = saveError {
             Text(error).font(.caption).foregroundStyle(.orange)
-        }
-        if let bridgeMessage {
-            Text(bridgeMessage).font(.caption).foregroundStyle(.secondary)
         }
     }
 

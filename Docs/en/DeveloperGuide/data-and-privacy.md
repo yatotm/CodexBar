@@ -14,7 +14,7 @@ The local app-server provides current account data, quotas, and reset credits ov
 
 Usage Center parses logs on their source machines. Codex authentication classification follows recorded provider and authentication context. Claude collection is passive. Official analytics uses local Codex OAuth only with the fixed official host, refuses redirects, and separates caches by account. Credentials are neither renewed by this client nor forwarded to VPS collectors.
 
-SSH retains host-key validation. HTTPS uses system TLS checks and dedicated credentials in `io.github.yatotm.codexbar.usage-center` Keychain items. See the [implementation guide](../../DeveloperGuide/usage-center.md).
+Probes sign their uploads and check the current subscription account before sending history. HTTPS uses system TLS checks and dedicated credentials in `io.github.yatotm.codexbar.usage-center` Keychain items. See the [implementation guide](../../DeveloperGuide/usage-center.md).
 
 ## Persistence
 
@@ -26,7 +26,7 @@ Legacy `HookEvents/Sync` files and `WorkflowSync.*` preferences are retained but
 
 ## Network and recovery
 
-Allowed network paths are the Codex subprocess, official account analytics, configured SSH/HTTPS collectors, and the fork's GitHub update feed. System logs exclude credentials, message bodies, full project paths, session identities, and detailed account quotas.
+Allowed network paths are the Codex subprocess, official account analytics, configured probe and HTTPS collectors, and the fork's GitHub update feed. System logs exclude credentials, message bodies, full project paths, session identities, and detailed account quotas.
 
 JSONL writes, SQLite transactions, cancellation, and generation checks protect storage and asynchronous results. Root recovery state remains owned by the Helper at `/Library/Application Support/CodexBar-yatotm/helper-state.json`.
 

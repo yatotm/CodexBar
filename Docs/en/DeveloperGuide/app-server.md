@@ -18,7 +18,7 @@ Shared Codex daemon
 
 `CodexStatusService` owns its client socket and account-specific cache, **not the shared daemon process**. Closing the app, changing launcher selection, reconnecting, cancelling, or timing out closes only that socket. It never stops the daemon, closes threads, or interrupts Codex tasks.
 
-Each remote collector connects to the daemon on its own machine and returns data through the existing SSH connection. The Mac's local socket does not contain other machines' sessions.
+Each remote collector connects to the daemon on its own machine and returns data through the configured probe hub. The Mac's local socket does not contain other machines' sessions.
 
 ## Endpoint and Launcher
 

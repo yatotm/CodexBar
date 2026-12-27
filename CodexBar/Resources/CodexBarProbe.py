@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CodexBar 通用无 Hook 探针客户端, 自动探测本机工具并单向签名上报"""
+"""CodexBar 通用无 Hook 探针客户端, 自动探测本机工具并签名上报"""
 
 import argparse
 import base64
@@ -27,8 +27,9 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
-PROBE_VERSION = "2.5.3"
+PROBE_VERSION = "2.6.0"
 VALID_PROVIDERS = ("codex", "claude", "gemini")
 
 
@@ -1805,6 +1806,7 @@ class ProbeAgent:
         self.live = LiveTaskReader(self.collector_mod, self.homes, self.additional_dirs, self.state_dir / "usage")
         self.last_scan_mono = 0.0
         self.last_push_mono = 0.0
+        self.history_thread = None
         self.last_live_fingerprint = ""
         self.was_active = False
         self.gemini_account = None
@@ -1934,6 +1936,130 @@ class ProbeAgent:
         except OSError:
             pass
 
+    def send_push(self, body):
+        def send_signed_push(bypass_proxy):
+            ts_val = str(int(time.time()))
+            nonce_val = secrets.token_hex(16)
+            sig_val = sign_request(self.config["signingKey"], self.config["nodeID"], ts_val, nonce_val, body)
+            request_obj = urllib.request.Request(
+                self.config["hubURL"] + "/v1/push",
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": f"CodexBarProbe/{PROBE_VERSION}",
+                    "X-CodexBar-Node": self.config["nodeID"],
+                    "X-CodexBar-Timestamp": ts_val,
+                    "X-CodexBar-Nonce": nonce_val,
+                    "X-CodexBar-Signature": sig_val
+                }
+            )
+            chain = [urllib.request.ProxyHandler({})] if bypass_proxy else []
+            if ctx is not None:
+                chain.append(urllib.request.HTTPSHandler(context=ctx))
+            with urllib.request.build_opener(*chain).open(request_obj, timeout=15) as resp_obj:
+                return json.loads(resp_obj.read(65536))
+
+        ctx = ssl.create_default_context() if self.config["hubURL"].startswith("https://") else None
+        host = (urllib.parse.urlsplit(self.config["hubURL"]).hostname or "").lower()
+        is_local_net = (
+            host in ("localhost", "127.0.0.1", "::1")
+            or host.endswith(".local")
+            or host.startswith("192.168.")
+            or host.startswith("10.")
+            or host.startswith("100.")
+            or bool(re.match(r"^172\.(1[6-9]|2[0-9]|3[0-1])\.", host))
+        )
+        try:
+            return send_signed_push(bypass_proxy=True)
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError:
+            if is_local_net:
+                raise
+            return send_signed_push(bypass_proxy=False)
+
+    def start_codex_history(self, request):
+        if not isinstance(request, str) or not re.fullmatch("[0-9a-f]{32}", request):
+            return
+        if self.history_thread and self.history_thread.is_alive():
+            return
+        # 与实时心跳分开, 大目录首次回填时仍可及时上报任务
+        self.history_thread = threading.Thread(target=self.push_codex_history, args=(request,), daemon=True)
+        self.history_thread.start()
+
+    def push_codex_history(self, request):
+        collector = self.collector_mod
+        home = self.homes["codex"]
+        account = collector.codex_account_key(home)
+
+        def send(**fields):
+            part = {"request": request, "accountKey": account, **fields}
+            return self.send_push(collector.encode({"protocol": 2, "codexHistoryPart": part}).encode())
+
+        try:
+            if not account:
+                send(error="unavailable")
+                return
+            reply = send(begin=True)
+            if reply.get("ok") is not True:
+                return
+            known = set(reply.get("known", []))
+            directory = collector.default_source_state_dir(home, self.homes["claude"], self.homes["gemini"])
+            exports = []
+            for ledger_type in (collector.SourceQuotaHistory, collector.TokenValueHistory):
+                for _ in range(4):
+                    if "codex" not in self.config["enabledProviders"] or collector.codex_account_key(home) != account:
+                        send(error="unavailable")
+                        return
+                    ledger = ledger_type(directory, home, budget=10)
+                    try:
+                        ledger.scan()
+                        if ledger.complete:
+                            value = ledger.export(account)
+                            if value.get("accountKey") != account:
+                                send(error="unavailable")
+                                return
+                            exports.append(value)
+                            break
+                    finally:
+                        ledger.connection.close()
+                else:
+                    send(error="incomplete")
+                    return
+            quota, tokens = exports
+            # 固定从旧到新排列, 时间戳等变化字段放在末尾, 复用中枢已确认的块
+            records = tokens.pop("records")
+            records.reverse()
+            raw = collector.encode({"tokens": {"records": records, **tokens}, "quota": quota}).encode()
+            if len(raw) > 24 * 1024 * 1024:
+                send(error="incomplete")
+                return
+            size = 256 * 1024
+            order = []
+            for offset in range(0, len(raw), size):
+                block = raw[offset:offset + size]
+                digest = hashlib.sha256(block).hexdigest()
+                order.append(digest)
+                if digest in known:
+                    continue
+                if "codex" not in self.config["enabledProviders"] or collector.codex_account_key(home) != account:
+                    send(error="unavailable")
+                    return
+                reply = send(block=base64.b64encode(zlib.compress(block, 1)).decode("ascii"))
+                if reply.get("ok") is not True:
+                    return
+            if collector.codex_account_key(home) != account:
+                send(error="unavailable")
+                return
+            send(order=order)
+        except (OSError, ValueError, TypeError, sqlite3.Error, urllib.error.URLError):
+            try:
+                send(error="incomplete")
+            except (OSError, ValueError, urllib.error.URLError):
+                pass
+
     def push_once(self, force_scan=False):
         now_mono = time.monotonic()
         live_tasks = self.live.read(self.config["enabledProviders"])
@@ -2025,53 +2151,14 @@ class ProbeAgent:
                     payload["claudeQuotaSync"] = self.collector_mod.clean_claude_snapshot(cache.get("quota"), now_ts)
             body = self.collector_mod.encode(payload).encode()
 
-            def send_signed_push(bypass_proxy):
-                ts_val = str(int(time.time()))
-                nonce_val = secrets.token_hex(16)
-                sig_val = sign_request(self.config["signingKey"], self.config["nodeID"], ts_val, nonce_val, body)
-                request_obj = urllib.request.Request(
-                    self.config["hubURL"] + "/v1/push",
-                    data=body,
-                    method="POST",
-                    headers={
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
-                        "User-Agent": f"CodexBarProbe/{PROBE_VERSION}",
-                        "X-CodexBar-Node": self.config["nodeID"],
-                        "X-CodexBar-Timestamp": ts_val,
-                        "X-CodexBar-Nonce": nonce_val,
-                        "X-CodexBar-Signature": sig_val
-                    }
-                )
-                chain = [urllib.request.ProxyHandler({})] if bypass_proxy else []
-                if ctx is not None:
-                    chain.append(urllib.request.HTTPSHandler(context=ctx))
-                with urllib.request.build_opener(*chain).open(request_obj, timeout=15) as resp_obj:
-                    return json.loads(resp_obj.read(65536))
-
-            ctx = ssl.create_default_context() if self.config["hubURL"].startswith("https://") else None
-            host = (urllib.parse.urlsplit(self.config["hubURL"]).hostname or "").lower()
-            is_local_net = (
-                host in ("localhost", "127.0.0.1", "::1")
-                or host.endswith(".local")
-                or host.startswith("192.168.")
-                or host.startswith("10.")
-                or host.startswith("100.")
-                or bool(re.match(r"^172\.(1[6-9]|2[0-9]|3[0-1])\.", host))
-            )
-            try:
-                reply = send_signed_push(bypass_proxy=True)
-            except urllib.error.HTTPError:
-                raise
-            except urllib.error.URLError:
-                if is_local_net:
-                    raise
-                reply = send_signed_push(bypass_proxy=False)
+            reply = self.send_push(body)
             self.last_push_mono = time.monotonic()
             self.last_live_fingerprint = live_fp
             if not isinstance(reply, dict) or reply.get("ok") is not True or not isinstance(reply.get("desiredProviders"), list):
                 raise ValueError("中枢未确认本次同步")
             desired = reply["desiredProviders"]
+            if "codex" in enabled and "codex" in desired:
+                self.start_codex_history(reply.get("codexHistoryRequest"))
             if "claude" in enabled:
                 # 仅供状态栏显示, 不允许把中枢读数作为本机采集结果发回
                 synced = reply.get("claudeQuotaSync") if "claude" in desired and "claudeQuotaSync" in payload else None

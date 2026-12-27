@@ -6,7 +6,7 @@
 
 本 fork 已移除 iCloud/CloudKit。菜单栏和设置页不再提供 iCloud 开关或同步状态，App 不再访问原云端容器。以前的云端数据、旧缓存和偏好不主动删除，当前版本不再使用它们。
 
-Mac 与 VPS 的统计通过用量中心的 SSH/HTTPS 来源合并，与 iCloud 无关。部署和账号归属见 [多机器用量中心](usage-center.md) 与 [Linux 采集端](../../Collector/README.md)
+Mac 与 VPS 的统计通过用量中心的 探针与 HTTPS 来源合并，与 iCloud 无关。部署和账号归属见 [多机器用量中心](usage-center.md) 与 [Linux 采集端](../../Collector/README.md)
 
 ## 哪些数据会传输
 
@@ -40,7 +40,7 @@ App 统计缓存主要位于 `~/Library/Application Support/CodexBar-yatotm`，�
 | 各机器的 Codex 共享后台 | 通过本机 socket 读取账号、额度与任务；实际联网由 Codex 处理 |
 | 官方 `status.openai.com` | 查询公开服务状态，不带账户凭据，不保存 Cookie |
 | 官方 `chatgpt.com` | 只读账号分析与额度核对 |
-| 已配置的 SSH/HTTPS 来源 | 读取统计元数据 |
+| 已配置的 探针与 HTTPS 来源 | 读取统计元数据 |
 | 本 fork 的 GitHub 更新源 | 检查及下载更新 |
 
 Codex 请求沿用官方共享后台的代理和网络环境；重新连接只断开 CodexBar 客户端，不关闭共享服务。分享交互日志前应检查账户和协议内容；日志不是对外发布用的脱敏摘要。

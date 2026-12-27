@@ -123,15 +123,13 @@ struct KeepAliveTaskTests {
         #expect(!activity(nil).qualifies(whileWaiting: true))
     }
 
-    @Test func remoteAndDisabledProvidersCannotDriveLocalPower() throws {
-        let preferences = try TestPreferences()
-        defer { preferences.remove() }
-        let controller = RemoteActivityController(defaults: preferences.defaults)
+    @Test func remoteAndDisabledProvidersCannotDriveLocalPower() {
+        let controller = RemoteActivityController()
         defer { controller.stop() }
         var local = UsageSource.local
         local.includesCodex = false
         controller.setSources([local])
-        controller.setConnectionAllowed(false, localAllowed: true)
+        controller.setLocalReadAllowed(true)
         var received: [[RemoteActivityTask]?] = []
         controller.onLocalProbeUpdate = { received.append($0) }
         controller.applyProbeSnapshot(sourceID: "remote", tasks: [task("claude")], isOnline: true, emitLiveNotifications: false)
@@ -143,9 +141,9 @@ struct KeepAliveTaskTests {
         #expect(controller.tasks["local"]?.isEmpty == false)
         controller.applyProbeSnapshot(sourceID: "local", tasks: [], isOnline: true, emitLiveNotifications: false)
         #expect(received == [[task("claude")], nil, []])
-        controller.setConnectionAllowed(false, localAllowed: false)
+        controller.setLocalReadAllowed(false)
         #expect(received == [[task("claude")], nil, [], nil])
-        controller.setConnectionAllowed(false, localAllowed: true)
+        controller.setLocalReadAllowed(true)
         #expect(received.count == 4)
     }
 
@@ -192,9 +190,7 @@ struct KeepAliveTaskTests {
     @Test func closedLidFollowsClaudeThenAdditionalAgyThroughTheDelay() async throws {
         let files = try TestDirectory()
         defer { try? files.remove() }
-        let prefs = try TestPreferences()
-        defer { prefs.remove() }
-        let controller = RemoteActivityController(defaults: prefs.defaults)
+        let controller = RemoteActivityController()
         defer { controller.stop() }
         var source = UsageSource.local
         source.includesCodex = false
@@ -203,7 +199,7 @@ struct KeepAliveTaskTests {
         source.geminiHome = files.url.appendingPathComponent("gemini").path
         source.additionalDirectories = [.init(provider: .gemini, path: files.url.appendingPathComponent("other").path)]
         controller.setSources([source])
-        controller.setConnectionAllowed(true, localAllowed: true)
+        controller.setLocalReadAllowed(true)
         var active = KeepAliveTasks()
         var hold: KeepAliveTaskDelay?
         controller.onLocalProbeUpdate = { tasks in
@@ -232,7 +228,7 @@ struct KeepAliveTaskTests {
             #expect(!access.refresh)
             #expect(access.local)
             #expect((hold != nil) == (step == 2))
-            controller.setConnectionAllowed(access.refresh, localAllowed: access.local)
+            controller.setLocalReadAllowed(access.local)
             defer { step += 1 }
             switch step {
             case 0:

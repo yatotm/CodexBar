@@ -41,7 +41,7 @@ Codex collection no longer requires a Hook switch; existing Hook history is reta
 1. Confirm the local shared service is connected, or the remote/Claude source has live tasks enabled
 2. Confirm that `Tasks` is enabled under `General > Main Panel Layout`
 3. Start a new Codex task to generate live events
-4. Reconnect local Codex in About; for SSH check the collector and that machine’s shared service, or Claude’s passive Hooks
+4. Reconnect local Codex in About; for remote devices check the probe and that machine’s shared service, or Claude’s passive Hooks
 
 Restarting CodexBar does not replay old task notifications.
 
@@ -119,4 +119,4 @@ Back to the [User Guide](README.md).
 
 ## Fork behavior
 
-Missing Claude quotas mean the client did not provide a usable passive record, not zero usage. Check SSH access, timer status, and the configured cache directory for stale remote data. OAuth/API history and early resets affect valuation; estimates are not bills. Debug builds do not offer Release updates, and the first fork installation is manual.
+Missing Claude quotas mean the client did not provide a usable passive record, not zero usage. Check the hub, probe heartbeat, and configured data directories for stale remote data. OAuth/API history and early resets affect valuation; estimates are not bills. Debug builds do not offer Release updates, and the first fork installation is manual.

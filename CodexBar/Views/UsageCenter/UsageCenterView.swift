@@ -136,9 +136,9 @@ final class ControlCenterCanvasState: ObservableObject {
         }
         let selectedName = filter.sourceID.isEmpty ? nil : effective.first { $0.id == filter.sourceID }?.name
         let hasOfflineClaude = topologyMode != .localOnly
-            && effective.contains { $0.id != "local" && $0.isEnabled && $0.includesClaude && !$0.isOnline }
+            && effective.contains { $0.transport != .ssh && $0.id != "local" && $0.isEnabled && $0.includesClaude && !$0.isOnline }
         let hasOfflineGemini = topologyMode != .localOnly
-            && effective.contains { $0.id != "local" && $0.isEnabled && $0.includesGemini && !$0.isOnline }
+            && effective.contains { $0.transport != .ssh && $0.id != "local" && $0.isEnabled && $0.includesGemini && !$0.isOnline }
         let showsCodex = if !filter.sourceID.isEmpty {
             dashboard.hasCodexOAuthUsage
         } else {
@@ -296,7 +296,7 @@ private final class ControlCenterSidebarState: ObservableObject {
         sources: [UsageSource],
         statuses: [String: UsageSourceStatus]
     ) -> (badge: String, devices: [SidebarDeviceSnapshot]) {
-        let enabled = sources.filter(\.isEnabled)
+        let enabled = sources.filter { $0.isEnabled && $0.transport != .ssh }
         let online = enabled.filter { src in
             if src.transport == .local {
                 return true
@@ -380,7 +380,7 @@ struct ControlCenterSidebarView: View {
                                 viewModel.activeSection = .usage
                             },
                             onConfigure: {
-                                if source.transport == .probe {
+                                if source.transport == .probe || source.transport == .ssh {
                                     viewModel.activeSection = .deployment
                                 } else {
                                     sheetState.editingSource = viewModel.source(id: source.id)
@@ -388,7 +388,7 @@ struct ControlCenterSidebarView: View {
                             }
                         )
                         .contextMenu {
-                            if source.transport == .probe {
+                            if source.transport == .probe || source.transport == .ssh {
                                 Button("前往节点与部署管理") { viewModel.activeSection = .deployment }
                             } else {
                                 Button("目录与高级设置") { sheetState.editingSource = viewModel.source(id: source.id) }
@@ -1217,7 +1217,7 @@ private struct SidebarDeviceRow: View {
     }
 
     private var dotColor: Color {
-        if !source.isEnabled {
+        if !source.isEnabled || source.transport == .ssh {
             return .secondary.opacity(0.5)
         }
         if device.errorText != nil {
@@ -1233,6 +1233,9 @@ private struct SidebarDeviceRow: View {
     }
 
     private var subtitleText: String {
+        if source.transport == .ssh {
+            return "仅保留 SSH 历史"
+        }
         if !source.isEnabled {
             return "已停用"
         }

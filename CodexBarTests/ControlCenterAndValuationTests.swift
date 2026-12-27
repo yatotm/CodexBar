@@ -125,11 +125,8 @@ struct ControlCenterAndValuationTests {
         #expect(reads == 3)
     }
 
-    @Test func localAdditionalCodexUsesItsOwnHealthAndPresentation() throws {
-        let suite = "AdditionalLive." + UUID().uuidString
-        let prefs = try #require(UserDefaults(suiteName: suite))
-        defer { prefs.removePersistentDomain(forName: suite) }
-        let controller = RemoteActivityController(defaults: prefs)
+    @Test func localAdditionalCodexUsesItsOwnHealthAndPresentation() {
+        let controller = RemoteActivityController()
         var primaryUpdates = 0
         controller.onLocalCodexUpdate = { _, _, _, _ in primaryUpdates += 1 }
         let now = Date()
@@ -147,9 +144,7 @@ struct ControlCenterAndValuationTests {
             ActivityPresentationModel.merge(
                 local: .empty,
                 tasks: controller.tasks,
-                states: controller.states,
-                enabled: [],
-                sources: [.local],
+                states: controller.states, sources: [.local],
                 scope: .codex,
                 now: now
             )
@@ -723,15 +718,11 @@ struct ControlCenterAndValuationTests {
     @MainActor
     @Test
     func probeSnapshotOverridesLegacyPausedProviderStateAndDeduplicatesEffortSuffix() throws {
-        let suiteName = "ControlCenterProbeStateTests.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let controller = RemoteActivityController(defaults: defaults)
+        let controller = RemoteActivityController()
         var legacySource = UsageSource(id: "ssh-sk203", name: "sk_203", transport: .ssh, address: "sk_203")
         legacySource.includesClaude = true
         controller.setSources([legacySource])
-        controller.setConnectionAllowed(false, localAllowed: false)
+        controller.setLocalReadAllowed(false)
 
         var upgradedProbe = legacySource
         upgradedProbe.transport = .probe
@@ -757,9 +748,7 @@ struct ControlCenterAndValuationTests {
         let merged = ActivityPresentationModel.merge(
             local: .empty,
             tasks: controller.tasks,
-            states: controller.states,
-            enabled: controller.enabledSourceIDs,
-            sources: [upgradedProbe],
+            states: controller.states, sources: [upgradedProbe],
             scope: .all,
             now: Date(timeIntervalSince1970: now)
         )

@@ -48,7 +48,7 @@ private struct DeploymentNodeSnapshot: Identifiable, Equatable {
             : parts.joined(separator: " · ")
         return Self(
             source: source,
-            metaSummary: summary,
+            metaSummary: source.transport == .ssh ? "SSH 采集已停用" : summary,
             errorText: status?.error,
             warnings: status?.warnings ?? []
         )
@@ -464,7 +464,7 @@ struct ControlCenterDeploymentView: View {
                     Menu {
                         Button("添加探针节点…") { showAddProbeSheet = true }
                         Divider()
-                        Button("添加传统 SSH / HTTPS 来源…") { editingSource = UsageSource() }
+                        Button("添加传统 HTTPS 来源…") { editingSource = UsageSource(transport: .https) }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                             .font(.system(size: 13, weight: .medium))
@@ -571,7 +571,12 @@ private struct NodeConsoleRowView: View {
         VStack(alignment: .leading, spacing: 12) {
             topRow
             Divider().opacity(0.45)
-            channelPillBar
+            if source.transport == .ssh {
+                Text("此来源只保留已有历史, 如需继续采集请添加探针节点")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                channelPillBar
+            }
             if source.id == "local", source.transport == .local, source.isEnabled, source.includesGemini,
                localGeminiQuotaProbeEnabled, localGeminiQuotaProbeFailed {
                 Label("本机 Gemini 额度查询暂不可用, 15 分钟后重试", systemImage: "exclamationmark.circle")
@@ -619,7 +624,9 @@ private struct NodeConsoleRowView: View {
                     .lineLimit(1)
             }
             Spacer()
-            actionControls
+            if source.transport != .ssh {
+                actionControls
+            }
         }
     }
 
@@ -633,7 +640,9 @@ private struct NodeConsoleRowView: View {
 
     @ViewBuilder
     private var onlineBadge: some View {
-        if !source.isEnabled {
+        if source.transport == .ssh {
+            ControlCenterStatusBadge(title: "仅历史", color: .secondary)
+        } else if !source.isEnabled {
             ControlCenterStatusBadge(title: "已停用", color: .secondary)
         } else if source.transport == .local {
             ControlCenterStatusBadge(title: "本机直读", color: .green)

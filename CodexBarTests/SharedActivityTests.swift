@@ -248,15 +248,14 @@ struct SharedActivityTests {
         let endedAt = Date(timeIntervalSince1970: Date().timeIntervalSince1970)
         let terminal = task(at: endedAt, state: state)
         var source = UsageSource.local
-        source.transport = .ssh
+        source.transport = .probe
         source.address = "example"
         for age in [0.0, 599, 600, 660] {
             let now = endedAt.addingTimeInterval(age)
             monitor.receiveSharedTasks([terminal], available: true, bootstrap: age == 0, now: now)
             let local = monitor.snapshot
             let remote = ActivityPresentationModel.merge(
-                local: .empty, tasks: [source.id: [terminal]], states: [source.id: "实时连接"],
-                enabled: [source.id], sources: [source], scope: .all, now: now
+                local: .empty, tasks: [source.id: [terminal]], states: [source.id: "实时连接"], sources: [source], scope: .all, now: now
             )
             let expectedCount = age < 600 ? 1 : 0
             for snapshot in [local, remote] {
@@ -286,7 +285,7 @@ struct SharedActivityTests {
     }
 
     @Test func remoteClaudeShellStaysInTheParentTask() {
-        let source = UsageSource(id: "remote", name: "remote", address: "remote", includesClaude: true)
+        let source = UsageSource(id: "remote", name: "remote", transport: .probe, includesClaude: true)
         let now = Date(timeIntervalSince1970: 1200)
         let task = RemoteActivityTask(
             id: String(repeating: "a", count: 64), provider: "claude", state: "running", project: "project",
@@ -295,8 +294,7 @@ struct SharedActivityTests {
         )
         for scope in [UsageMenuScope.all, .claude, .codex] {
             let snapshot = ActivityPresentationModel.merge(
-                local: .empty, tasks: [source.id: [task]], states: [source.id: "实时连接"],
-                enabled: [source.id], sources: [source], scope: scope, now: now
+                local: .empty, tasks: [source.id: [task]], states: [source.id: "实时连接"], sources: [source], scope: scope, now: now
             )
             #expect(snapshot.waitingTasks.isEmpty)
             #expect(snapshot.runningTasks.count == (scope == .codex ? 0 : 1))
@@ -310,7 +308,7 @@ struct SharedActivityTests {
 
     @Test func codexDisconnectDoesNotHideHealthyClaudeOnSameHost() {
         var source = UsageSource.local
-        source.transport = .ssh
+        source.transport = .probe
         source.address = "example"
         let now = Date()
         let codex = task(at: now)
@@ -325,8 +323,7 @@ struct SharedActivityTests {
         )
         let merged = ActivityPresentationModel.merge(
             local: .empty, tasks: [source.id: [codex, claude]],
-            states: [source.id: "部分连接", source.id + ":codex": "已暂停", source.id + ":claude": "实时连接"],
-            enabled: [source.id], sources: [source], scope: .all, now: now
+            states: [source.id: "部分连接", source.id + ":codex": "已暂停", source.id + ":claude": "实时连接"], sources: [source], scope: .all, now: now
         )
         #expect(merged.runningTasks.count == 1)
         #expect(merged.runningTasks.first?.modelName == "claude")

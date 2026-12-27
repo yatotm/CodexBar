@@ -180,6 +180,7 @@ struct UsageMenuFooter: View {
 
     private var needsAttention: Bool {
         viewModel.error != nil || viewModel.menuSources.contains { source in
+            guard source.transport != .ssh else { return false }
             let status = viewModel.statuses[source.id]
             if status?.error != nil {
                 return true

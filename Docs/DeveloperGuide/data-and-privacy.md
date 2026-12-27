@@ -27,7 +27,7 @@ Hook recorder 只提取时间、事件、来源分类、模型、工具名和必
 
 官网分析使用本机 Codex OAuth，只访问固定的官方主机，拒绝重定向并限制超时、响应大小。凭据仅在本机认证与请求中使用，不自行刷新或改写，也不发送给 VPS。账号切换通过 generation 丢弃迟到结果，缓存按账号哈希隔离。
 
-HTTPS 来源使用系统证书校验和专用令牌，钥匙串服务名为 `io.github.yatotm.codexbar.usage-center`。SSH 保留主机密钥校验，只执行固定的采集、导出命令。完整协议见 [用量中心实现与验证](usage-center.md)
+HTTPS 来源使用系统证书校验和专用令牌，钥匙串服务名为 `io.github.yatotm.codexbar.usage-center`。远端探针只接受预定义的采集请求，历史同步需验证订阅账号摘要。完整协议见 [用量中心实现与验证](usage-center.md)
 
 ## 本地持久化
 
@@ -59,7 +59,7 @@ Debug 与 Release 的偏好域分别为 `io.github.yatotm.codexbar.debug` 和 `i
 | --- | --- |
 | 官方 Codex 共享后台 | 官方认证、当前额度和重置操作 |
 | 官方 `chatgpt.com` | 日级账号分析和额度核对 |
-| 用户配置的 SSH/HTTPS 来源 | 经过筛选的统计元数据 |
+| 用户配置的 探针与 HTTPS 来源 | 经过筛选的统计元数据 |
 | 本 fork 的 GitHub 更新源 | Sparkle 更新 |
 | `status.openai.com` 公开状态端点 | 菜单可见时查询 Codex 服务状态，不带凭据 |
 

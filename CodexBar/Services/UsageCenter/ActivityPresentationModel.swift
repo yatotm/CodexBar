@@ -19,10 +19,10 @@ final class ActivityPresentationModel: ObservableObject {
 
     init(local: CodexActivityMonitor, usage: UsageCenterViewModel) {
         let remote = usage.remoteActivity
-        observation = Publishers.CombineLatest4(local.$snapshot, remote.$tasks, remote.$states, remote.$enabledSourceIDs)
+        observation = Publishers.CombineLatest3(local.$snapshot, remote.$tasks, remote.$states)
             .combineLatest(usage.$sources, usage.$menuScope)
             .sink { [weak self] values, sources, scope in
-                self?.update(local: values.0, tasks: values.1, states: values.2, enabled: values.3, sources: sources, scope: scope)
+                self?.update(local: values.0, tasks: values.1, states: values.2, sources: sources, scope: scope)
             }
         local.presentationPublisher.sink { [weak self] update in
             guard let self, !update.terminalEvents.isEmpty else { return }
@@ -60,28 +60,23 @@ final class ActivityPresentationModel: ObservableObject {
         local: CodexActivitySnapshot,
         tasks: [String: [RemoteActivityTask]],
         states: [String: String],
-        enabled: Set<String>,
         sources: [UsageSource],
         scope: UsageMenuScope
     ) {
         let now = Date()
         let hasSource = sources.contains { source in
-            source.isEnabled && source.validationError == nil && source.transport != .https
-                && (
-                    (source.transport == .local && (source.includesCodex || source.includesClaude || source.includesGemini))
-                        || source.transport == .probe
-                        || enabled.contains(source.id)
-                )
+            source.isEnabled && source.validationError == nil
+                && (source.transport == .probe || (source.transport == .local && (source.includesCodex || source.includesClaude || source.includesGemini)))
         }
         if hasActivitySource != hasSource {
             hasActivitySource = hasSource
         }
-        let result = Self.merge(local: local, tasks: tasks, states: states, enabled: enabled, sources: sources, scope: scope, now: now)
+        let result = Self.merge(local: local, tasks: tasks, states: states, sources: sources, scope: scope, now: now)
         if snapshot != result {
             snapshot = result
         }
         // 菜单栏始终汇总全部工具, 不随面板标签隐藏仍在运行的任务
-        let statusResult = scope == .all ? result : Self.merge(local: local, tasks: tasks, states: states, enabled: enabled, sources: sources, scope: .all, now: now)
+        let statusResult = scope == .all ? result : Self.merge(local: local, tasks: tasks, states: states, sources: sources, scope: .all, now: now)
         if statusItemSnapshot != statusResult {
             statusItemSnapshot = statusResult
             presentationSubject.send(.init(snapshot: statusResult, terminalEvents: []))
@@ -99,7 +94,7 @@ final class ActivityPresentationModel: ObservableObject {
                 try await Task.sleep(for: .seconds(deadline.timeIntervalSinceNow))
                 try Task.checkCancellation()
             } catch { return }
-            self?.update(local: local, tasks: tasks, states: states, enabled: enabled, sources: sources, scope: scope)
+            self?.update(local: local, tasks: tasks, states: states, sources: sources, scope: scope)
         }
     }
 
@@ -107,7 +102,6 @@ final class ActivityPresentationModel: ObservableObject {
         local: CodexActivitySnapshot,
         tasks: [String: [RemoteActivityTask]],
         states: [String: String],
-        enabled: Set<String>,
         sources: [UsageSource],
         scope: UsageMenuScope,
         now: Date = .now
@@ -137,7 +131,7 @@ final class ActivityPresentationModel: ObservableObject {
             }
         }
         for source in sources where source.isEnabled
-            && (enabled.contains(source.id) || source.transport == .probe || (source.transport == .local && tasks[source.id]?.isEmpty == false)) {
+            && (source.transport == .probe || source.transport == .local) {
             for task in tasks[source.id] ?? [] where scope == .all || scope.rawValue == task.provider {
                 guard source.includesProvider(task.provider) else { continue }
                 guard now.timeIntervalSince1970 - task.updatedAt < CodexActivityRetention.window else { continue }

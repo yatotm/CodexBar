@@ -18,7 +18,7 @@ Usage logs, historical Hook aggregates and account valuation remain independent.
 
 ## Ownership and recovery
 
-The Python listener is managed by launchd/systemd. Mac sleep disconnects its streams and SSH connections; remote recording continues. Reconnection restores a baseline silently. Missing data is unknown, not zero or a completed task.
+The Python listener is managed by launchd/systemd. Mac sleep disconnects its streams and hub connections. Remote recording continues. Reconnection restores a baseline silently. Missing data is unknown, not zero or a completed task.
 
 `CodexBarMain.main()` handles legacy `--hook-event` before the bundle-specific instance lock and SwiftUI. Healthy new collection retires only this app's old Codex handlers. Historical data, preferences, Claude hooks and other applications' handlers remain.
 

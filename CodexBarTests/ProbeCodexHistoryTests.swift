@@ -1,0 +1,116 @@
+import Foundation
+import Testing
+
+@MainActor struct ProbeCodexHistoryTests {
+    private let account = String(repeating: "a", count: 64)
+
+    private func sample(for key: String) -> ProbeCodexHistory {
+        let now = Date().timeIntervalSince1970
+        let window = UsageObservedWindow(
+            resetsAt: now + 3600, firstAt: now, firstUsed: 41, lastAt: now, lastUsed: 41, maxUsed: 41,
+            decreased: false, observations: [.init(at: now, used: 41)]
+        )
+        let quota = UsageSourceQuotaEvidence(
+            schema: 1, ready: true, complete: true, generatedAt: now, scannedAt: now,
+            accountKey: key, windows: [window], plans: [.init(at: now, resetsAt: window.resetsAt, plan: "pro")]
+        )
+        let tokens = UsageSourceTokenEvidence(
+            schema: 1, ready: true, complete: true, generatedAt: now, scannedAt: now,
+            accountKey: key, truncated: false, unattributedCount: 0, records: [
+                .init(
+                    id: String(repeating: "d", count: 64),
+                    at: now,
+                    model: "gpt-6.3-astra",
+                    speed: "fast",
+                    tokens: .init(input: 200, cached: 500, output: 5),
+                    requestInputTokens: 700
+                )
+            ], requestContextVersion: 2
+        )
+        return ProbeCodexHistory(quota: quota, tokens: tokens)
+    }
+
+    private func waitUntilIdle(_ history: UsageQuotaHistoryController) async throws {
+        for _ in 0 ..< 300 where history.isRefreshing {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!history.isRefreshing)
+    }
+
+    @Test func selectedProbeUsesItsOwnNodeAndKeepsVerifiedCacheOffline() async throws {
+        let temp = try TestDirectory()
+        defer { try? temp.remove() }
+        let prefs = try TestPreferences()
+        defer { prefs.remove() }
+        let history = UsageQuotaHistoryController(defaults: prefs.defaults, cacheRoot: temp.url)
+        let legacy = UsageSource(id: "old", name: "old", transport: .ssh, address: "legacy")
+        let probe = UsageSource(id: "windows", name: "Windows", transport: .probe)
+        let other = UsageSource(id: "other", name: "Other", transport: .probe)
+        let encoded = try #require(String(data: JSONEncoder().encode(legacy), encoding: .utf8))
+        prefs.defaults.set(["windows": encoded], forKey: "UsageAnalytics.historyLinks." + account)
+        prefs.defaults.set(["old"], forKey: "UsageAnalytics.historySources." + account)
+        var calls = 0
+        history.fetchProbe = { source, key in
+            #expect(source.transport == .probe && source.id == "windows" && source.address.isEmpty)
+            #expect(key == account)
+            calls += 1
+            return sample(for: key)
+        }
+        history.setSources([probe, other])
+        history.setAccount(account, localEnabled: false)
+        history.refresh()
+        try await waitUntilIdle(history)
+        #expect(calls == 1 && history.errors.isEmpty)
+        #expect(history.windows.first?.lastUsed == 41)
+        #expect(history.tokenSources.first?.evidence.records.first?.speed == "fast")
+        #expect(history.plans.first?.plan == "pro")
+        let cache = UsageQuotaHistoryController(defaults: prefs.defaults, cacheRoot: temp.url)
+        cache.fetchProbe = { _, _ in throw UsageCenterError(message: "离线") }
+        cache.setAccount(account, localEnabled: false)
+        cache.setSources([probe])
+        try await waitUntilIdle(cache)
+        #expect(cache.errors[probe.id]?.contains("离线") == true)
+        #expect(cache.windows.count == 1 && cache.tokenSources.count == 1)
+        cache.setSelected(probe, enabled: false)
+        #expect(cache.tokenSources.isEmpty && cache.windows.isEmpty)
+        history.setSources([legacy])
+        try await waitUntilIdle(history)
+        #expect(calls == 1 && history.windows.count == 1)
+    }
+
+    @Test func staleResponseCannotCrossAccountsOrSelectionChanges() async throws {
+        let temp = try TestDirectory()
+        defer { try? temp.remove() }
+        let prefs = try TestPreferences()
+        defer { prefs.remove() }
+        let history = UsageQuotaHistoryController(defaults: prefs.defaults, cacheRoot: temp.url)
+        let probe = UsageSource(id: "new", name: "new", transport: .probe)
+        history.setAccount(account, localEnabled: false)
+        history.setSources([probe])
+        let other = String(repeating: "b", count: 64)
+        history.fetchProbe = { _, _ in sample(for: other) }
+        history.setSelected(probe, enabled: true)
+        try await waitUntilIdle(history)
+        #expect(history.errors[probe.id] != nil && history.tokenSources.isEmpty && history.windows.isEmpty)
+        history.fetchProbe = { _, key in
+            history.setAccount(other, localEnabled: false)
+            return sample(for: key)
+        }
+        history.refresh(force: true)
+        try await waitUntilIdle(history)
+        #expect(history.accountKey == other && history.windows.isEmpty && history.tokenSources.isEmpty)
+        history.fetchProbe = nil
+    }
+
+    @Test func noRemoteSourceCanLaunchALocalProcess() async {
+        let client = UsageCollectorClient()
+        for kind in [UsageTransport.ssh, .probe] {
+            let source = UsageSource(id: "remote", name: "remote", transport: kind, address: "example")
+            await #expect(throws: UsageCenterError.self) { try await client.fetchQuotaHistory(source: source, account: account, scan: true) }
+            await #expect(throws: UsageCenterError.self) { try await client.fetchTokenHistory(source: source, account: account, scan: true) }
+            await #expect(throws: UsageCenterError.self) { try await client.fetch(source: source, cursor: UsageCursor(epoch: "", revision: 0), scan: true) }
+            await #expect(throws: UsageCenterError.self) { try await ActivityStreamClient.prepare(source: source, backend: .sharedCodex) }
+            await #expect(throws: UsageCenterError.self) { try await ActivityStreamClient.run(source: source, backend: .sharedCodex) { _ in } }
+        }
+    }
+}

@@ -22,7 +22,7 @@
 
 ## 最少的进程与权限
 
-复用每台机器自己的共享 daemon，不再为 GUI 启动独立 stdio app-server。各机监听器使用 Python 标准库，通过 Unix socket 访问本机后台。远端数据使用已配置 SSH，不开公网端口。
+复用每台机器自己的共享 daemon，不再为 GUI 启动独立 stdio app-server。各机监听器使用 Python 标准库，通过 Unix socket 访问本机后台。远端探针签名上报，设备无需开放入站端口。
 
 Helper 只处理固定电源操作，沿用现有签名和授权，不增加单独管理 App。不得向 Helper 增加账号、日志、网络或任意命令能力。
 

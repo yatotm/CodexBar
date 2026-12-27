@@ -104,7 +104,7 @@ bash Scripts/build-local.sh
 
 - macOS 15.0 或更高版本
 - 已安装并登录 [Codex CLI](https://github.com/openai/codex)，共享后台实际运行版本为 `0.162.0` 或更高版本
-- SSH 设备的 Codex 实时采集采用相同版本要求；Claude 继续使用本地日志和被动 Hook
+- 探针设备的 Codex 实时采集采用相同版本要求；Claude 继续使用本地日志和被动 Hook
 - 采集本机或远程日志需要 Python 3.9 或更高版本，无需额外 Python 包
 - Claude 统计需要可读取的会话日志；5h/7d 额度取决于客户端是否留下相应记录
 
@@ -113,7 +113,7 @@ bash Scripts/build-local.sh
 1. 启动 CodexBar，在菜单栏找到 CodexBar 图标
 2. 左键点击图标，在 `全部 / Codex / Claude` 中查看额度与热力图
 3. 右键或按住 Control 点击图标打开设置、日志或退出菜单
-4. 点击 `用量详情` 添加 SSH 来源；在订阅价值卡片中选择已确认同账号的设备日志来源
+4. 点击 `用量详情` 添加探针节点；在订阅价值卡片中选择已确认同账号的设备日志来源
 5. 本机 Codex 自动连接共享后台；远端 Codex 和 Claude 在来源的 `实时任务` 中接入
 
 默认全局快捷键为 `⌘⇧W`，可在设置中重新录制或关闭。
@@ -124,7 +124,7 @@ bash Scripts/build-local.sh
 | --- | --- |
 | [用户指南](Docs/UserGuide/README.md) | 安装、主面板、实时任务、通知、防睡眠、同步、全部设置和问题排查 |
 | [开发者指南](Docs/DeveloperGuide/README.md) | 架构、数据链路、核心状态机、存储、隐私边界和开发验证 |
-| [多机器用量中心](Docs/UserGuide/usage-center.md) | SSH、Claude 被动额度、价值估算与统计边界 |
+| [多机器用量中心](Docs/UserGuide/usage-center.md) | 探针、Claude 被动额度、价值估算与统计边界 |
 | [Linux 采集端](Collector/README.md) | 定时任务、Docker 与 HTTPS 部署 |
 | [文档导航](Docs/README.md) | 用户与开发文档总目录 |
 
@@ -132,7 +132,7 @@ bash Scripts/build-local.sh
 
 会话日志在各设备解析，只同步经过筛选的统计元数据，不传输对话正文、工具参数或登录 Token。Claude 采集器不主动请求 Anthropic；Codex 账户额度和官网分析使用本机登录访问官方服务。
 
-本 fork 已移除 iCloud，同步使用所配置的 SSH/HTTPS 来源，更新检查使用独立 Sparkle 更新源。服务状态查询仅访问 OpenAI 公开状态页，不携带账户凭据。Token、额度比例和美元估算是不同口径，普通网页 Chat 对话不计入这些统计。
+本 fork 已移除 iCloud，同步使用所配置的 探针与 HTTPS 来源，更新检查使用独立 Sparkle 更新源。服务状态查询仅访问 OpenAI 公开状态页，不携带账户凭据。Token、额度比例和美元估算是不同口径，普通网页 Chat 对话不计入这些统计。
 
 完整的数据访问、本机存储和网络边界见 [数据、同步与隐私](Docs/UserGuide/sync-data-privacy.md)
 

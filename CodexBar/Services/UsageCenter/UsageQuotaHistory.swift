@@ -2,10 +2,15 @@ import Combine
 import Foundation
 
 private actor UsageQuotaHistoryCache {
-    private let directory = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/CodexBar-yatotm/UsageQuotaHistory", isDirectory: true)
-    private let tokenDirectory = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/CodexBar-yatotm/UsageTokenHistory", isDirectory: true)
+    private let directory: URL
+    private let tokenDirectory: URL
+
+    init(root: URL?) {
+        let root = root ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/CodexBar-yatotm", isDirectory: true)
+        directory = root.appendingPathComponent("UsageQuotaHistory", isDirectory: true)
+        tokenDirectory = root.appendingPathComponent("UsageTokenHistory", isDirectory: true)
+    }
 
     func read(_ key: String) -> UsageSourceQuotaEvidence? {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent(key + ".json")), data.count <= 8 * 1024 * 1024,
@@ -46,24 +51,26 @@ final class UsageQuotaHistoryController {
     }
 
     var onUpdate: (() -> Void)?
+    var fetchProbe: ((UsageSource, String) async throws -> ProbeCodexHistory)?
     private var selected = Set<String>()
     private var linkedSources: [String: UsageSource] = [:]
     private var localEnabled = false
     private var evidence: [String: UsageSourceQuotaEvidence] = [:]
     private var tokenEvidence: [String: UsageSourceTokenEvidence] = [:]
-    private let cache = UsageQuotaHistoryCache()
+    private let cache: UsageQuotaHistoryCache
     private let client = UsageCollectorClient()
     private let defaults: UserDefaults
     private var task: Task<Void, Never>?
     private var generation = 0
     private var isPaused = false
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, cacheRoot: URL? = nil) {
         self.defaults = defaults
+        cache = UsageQuotaHistoryCache(root: cacheRoot)
     }
 
     func isSelected(_ source: UsageSource) -> Bool {
-        source.id == "local" ? localEnabled : selected.contains(source.id) || selected.contains(historySource(source).id)
+        source.id == "local" ? localEnabled : selected.contains(source.id) || selected.contains(cacheSource(source).id)
     }
 
     func setSources(_ sources: [UsageSource]) {
@@ -119,10 +126,10 @@ final class UsageQuotaHistoryController {
         guard let accountKey else { return }
         stop()
         if enabled {
-            selected.insert(historySource(source).id)
+            selected.insert(cacheSource(source).id)
         } else {
             selected.remove(source.id)
-            selected.remove(historySource(source).id)
+            selected.remove(cacheSource(source).id)
             quotaErrors[source.id] = nil
             tokenErrors[source.id] = nil
         }
@@ -158,14 +165,15 @@ final class UsageQuotaHistoryController {
         }
     }
 
-    private func historySource(_ node: UsageSource) -> UsageSource {
+    /// 已关联的旧来源只用于查找选择项和历史缓存, 不参与连接
+    private func cacheSource(_ node: UsageSource) -> UsageSource {
         guard node.transport == .probe, let prior = linkedSources[node.id], prior.allowsCodexSubscriptionHistory,
               !eligibleSources.contains(where: { $0.id != node.id && $0.id == prior.id }) else { return node }
         return prior
     }
 
     private func scope(_ node: UsageSource, account: String) -> String {
-        let source = historySource(node)
+        let source = cacheSource(node)
         let fields = [account, source.id, source.transport.rawValue, source.address, source.codexHome, source.claudeHome, source.collectorCacheDirectory ?? ""]
         let data = (try? JSONSerialization.data(withJSONObject: fields, options: [.withoutEscapingSlashes])) ?? Data()
         return UsageAnalyticsIdentity.hash("quota-source", String(data: data, encoding: .utf8) ?? "")
@@ -206,17 +214,13 @@ final class UsageQuotaHistoryController {
                 }
             }
             guard await restoreCaches(candidates, account: account, generation: currentGeneration) else { return }
-            for source in candidates {
+            for source in candidates where source.transport == .local {
                 guard !Task.isCancelled else { return }
                 let key = scope(source, account: account)
-                var endpoint = historySource(source)
-                if endpoint.transport == .probe {
-                    endpoint.transport = .ssh
-                }
                 do {
-                    var scan = endpoint.transport == .local || endpoint.collectorCacheDirectory?.isEmpty != false
+                    var scan = true
                     for _ in 0 ..< 4 {
-                        let value = try await client.fetchQuotaHistory(source: endpoint, account: account, scan: scan)
+                        let value = try await client.fetchQuotaHistory(source: source, account: account, scan: scan)
                         try Task.checkCancellation()
                         guard generation == currentGeneration, isSelected(source),
                               eligibleSources.contains(where: { scope($0, account: account) == key }) else { break }
@@ -239,8 +243,42 @@ final class UsageQuotaHistoryController {
                     quotaErrors[source.id] = source.name + ": " + ((error as? UsageCenterError)?.message ?? "额度历史读取失败, 保留缓存")
                     onUpdate?()
                 }
-                await refreshTokens(source, endpoint: endpoint, account: account, key: key, generation: currentGeneration, force: force)
+                await refreshTokens(source, account: account, key: key, generation: currentGeneration, force: force)
             }
+            await withTaskGroup(of: Void.self) { group in
+                for source in candidates where source.transport == .probe {
+                    group.addTask { [weak self] in
+                        await self?.refreshProbe(source, account: account, generation: currentGeneration)
+                    }
+                }
+            }
+        }
+    }
+
+    private func refreshProbe(_ source: UsageSource, account: String, generation expected: Int) async {
+        guard !Task.isCancelled, generation == expected, let fetchProbe else { return }
+        let key = scope(source, account: account)
+        do {
+            let result = try await fetchProbe(source, account)
+            guard generation == expected, accountKey == account, !Task.isCancelled, isSelected(source) else { return }
+            // 中枢客户端已在后台校验逐条请求, 主线程只核对账号
+            guard result.quota.accountKey == account, result.tokens.accountKey == account else {
+                throw UsageCenterError(message: "账号或订阅历史不匹配")
+            }
+            // 全部校验通过后一起替换, 离线或回填中继续沿用该账号的可信缓存
+            evidence[key] = result.quota
+            tokenEvidence[key] = result.tokens
+            quotaErrors[source.id] = nil
+            tokenErrors[source.id] = nil
+            onUpdate?()
+            try await cache.write(result.quota, key: key)
+            try await cache.writeTokens(result.tokens, key: key)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == expected, !Task.isCancelled else { return }
+            quotaErrors[source.id] = source.name + ": " + ((error as? UsageCenterError)?.message ?? "中枢未返回有效的订阅历史")
+            onUpdate?()
         }
     }
 
@@ -264,7 +302,7 @@ final class UsageQuotaHistoryController {
         return true
     }
 
-    private func refreshTokens(_ source: UsageSource, endpoint: UsageSource, account: String, key: String, generation expected: Int, force: Bool) async {
+    private func refreshTokens(_ source: UsageSource, account: String, key: String, generation expected: Int, force: Bool) async {
         guard !Task.isCancelled, generation == expected else { return }
         if !force, let value = tokenEvidence[key], value.ready, value.complete, value.requestContextVersion == 2,
            Date().timeIntervalSince1970 - value.scannedAt < 900 {
@@ -272,7 +310,7 @@ final class UsageQuotaHistoryController {
         }
         do {
             for _ in 0 ..< 4 {
-                let value = try await client.fetchTokenHistory(source: endpoint, account: account, scan: true)
+                let value = try await client.fetchTokenHistory(source: source, account: account, scan: true)
                 try Task.checkCancellation()
                 guard generation == expected, isSelected(source),
                       eligibleSources.contains(where: { scope($0, account: account) == key }) else { return }

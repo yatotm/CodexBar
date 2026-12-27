@@ -4,6 +4,7 @@
 
 import argparse
 import base64
+import gzip
 import hashlib
 import hmac
 import http.server
@@ -21,6 +22,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import zlib
 
 HUB_PROTOCOL = 2
 RETENTION_DAYS = 210
@@ -69,6 +71,75 @@ def valid_usage_window(win):
     return isinstance(points, list) and all(
         isinstance(p, dict) and type(p.get("at")) in (int, float) and math.isfinite(p["at"]) and p["at"] > 0
         and type(p.get("used")) in (int, float) and 0 <= p["used"] <= 100 for p in points)
+
+
+# 单次授权只允许回传固定的订阅历史, 与日常上报的游标和实时任务分开
+HISTORY_BLOCK = 256 * 1024
+HISTORY_LIMIT = 96
+
+
+def valid_codex_history(data, account):
+    if not isinstance(data, dict) or set(data) != {"quota", "tokens"}:
+        return False
+    q, t = data["quota"], data["tokens"]
+    common = {"schema", "accountKey", "generatedAt", "scannedAt", "complete", "ready"}
+    now = time.time()
+    for item in (q, t):
+        if (not isinstance(item, dict) or item.get("schema") != 1 or item.get("accountKey") != account
+                or item.get("ready") is not True or item.get("complete") is not True
+                or type(item.get("scannedAt")) not in (float, int) or type(item.get("generatedAt")) not in (float, int)
+                or not 0 < item["scannedAt"] <= item["generatedAt"] <= now + 60):
+            return False
+    if set(q) != common | {"windows", "plans"} or set(t) != common | {
+            "records", "truncated", "requestContextVersion", "unattributedDays", "unattributedCount"}:
+        return False
+    if (not isinstance(q["windows"], list) or len(q["windows"]) > 1000
+            or not isinstance(q["plans"], list) or len(q["plans"]) > 1000
+            or not isinstance(t["records"], list) or len(t["records"]) > 60000
+            or type(t["truncated"]) is not bool or t["requestContextVersion"] != 2):
+        return False
+    points = 0
+    for w in q["windows"]:
+        if not valid_usage_window(w) or set(w) != {"resetsAt", "firstAt", "firstUsed", "lastAt", "lastUsed", "maxUsed",
+                                                 "decreased", "observations"}:
+            return False
+        points += len(w["observations"])
+        if (points > 100000 or not w["observations"] or any(set(p) != {"at", "used"} or p["at"] > now + 60
+                or not -60 <= w["resetsAt"] - p["at"] <= 8 * 86400 for p in w["observations"])):
+            return False
+    for plan in q["plans"]:
+        if (not isinstance(plan, dict) or set(plan) != {"at", "resetsAt", "plan"}
+                or type(plan["at"]) not in (int, float) or not 0 < plan["at"] <= now + 60
+                or type(plan["resetsAt"]) not in (int, float) or not 0 < plan["resetsAt"] <= now + 8 * 86400
+                or not isinstance(plan["plan"], str) or len(plan["plan"]) > 64):
+            return False
+    days = t["unattributedDays"]
+    if (not isinstance(days, dict) or len(days) > 72 or type(t["unattributedCount"]) is not int
+            or any(not k.isdecimal() or len(k) > 8 or type(n) is not int or not 0 <= n <= 10**9 for k, n in days.items())
+            or sum(days.values()) != t["unattributedCount"]):
+        return False
+    for row in t["records"]:
+        if (not isinstance(row, dict) or set(row) - {"id", "at", "tokens", "model", "speed", "requestInputTokens"}
+                or not account_key(row.get("id")) or type(row.get("at")) not in (float, int)
+                or not 0 < row["at"] <= t["generatedAt"] + 60
+                or not isinstance(row.get("model"), str) or not 0 < len(row["model"]) <= 120
+                or row.get("speed") is not None and (not isinstance(row["speed"], str) or len(row["speed"]) > 40)):
+            return False
+        tokens = row.get("tokens")
+        if (not isinstance(tokens, dict) or set(tokens) != {"input", "cached", "output"}
+                or any(type(n) is not int or not 0 <= n <= 10**15 for n in tokens.values())
+                or "requestInputTokens" in row and (type(row["requestInputTokens"]) is not int
+                    or row["requestInputTokens"] != tokens["input"] + tokens["cached"])):
+            return False
+    return True
+
+
+def history_block(raw):
+    stream = zlib.decompressobj()
+    data = stream.decompress(raw, HISTORY_BLOCK + 1)
+    if not stream.eof or stream.unused_data or not 0 < len(data) <= HISTORY_BLOCK:
+        raise ValueError("订阅历史分块无效")
+    return data
 
 
 def valid_record(rec):
@@ -250,6 +321,7 @@ class HubStore:
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.directory / "hub-v1.sqlite"
         self.lock = threading.RLock()
+        self.histories = {}
         self.claude_targets = set()
         self.claude_display = {}
         self.claude_peers = {}
@@ -439,6 +511,8 @@ class HubStore:
                     bridge_statusline=excluded.bridge_statusline
             """, (node_id, name, signing_key, enabled, ",".join(providers), bridge))
             allowed = set(providers) if enabled else set()
+            if "codex" not in allowed or not existing or existing[0] != signing_key:
+                self.histories.pop(node_id, None)
             if "claude" not in allowed or not existing or existing[0] != signing_key:
                 self.revoke_claude_display(node_id)
             for tid, raw in self.conn.execute("SELECT id,payload FROM live_tasks WHERE node=?", (node_id,)).fetchall():
@@ -459,6 +533,7 @@ class HubStore:
 
     def delete_node(self, node_id):
         with self.lock:
+            self.histories.pop(node_id, None)
             self.revoke_claude_display(node_id)
             self.conn.execute("DELETE FROM records WHERE node=?", (node_id,))
             self.conn.execute("DELETE FROM live_tasks WHERE node=?", (node_id,))
@@ -498,6 +573,79 @@ class HubStore:
         samples.extend(claude_display(v, now) for k, v in self.claude_peers.items() if k != node)
         return merge_claude_displays(samples, local.get("cleared_at", 0))
 
+    def request_codex_history(self, payload):
+        node = payload.get("nodeID")
+        account = account_key(payload.get("accountKey"))
+        if not account or not isinstance(node, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", node):
+            raise ValueError("订阅历史请求无效")
+        with self.lock:
+            row = self.conn.execute("SELECT enabled,providers,last_seen FROM nodes WHERE id=?", (node,)).fetchone()
+            if not row or not row[0] or "codex" not in row[1].split(","):
+                return {"status": "disabled"}
+            if time.time() - row[2] > 120:
+                return {"status": "offline"}
+            job = self.histories.get(node)
+            if "request" in payload:
+                if not job or job["account"] != account or job["id"] != payload["request"]:
+                    return {"status": "expired"}
+                if job["status"] == "ready":
+                    # 一次请求只交付完整快照, 分块只在内存中用于下一次增量传输
+                    result = job.pop("result", None)
+                    if result is not None:
+                        return result
+                    return {"status": "expired"}
+                return {"status": job["status"], "request": job["id"]}
+            blocks = job["blocks"] if job and job["account"] == account else {}
+            job = {"account": account, "id": uuid.uuid4().hex, "status": "pending",
+                   "started": time.monotonic(), "blocks": blocks, "incoming": {}}
+            self.histories[node] = job
+            return {"status": "pending", "request": job["id"]}
+
+    def accept_codex_history(self, node_info, part):
+        if not isinstance(part, dict):
+            raise ValueError("订阅历史无效")
+        node = node_info["id"]
+        with self.lock:
+            job = self.histories.get(node)
+            if (not job or job["status"] != "pending" or job["id"] != part.get("request")
+                    or time.monotonic() - job["started"] > 180):
+                return {"ok": False}
+            if part.get("error") in ("unavailable", "incomplete"):
+                job["status"] = part["error"]
+                job["incoming"].clear()
+                return {"ok": True}
+            if part.get("accountKey") != job["account"]:
+                job.update(status="mismatch", blocks={}, incoming={})
+                return {"ok": False}
+            if part.get("begin") is True:
+                return {"ok": True, "known": list(job["blocks"])}
+            if "block" in part:
+                if not isinstance(part["block"], str) or len(job["incoming"]) >= HISTORY_LIMIT:
+                    raise ValueError("订阅历史分块超限")
+                blob = base64.b64decode(part["block"], validate=True)
+                digest = hashlib.sha256(history_block(blob)).hexdigest()
+                job["incoming"][digest] = blob
+                return {"ok": True}
+            order = part.get("order")
+            if (not isinstance(order, list) or not 1 <= len(order) <= HISTORY_LIMIT
+                    or not all(account_key(key) for key in order)):
+                raise ValueError("订阅历史清单无效")
+            known = {**job["blocks"], **job["incoming"]}
+            if not all(key in known for key in order):
+                raise ValueError("订阅历史分块不全")
+            blocks = {key: known[key] for key in order}
+        # 大快照解码和验证不占用节点上报锁
+        raw = b"".join(history_block(blocks[key]) for key in order)
+        data = json.loads(raw)
+        if not valid_codex_history(data, job["account"]):
+            raise ValueError("订阅历史字段无效")
+        result = gzip.compress(encode_json({"status": "ready", **data}).encode(), compresslevel=1)
+        with self.lock:
+            if self.histories.get(node) is not job or job["status"] != "pending":
+                return {"ok": False}
+            job.update(status="ready", result=result, blocks=blocks, incoming={})
+        return {"ok": True}
+
     def ingest_push(self, node_info, payload):
         node_id = node_info["id"]
         records = payload.get("records")
@@ -533,6 +681,12 @@ class HubStore:
                     raise ValueError("节点已移除")
                 allowed = [p for p in prev_node[2].split(",") if p in VALID_PROVIDERS] if prev_node[1] else []
                 reply = {"ok": True, "desiredProviders": allowed, "bridgeStatusLine": bool(prev_node[3])}
+                for key, job in list(self.histories.items()):
+                    if time.monotonic() - job["started"] > 3600:
+                        self.histories.pop(key, None)
+                job = self.histories.get(node_id)
+                if "codex" in allowed and job and job["status"] == "pending" and time.monotonic() - job["started"] < 180:
+                    reply["codexHistoryRequest"] = job["id"]
                 if not allowed:
                     self.conn.execute("UPDATE nodes SET last_seen=? WHERE id=?", (now, node_id))
                     self.conn.commit()
@@ -856,8 +1010,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 return real[:64]
         return peer
 
-    def send_bytes(self, status, body, content_type="application/json; charset=utf-8"):
+    def send_bytes(self, status, body, content_type="application/json; charset=utf-8", compressed=False):
         self.send_response(status)
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -966,19 +1122,28 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 payload = json.loads(body)
                 if not isinstance(payload, dict) or payload.get("protocol") != HUB_PROTOCOL:
                     raise ValueError("协议版本不匹配")
-                self.respond(200, self.server.store.ingest_push(node_info, payload))
-            except (ValueError, TypeError) as err:
+                if "codexHistoryPart" in payload:
+                    self.respond(200, self.server.store.accept_codex_history(node_info, payload["codexHistoryPart"]))
+                else:
+                    self.respond(200, self.server.store.ingest_push(node_info, payload))
+            except (ValueError, TypeError, RecursionError, zlib.error) as err:
                 self.respond(400, {"error": str(err)[:160]})
             return
 
-        if parsed.path in ("/v1/nodes/upsert", "/v1/nodes/delete", "/v1/claude-quota"):
+        if parsed.path in ("/v1/nodes/upsert", "/v1/nodes/delete", "/v1/claude-quota", "/v1/codex-history"):
             if not self.require_viewer_auth():
                 return
             try:
                 payload = json.loads(body)
                 if not isinstance(payload, dict):
                     raise ValueError("请求格式无效")
-                if parsed.path == "/v1/claude-quota":
+                if parsed.path == "/v1/codex-history":
+                    result = self.server.store.request_codex_history(payload)
+                    if isinstance(result, bytes):
+                        self.send_bytes(200, result, compressed=True)
+                    else:
+                        self.respond(200, result)
+                elif parsed.path == "/v1/claude-quota":
                     self.server.store.publish_claude_display(payload)
                     self.respond(200, {"ok": True})
                 elif parsed.path == "/v1/nodes/upsert":

@@ -135,11 +135,8 @@ nonisolated enum UsageCommandRunner {
             if let message = details.split(separator: "\n").first(where: { $0.hasPrefix("CodexBar: ") }) {
                 throw UsageCenterError(message: String(message.dropFirst(10).prefix(300)))
             }
-            if details.contains("Host key verification failed") || details.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
-                throw UsageCenterError(message: "SSH 主机密钥未通过校验, 请先在终端核实该主机")
-            }
             if details.contains("Permission denied") {
-                throw UsageCenterError(message: "SSH 或数据目录权限不足, 请检查终端登录")
+                throw UsageCenterError(message: "数据目录权限不足, 请检查本机目录")
             }
             if details.contains("python3"), details.contains("not found") {
                 throw UsageCenterError(message: "统计端需要 Python 3.9 或以上")
@@ -230,7 +227,9 @@ actor UsageCollectorClient {
         let data: Data = switch source.transport {
         case .https:
             try await fetchHTTPS(source: source, cursor: cursor)
-        case .local, .ssh:
+        case .ssh:
+            throw UsageCenterError(message: "SSH 来源仅保留历史, 请使用通用探针")
+        case .local:
             try await fetchProcess(source: source, cursor: cursor, scan: scan)
         case .probe:
             throw UsageCenterError(message: "探针节点由汇聚中枢统一同步")
@@ -287,9 +286,9 @@ actor UsageCollectorClient {
     }
 
     func fetchQuotaHistory(source: UsageSource, account: String, scan: Bool) async throws -> UsageSourceQuotaEvidence {
-        guard source.transport != .https, source.includesCodex, source.validationError == nil,
+        guard source.transport == .local, source.includesCodex, source.validationError == nil,
               account.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
-            throw UsageCenterError(message: "额度历史需要已确认同账号的本机或 SSH 来源")
+            throw UsageCenterError(message: "本机额度历史的账号或目录无效")
         }
         var arguments = ["quota-history", "--budget", "10", "--account-key", account]
         if !scan {
@@ -308,20 +307,6 @@ actor UsageCollectorClient {
         }
         guard value.matches(account) else { throw UsageCenterError(message: "当前 OAuth 账号与 Mac 不同, 未合并该来源") }
         return value
-    }
-
-    func configureClaude(source: UsageSource, install: Bool, includeHooks: Bool = false) async throws {
-        guard source.transport == .local || source.transport == .ssh, source.validationError == nil else {
-            throw UsageCenterError(message: "请通过本机或 SSH 在 Claude 所在机器接入")
-        }
-        var arguments = [install ? "install-claude" : "uninstall-claude"]
-        if !includeHooks {
-            arguments.append("--no-hooks")
-        }
-        if !source.claudeHome.isEmpty {
-            arguments += ["--claude-home", source.claudeHome]
-        }
-        _ = try await runCollector(source: source, arguments: arguments)
     }
 
     func reconcileLocalBridges(for source: UsageSource, previous: UsageSource?) async throws {
@@ -425,9 +410,9 @@ actor UsageCollectorClient {
     }
 
     func fetchTokenHistory(source: UsageSource, account: String, scan: Bool) async throws -> UsageSourceTokenEvidence {
-        guard source.transport != .https, source.includesCodex, source.validationError == nil,
+        guard source.transport == .local, source.includesCodex, source.validationError == nil,
               account.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
-            throw UsageCenterError(message: "日志估算需要已确认同账号的本机或 SSH 来源")
+            throw UsageCenterError(message: "本机计价历史的账号或目录无效")
         }
         var arguments = ["token-history", "--budget", "10", "--account-key", account]
         if !scan {
@@ -448,30 +433,13 @@ actor UsageCollectorClient {
     }
 
     private func runCollector(source: UsageSource, arguments: [String], outputLimit: Int = 8 * 1024 * 1024) async throws -> Data {
+        guard source.transport == .local else {
+            throw UsageCenterError(message: "此来源不能直接运行采集器")
+        }
         guard let script = Bundle.main.url(forResource: "UsageCollector", withExtension: "py") else {
             throw UsageCenterError(message: "App 包内缺少统计采集器")
         }
-        if source.transport == .local {
-            return try await runLocalCollector(script: script, arguments: arguments, outputLimit: outputLimit)
-        }
-        let bootstrap = "import sys; CODEXBAR_SCRIPT_SOURCE=sys.stdin.buffer.read(1048576); exec(compile(CODEXBAR_SCRIPT_SOURCE, '<codexbar>', 'exec'))"
-        let command = (["python3", "-c", bootstrap] + arguments).map(Self.shellQuote).joined(separator: " ")
-        let ssh = [
-            "-T",
-            "-oBatchMode=yes",
-            "-oStrictHostKeyChecking=yes",
-            "-oConnectTimeout=8",
-            "-oServerAliveInterval=10",
-            "-oServerAliveCountMax=2",
-            "-oForwardAgent=no",
-            "-oClearAllForwardings=yes",
-            "-oPermitLocalCommand=no",
-            "-oRemoteCommand=none",
-            "--",
-            source.address,
-            command
-        ]
-        return try await UsageCommandRunner.run(executable: "/usr/bin/ssh", arguments: ssh, input: Data(contentsOf: script), outputLimit: outputLimit)
+        return try await runLocalCollector(script: script, arguments: arguments, outputLimit: outputLimit)
     }
 
     private func runLocalCollector(script: URL, arguments: [String], input: Data = Data(), outputLimit: Int) async throws -> Data {
@@ -481,10 +449,6 @@ actor UsageCollectorClient {
             throw UsageCenterError(message: "本机统计需要 Python 3.9 或以上")
         }
         return try await UsageCommandRunner.run(executable: python, arguments: ["-B", script.path] + arguments, input: input, outputLimit: outputLimit)
-    }
-
-    private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private func fetchHTTPS(source: UsageSource, cursor: UsageCursor) async throws -> Data {

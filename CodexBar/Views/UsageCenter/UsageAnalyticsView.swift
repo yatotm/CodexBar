@@ -74,12 +74,12 @@ struct UsageAnalyticsView: View {
     private var optionsMenu: some View {
         Menu {
             Menu("同账号设备日志来源") {
-                Text("仅选择 OAuth 历史属于当前账号的设备")
+                Text("仅选择主目录的 OAuth 历史属于当前账号的设备")
                 if model.history.eligibleSources.contains(where: { $0.id == "local" }) {
                     Toggle("本机 Mac", isOn: $model.includesLocalHistory)
                 }
                 ForEach(model.history.eligibleSources.filter { $0.id != "local" }) { source in
-                    Toggle(source.name, isOn: Binding(
+                    Toggle(source.transport == .ssh ? source.name + " (仅历史)" : source.name, isOn: Binding(
                         get: { model.history.isSelected(source) },
                         set: { model.history.setSelected(source, enabled: $0) }
                     ))

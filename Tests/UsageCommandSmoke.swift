@@ -12,7 +12,7 @@ import Foundation
 @MainActor final class UsageCenterViewModel: ObservableObject {
     @Published var sources = [UsageSource]()
     @Published var menuScope = UsageMenuScope.all
-    let remoteActivity = RemoteActivityController(defaults: UserDefaults(suiteName: "CodexBar.command-tests." + UUID().uuidString)!)
+    let remoteActivity = RemoteActivityController()
 }
 
 nonisolated enum CodexCLIResolver {
@@ -79,10 +79,9 @@ struct UsageCommandSmoke {
                 inputTokens: 100, cachedInputTokens: 50, cacheWriteInputTokens: 10,
                 outputTokens: 20, reasoningOutputTokens: nil, totalTokens: 120
             )
-            let source = UsageSource(id: "remote", name: "remote", address: "remote", includesClaude: true)
+            let source = UsageSource(id: "remote", name: "remote", transport: .probe, includesClaude: true)
             let merged = ActivityPresentationModel.merge(
-                local: .empty, tasks: [source.id: [current]], states: [source.id: "实时连接"],
-                enabled: [source.id], sources: [source], scope: .all, now: Date(timeIntervalSince1970: 21)
+                local: .empty, tasks: [source.id: [current]], states: [source.id: "实时连接"], sources: [source], scope: .all, now: Date(timeIntervalSince1970: 21)
             )
             precondition(merged.runningTasks.first?.tokenUsage == current.tokenUsage)
             precondition(merged.runningTasks.first?.machineName == source.name)
@@ -96,8 +95,8 @@ struct UsageCommandSmoke {
         for provider in ["codex", "claude"] {
             let id = String(repeating: "a", count: 64)
             let waiting = RemoteActivityTask(id: id, provider: provider, state: "waiting", project: "p", updatedAt: 20, startedAt: 1, modelName: "m", stateChangedAt: 3)
-            let source = UsageSource(id: "remote", name: "remote", address: "remote", includesClaude: true)
-            let merged = ActivityPresentationModel.merge(local: .empty, tasks: [source.id: [waiting]], states: [source.id: "实时连接"], enabled: [source.id], sources: [source], scope: .all, now: Date(timeIntervalSince1970: 21))
+            let source = UsageSource(id: "remote", name: "remote", transport: .probe, includesClaude: true)
+            let merged = ActivityPresentationModel.merge(local: .empty, tasks: [source.id: [waiting]], states: [source.id: "实时连接"], sources: [source], scope: .all, now: Date(timeIntervalSince1970: 21))
             precondition(merged.waitingTasks.first?.stateChangedAt == Date(timeIntervalSince1970: 3), "新进展不能重置等待起点")
             let previous = RemoteActivityTask(id: id, provider: provider, state: "running", project: "p", updatedAt: 10, startedAt: 1, modelName: "m")
             let done = RemoteActivityTask(id: id, provider: provider, state: "completed", project: "p", updatedAt: 20, startedAt: 1, modelName: "m")
@@ -202,7 +201,7 @@ struct UsageCommandSmoke {
     }
 
     static func verifyTerminalPresentation() {
-        let source = UsageSource(id: "remote", name: "remote", address: "remote")
+        let source = UsageSource(id: "remote", name: "remote", transport: .probe)
         func task(_ id: String, _ state: String, _ start: Double, _ end: Double) -> RemoteActivityTask {
             RemoteActivityTask(
                 id: String(repeating: id, count: 64),
@@ -224,9 +223,7 @@ struct UsageCommandSmoke {
                 ActivityPresentationModel.merge(
                     local: .empty,
                     tasks: tasks,
-                    states: online ? [source.id: "实时连接"] : [:],
-                    enabled: [source.id],
-                    sources: [source],
+                    states: online ? [source.id: "实时连接"] : [:], sources: [source],
                     scope: scope,
                     now: Date(timeIntervalSince1970: now)
                 )
@@ -274,17 +271,17 @@ struct UsageCommandSmoke {
             startedAt: Date().timeIntervalSince1970 - 1,
             modelName: "remote-model", eventName: "PreToolUse", toolName: "Bash", activeSubagentCount: 1
         )
-        let sources = [UsageSource(id: "a", name: "machine-a", address: "a"), UsageSource(id: "b", name: "machine-b", address: "b")]
+        let sources = [UsageSource(id: "a", name: "machine-a", transport: .probe), UsageSource(id: "b", name: "machine-b", transport: .probe)]
         let tasks = ["a": [remoteTask], "b": [remoteTask]]
         let online = ["a": "实时连接", "b": "实时连接"]
-        let all = ActivityPresentationModel.merge(local: local, tasks: tasks, states: online, enabled: ["a", "b"], sources: sources, scope: .all)
+        let all = ActivityPresentationModel.merge(local: local, tasks: tasks, states: online, sources: sources, scope: .all)
         precondition(all.activeCount == 3 && Set(all.runningTasks.map(\.id)).count == 3, "同一会话标识在不同机器上不得覆盖")
         precondition(all.runningTasks.contains { $0.modelName == "remote-model" && $0.machineName == "machine-a" && $0.latestEvent == .toolStarted && $0.toolName == "Bash" })
         precondition(CodexActivityDisplayFormat.modelMetadata(modelName: "test-model", effort: "high", machineName: "本机") == "test-model • high • 本机")
         precondition(local.runningTasks[0].modelName == "test-model", "合并展示不得改写本机任务与防睡眠输入")
-        let disconnected = ActivityPresentationModel.merge(local: local, tasks: tasks, states: [:], enabled: ["a", "b"], sources: sources, scope: .all)
+        let disconnected = ActivityPresentationModel.merge(local: local, tasks: tasks, states: [:], sources: sources, scope: .all)
         precondition(disconnected.activeCount == 1 && disconnected.unconfirmedTasks.count == 2 && disconnected.recentCompletions.isEmpty)
-        let claude = ActivityPresentationModel.merge(local: local, tasks: tasks, states: online, enabled: ["a", "b"], sources: sources, scope: .claude)
+        let claude = ActivityPresentationModel.merge(local: local, tasks: tasks, states: online, sources: sources, scope: .claude)
         precondition(!claude.hasTaskCenterContent, "Claude 标签不得混入 Codex 任务")
         print("Merged task identity, machine labels, scope filtering and disconnected-state isolation passed")
     }

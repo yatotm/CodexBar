@@ -70,7 +70,7 @@ Codex account polling supports 1, 2, 3, 5, or 10-minute intervals and follows th
 ### Multi-machine usage and subscription estimates
 
 - Switch between All, Codex, and Claude while keeping the original menu bar interface
-- Aggregate local and SSH logs, with daily charts and model, input/output, and cache breakdowns
+- Aggregate local and probe logs, with daily charts and model, input/output, and cache breakdowns
 - Install the [Windows probe](Docs/UserGuide/usage-center.md#windows-单向探针) from PowerShell to sync usage logs, including Codex sessions in the ChatGPT desktop app, at sign-in and every minute thereafter
 - Use optional Linux timers or a Docker/HTTPS collector; VPS collection continues while the Mac sleeps
 - Read existing Claude quota caches without sending additional Anthropic requests
@@ -108,7 +108,7 @@ bash Scripts/build-local.sh
 1. Launch CodexBar and find its icon in the menu bar
 2. Left-click the icon to view your account, rate limits, and token usage
 3. Right-click or Control-click the icon to open Settings, Logs, or the Quit menu
-4. Local Codex connects automatically; add SSH sources and connect remote Codex or Claude through Live Tasks in Usage Center
+4. Local Codex connects automatically. Add remote probes in Usage Center and select devices on the same subscription for valuation
 
 The default global shortcut is `⌘⇧W`. You can record a different shortcut or disable it in Settings.
 
@@ -122,7 +122,7 @@ The default global shortcut is `⌘⇧W`. You can record a different shortcut or
 
 ## Privacy
 
-Each machine processes shared-service activity and logs locally, retaining existing Hook history. iCloud has been removed; configured SSH/HTTPS sources transfer filtered statistics. Account data uses the official shared Codex service; update checks use this fork’s Sparkle feed. Public OpenAI status checks send no account credentials. Claude collection makes no Anthropic requests.
+Each machine processes shared-service activity and logs locally, retaining existing Hook history. iCloud has been removed; configured probe and HTTPS sources transfer filtered statistics. Account data uses the official shared Codex service; update checks use this fork’s Sparkle feed. Public OpenAI status checks send no account credentials. Claude collection makes no Anthropic requests.
 
 See [Data, Sync, and Privacy](Docs/en/UserGuide/sync-data-privacy.md) for complete details about data access, local storage, and network boundaries.
 

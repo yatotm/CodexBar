@@ -113,106 +113,34 @@ nonisolated enum ActivityStreamClient {
         return (paths + ["/opt/homebrew/bin/python3", "/usr/bin/python3"]).first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
     }
 
-    static func quote(_ text: String) -> String {
-        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    static func sshArguments(_ source: UsageSource, command: String) -> [String] {
-        [
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ForwardAgent=no",
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "PermitLocalCommand=no",
-            "-o",
-            "RemoteCommand=none",
-            "-o",
-            "ControlPath=none",
-            "-o",
-            "ServerAliveInterval=60",
-            "-o",
-            "ServerAliveCountMax=2",
-            source.address,
-            command
-        ]
-    }
-
-    static func configure(source: UsageSource, install: Bool) async throws {
-        if source.includesCodex {
-            try await configure(source: source, backend: .sharedCodex, install: install)
-        }
-        if source.includesClaude {
-            try await configure(source: source, backend: .claudeHooks, install: install)
-        }
-    }
-
-    static func configure(source: UsageSource, backend: ActivityBackend, install: Bool) async throws {
-        try await configure(source: source, backend: backend, action: install ? "install" : "uninstall")
-    }
-
     static func prepare(source: UsageSource, backend: ActivityBackend) async throws {
-        if backend == .sharedCodex {
-            try await configure(source: source, backend: backend, action: "install")
-        } else {
-            do {
-                try await configure(source: source, backend: backend, action: "refresh")
-            } catch {
-                try Task.checkCancellation()
-                AppLog.app.notice("Claude 采集脚本未刷新, 继续使用已安装版本")
-            }
-        }
-    }
-
-    private static func configure(source: UsageSource, backend: ActivityBackend, action: String) async throws {
-        let resource = backend == .sharedCodex ? "SharedCodexCollector" : "ActivityCollector"
-        guard source.validationError == nil, source.transport != .https,
-              let url = Bundle.main.url(forResource: resource, withExtension: "py") else {
-            throw UsageCenterError(message: "实时接入需要有效的本机或 SSH 来源")
+        guard source.transport == .local, backend == .sharedCodex, source.validationError == nil,
+              let url = Bundle.main.url(forResource: "SharedCodexCollector", withExtension: "py") else {
+            throw UsageCenterError(message: "本机 Codex 实时采集器不可用")
         }
         let code = try await Task.detached { try Data(contentsOf: url) }.value
-        let bootstrap = "import sys; CODEXBAR_SCRIPT_SOURCE=sys.stdin.buffer.read(1048576); exec(compile(CODEXBAR_SCRIPT_SOURCE,'\(resource).py','exec'))"
-        var arguments = ["python3", "-c", bootstrap, action]
-        if backend == .sharedCodex {
-            if !source.codexHome.isEmpty {
-                arguments += ["--codex-home", source.codexHome]
-            }
-            if action == "install" {
-                arguments.append("--retire-legacy-hooks")
-            }
-        } else {
-            arguments += ["--providers", "claude", "--codex-home", source.codexHome, "--claude-home", source.claudeHome]
+        let bootstrap = "import sys; CODEXBAR_SCRIPT_SOURCE=sys.stdin.buffer.read(1048576); exec(compile(CODEXBAR_SCRIPT_SOURCE,'SharedCodexCollector.py','exec'))"
+        var arguments = ["-c", bootstrap, "install"]
+        if !source.codexHome.isEmpty {
+            arguments += ["--codex-home", source.codexHome]
         }
-        if source.transport == .local {
-            _ = try await UsageCommandRunner.run(executable: python, arguments: Array(arguments.dropFirst()), input: code)
-        } else {
-            _ = try await UsageCommandRunner.run(executable: "/usr/bin/ssh", arguments: sshArguments(source, command: arguments.map(quote).joined(separator: " ")), input: code)
-        }
+        arguments.append("--retire-legacy-hooks")
+        _ = try await UsageCommandRunner.run(executable: python, arguments: arguments, input: code)
     }
 
-    static func run(source: UsageSource, backend: ActivityBackend = .claudeHooks, receive: @escaping @Sendable (RemoteActivityFrame) async -> Void) async throws {
-        let command = backend == .claudeHooks && !source.claudeHome.isEmpty ? ["stream", "--claude-home", source.claudeHome] : ["stream"]
-        let executable = source.transport == .local ? python : "/usr/bin/ssh"
-        let arguments = source.transport == .local
-            ? [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(backend.installedScript).path] + command
-            : sshArguments(source, command: "exec python3 \"$HOME/\(backend.installedScript)\" " + command.map(quote).joined(separator: " "))
-        try await runLines(executable: executable, arguments: arguments, initialState: RemoteActivityFrame?.none) { line, lastFrame in
+    static func run(source: UsageSource, backend: ActivityBackend, receive: @escaping @Sendable (RemoteActivityFrame) async -> Void) async throws {
+        guard source.transport == .local, backend == .sharedCodex, source.validationError == nil else {
+            throw UsageCenterError(message: "远端任务由探针上报")
+        }
+        let script = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(backend.installedScript)
+        try await runLines(executable: python, arguments: [script.path, "stream"], initialState: RemoteActivityFrame?.none) { line, lastFrame in
             let frame = try JSONDecoder().decode(RemoteActivityFrame.self, from: line)
             guard frame.isValid,
                   lastFrame == nil || (lastFrame?.epoch == frame.epoch && frame.revision >= lastFrame!.revision) else {
                 throw UsageCenterError(message: "实时状态协议无效")
             }
-            // 同一版本的保活帧只确认连接健康, 不反复刷新整个菜单
-            if backend == .sharedCodex || lastFrame?.revision != frame.revision || lastFrame?.tasks != frame.tasks {
-                await receive(frame)
-            }
+            // 本机共享后台还需要保活帧来确认连接状态
+            await receive(frame)
             lastFrame = frame
             return try JSONSerialization.data(withJSONObject: ["epoch": frame.epoch, "ack": frame.revision]) + Data([10])
         }
@@ -327,8 +255,6 @@ final class RemoteActivityController: ObservableObject {
 
     @Published private(set) var tasks: [String: [RemoteActivityTask]] = [:]
     @Published private(set) var states: [String: String] = [:]
-    @Published private(set) var enabledSourceIDs: Set<String>
-    private let defaults: UserDefaults
     private var sources: [UsageSource] = []
     private var connections: [String: Task<Void, Never>] = [:]
     private var generations: [String: UUID] = [:]
@@ -337,14 +263,7 @@ final class RemoteActivityController: ObservableObject {
     private var probeConnected: Set<String> = []
     private var preparedBackends: Set<String> = []
     private var reconciledBackends: Set<String> = []
-    private var canConnect = false
     private(set) var canReadLocal = false
-    private static let settingsKey = "RemoteActivity.enabledSourceIDs"
-
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        enabledSourceIDs = Set(defaults.stringArray(forKey: Self.settingsKey) ?? [])
-    }
 
     func setSources(_ supplied: [UsageSource]) {
         // 附加目录由本机读取进程或远端探针订阅, 编辑目录不重连主监听器
@@ -365,8 +284,7 @@ final class RemoteActivityController: ObservableObject {
         reconcile()
     }
 
-    func setConnectionAllowed(_ allowed: Bool, localAllowed: Bool) {
-        canConnect = allowed
+    func setLocalReadAllowed(_ localAllowed: Bool) {
         canReadLocal = localAllowed
         if !localAllowed, probeConnected.contains("local") {
             invalidateLocalProbe(clearTasks: false)
@@ -374,18 +292,7 @@ final class RemoteActivityController: ObservableObject {
         reconcile()
     }
 
-    func setEnabled(_ enabled: Bool, sourceID: String) {
-        if enabled {
-            enabledSourceIDs.insert(sourceID)
-        } else {
-            enabledSourceIDs.remove(sourceID)
-        }
-        defaults.set(Array(enabledSourceIDs).sorted(), forKey: Self.settingsKey)
-        reconcile()
-    }
-
     func stop() {
-        canConnect = false
         canReadLocal = false
         probeConnected.removeAll()
         onLocalProbeUpdate?(nil)
@@ -520,12 +427,8 @@ final class RemoteActivityController: ObservableObject {
         for source in sources {
             for backend in ActivityBackend.allCases {
                 let key = Self.connectionKey(source.id, provider: backend.provider)
-                let includesProvider = backend == .sharedCodex ? source.includesCodex : source.includesClaude
-                let enabled = (source.transport == .local && backend == .sharedCodex)
-                    || (source.transport == .ssh && enabledSourceIDs.contains(source.id))
-                let desired = includesProvider && enabled && source.isEnabled && source.validationError == nil
-                    && (source.transport == .local || source.transport == .ssh)
-                    && (source.transport == .local ? canReadLocal : canConnect)
+                let desired = source.transport == .local && backend == .sharedCodex && source.includesCodex
+                    && source.isEnabled && source.validationError == nil && canReadLocal
                 if desired, connections[key] == nil {
                     connect(source: source, backend: backend)
                 } else if !desired, connections[key] != nil {

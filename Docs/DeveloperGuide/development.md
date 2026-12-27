@@ -61,7 +61,7 @@ swiftlint
 | 实时任务 | 首次与重连不补通知、阻塞/异步问题、子任务归属、独立来源健康、唤醒恢复 |
 | 通知 | 授权拒绝与恢复、阈值跨越、同周期去重、任务恢复撤回、声音缺失 |
 | 共享后台 | 已运行后台连接、端点缺失启动、实际最低版本、取消与截止时间、退出不影响 CLI |
-| 同步 | SSH/HTTPS 多设备合并、断网恢复、本机重建 |
+| 同步 | 探针与 HTTPS 多设备合并、断网恢复、本机重建 |
 | 系统电源与 helper | 首次授权、任务运行/等待切换、低电量、时长上限、外部睡眠来源、异常退出与重启 |
 | 自动重置唤醒 | 计划替换、关闭与退出清理、连接中断、helper 重启、注销前清零、到点重新读取 |
 
@@ -99,9 +99,9 @@ App 内日志窗口保留最近 500 条 app-server 交互。日志预览排版�
 | 问题 | 查看内容 |
 | --- | --- |
 | 额度未刷新 | handshake、method、retry、stale |
-| 实时后台不可用 | 实际 daemon 版本、socket、监听器服务、连接健康与 SSH 状态 |
+| 实时后台不可用 | 实际 daemon 版本、socket、监听器服务、连接健康与探针状态 |
 | 任务未结束 | 根轮次、共享状态对账、连接代次与数据源健康 |
-| 同步缺数据 | 来源配置、SSH、epoch/cursor、增量日志与保留期 |
+| 同步缺数据 | 来源配置、探针心跳、epoch/cursor、增量日志与保留期 |
 | 通知未出现 | authorization、kind、duplicate、obsolete |
 | 防睡眠未生效 | block reason、helper 注册、XPC generation、source |
 | 自动重置未执行 | target、threshold、retry window、wake schedule |

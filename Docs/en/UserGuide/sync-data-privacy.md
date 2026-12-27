@@ -4,7 +4,7 @@
 
 ## Multi-machine statistics
 
-This fork has removed iCloud/CloudKit, including settings, menu indicators, entitlements, and network services. Existing cloud data and old local caches are retained but no longer accessed. SSH/HTTPS usage aggregation remains available; see the [Usage Center guide](../../UserGuide/usage-center.md) and [collector guide](../../../Collector/README.md).
+This fork has removed iCloud/CloudKit, including settings, menu indicators, entitlements, and network services. Existing cloud data and old local caches are retained but no longer accessed. Probe and HTTPS usage aggregation remains available; see the [Usage Center guide](../../UserGuide/usage-center.md) and [collector guide](../../../Collector/README.md).
 
 ## Transferred data
 
@@ -24,7 +24,7 @@ Settings > Advanced > Rebuild Data recalculates local Hook statistics from retai
 
 ## Network access
 
-Connections cover each machine’s local shared Codex service, official account analytics, the public OpenAI status page, configured SSH/HTTPS sources, and this fork's update feed. Public status checks use no credentials or cookies. Codex requests follow the official service's network and proxy configuration; reconnecting only disconnects this client. Review interaction logs before sharing them.
+Connections cover each machine’s local shared Codex service, official account analytics, the public OpenAI status page, configured probe and HTTPS sources, and this fork's update feed. Public status checks use no credentials or cookies. Codex requests follow the official service's network and proxy configuration; reconnecting only disconnects this client. Review interaction logs before sharing them.
 
 Regular web Chat conversations are outside Codex log statistics, and dollar estimates are not bills.
 

@@ -22,7 +22,7 @@ Primary Codex frames feed the existing monitor for notifications, haptics and lo
 
 Completed and terminated tasks remain visible for 10 minutes. An explicit backend end time takes precedence; otherwise the first observed terminal time is retained. Repeated polls and late token counts do not extend retention. A later explicit end time may correct the fallback. Historical terminal rows without an existing task or end time are ignored.
 
-Closing the lid without a working external display suspends network refreshes and SSH. Follow Tasks keeps existing local streams open during eligible tasks and the five-minute delay after completion. System sleep suspends all streams. DarkWake cannot reopen them based on tasks seen before sleep. Disconnected tasks remain unconfirmed.
+Closing the lid without a working external display suspends network refreshes and hub sync. Follow Tasks keeps existing local streams open during eligible tasks and the five-minute delay after completion. System sleep suspends all streams. DarkWake cannot reopen them based on tasks seen before sleep. Disconnected tasks remain unconfirmed.
 
 Protection only considers healthy local running tasks. Heartbeats renew coverage without moving progress timestamps. The existing protection hash and schema 1 file are preserved. Unknown token baselines and incomplete durations remain unavailable.
 

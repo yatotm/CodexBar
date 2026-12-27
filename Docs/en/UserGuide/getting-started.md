@@ -7,7 +7,7 @@
 - macOS 15.0 or later
 - [Codex CLI](https://github.com/openai/codex) installed and signed in
 - The local and remote Codex shared services must run `0.162.0` or later
-- Cross-device statistics use configured SSH/HTTPS sources; iCloud is no longer provided
+- Cross-device statistics use configured probe and HTTPS sources; iCloud is no longer provided
 
 CodexBar first connects to the existing official shared service. Only if it is absent does the selected source start it. Automatic selection prefers the global CLI, then an App-bundled version. Choose the launcher in `Settings > About > Codex Versions`; changing it or reconnecting does not replace a running service or restart Codex tasks.
 

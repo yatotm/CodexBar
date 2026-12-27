@@ -6,7 +6,7 @@ Accounts, live tasks and valuation ledgers have separate owners. Codex's shared 
 
 Saved user choices are separate from source health and system authorization. Temporary failure must not rewrite layout, erase ledgers or invent completion. Unknown baselines stay unknown. Canceled work and old connection generations cannot commit results.
 
-The app reuses the official daemon rather than owning a separate stdio server. Python listeners use the standard library and Unix sockets. Existing SSH transports metadata without new public ports.
+The app reuses the official daemon rather than owning a separate stdio server. Python listeners use the standard library and Unix sockets. Remote probes upload metadata to the hub without opening inbound ports on the device.
 
 Helper identity and authorization stay unchanged. Its only responsibilities are fixed power operations and restoration. It has no account, log or network access.
 

@@ -2,7 +2,7 @@
 
 简体中文 | [English](../en/UserGuide/activity-and-hook.md)
 
-Codex 任务来自每台机器自己的官方共享后台；本机、SSH 设备和 Claude 合并到原有任务卡片。Claude 继续使用本地日志和被动 Hook，不主动请求 Anthropic。随任务防睡眠跟随已启用的本机 Codex、Claude Code 和 Gemini（agy），包括附加目录。
+Codex 任务来自每台机器自己的官方共享后台；本机、探针设备和 Claude 合并到原有任务卡片。Claude 继续使用本地日志和被动 Hook，不主动请求 Anthropic。随任务防睡眠跟随已启用的本机 Codex、Claude Code 和 Gemini（agy），包括附加目录。
 
 ## 接入方法
 
@@ -10,7 +10,7 @@ Codex 任务来自每台机器自己的官方共享后台；本机、SSH 设备�
 2. 在 `设置 > 通用 > 主面板布局` 显示 `任务`
 3. 远端 Codex 和 Claude 在用量中心对应来源的 `实时任务` 中接入
 
-不再需要开启 CodexBar 的 Codex Hook。每台远端机器独立保存采集结果，Mac 通过 SSH 同步；Mac 合盖或断网后，远端采集继续运行。配置方法见 [多机器用量中心](usage-center.md#实时任务)
+不再需要开启 CodexBar 的 Codex Hook。每台远端机器独立保存采集结果，Mac 通过中枢同步；Mac 合盖或断网后，远端采集继续运行。配置方法见 [多机器用量中心](usage-center.md#实时任务)
 
 CodexBar 只断开自己的后台连接，不会退出共享服务或中断其他 Codex 会话。
 
