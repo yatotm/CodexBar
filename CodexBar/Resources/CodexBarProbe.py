@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-PROBE_VERSION = "2.6.0"
+PROBE_VERSION = "2.6.1"
 VALID_PROVIDERS = ("codex", "claude", "gemini")
 
 
@@ -1070,9 +1070,48 @@ def claude_task_notice(value):
     return None
 
 
+def finish_claude_tasks(text, at, clock, pending, queued, enqueue=False):
+    if not isinstance(text, str) or not text.startswith("<task-notification>"):
+        return
+    for notice in text[:16384].split("<task-notification>")[1:]:
+        task = claude_task_notice("<task-notification>" + notice)
+        if not task:
+            continue
+        # 短命令可能先写完成通知再写工具回执, 只在当前会话的计时边界内保留摘要
+        finished = clock.setdefault("finished", {})
+        if task not in finished:
+            if len(finished) >= 128:
+                del finished[next(iter(finished))]
+            finished[task] = at
+        started = pending.pop(task, None)
+        if started:
+            clock["shellEndedAt"] = max(clock.get("shellEndedAt", 0), at)
+        if not enqueue:
+            queued.discard(task)
+        elif started is not None:
+            queued.add(task)
+            clock["closedAt"] = None
+
+
 def advance_claude_clock(row, at, clock, pending, queued):
     typ = row.get("type")
     msg = row.get("message")
+    if typ == "queue-operation":
+        operation = row.get("operation")
+        if operation in ("enqueue", "remove"):
+            finish_claude_tasks(row.get("content"), at, clock, pending, queued, enqueue=operation == "enqueue")
+        return
+    if typ == "attachment":
+        attachment = row.get("attachment")
+        if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
+            origin = attachment.get("origin")
+            if isinstance(origin, dict) and origin.get("kind") == "task-notification":
+                finish_claude_tasks(attachment.get("prompt"), at, clock, pending, queued)
+        return
+    # 迟到的通知可以核销自己的任务, 不能重开或关闭当前轮次
+    late = at < clock.get("last", 0)
+    if late and (typ != "user" or isinstance(row.get("toolUseResult"), dict)):
+        return
     turn_ended = typ == "system" and row.get("subtype") == "turn_duration"
     # 结构化输出失败也结束本轮计时, 任务状态仍由原生会话和后台任务决定
     assistant_ended = typ == "assistant" and isinstance(msg, dict) and msg.get("stop_reason") in (
@@ -1083,23 +1122,21 @@ def advance_claude_clock(row, at, clock, pending, queued):
         elif row.get("pendingBackgroundAgentCount"):
             clock["closedAt"] = None
         return
-    if typ == "queue-operation" and row.get("operation") == "enqueue":
-        task = claude_task_notice(row.get("content"))
-        if task in pending:
-            if pending.pop(task):
-                clock["shellEndedAt"] = at
-            queued.add(task)
-            clock["closedAt"] = None
-        return
     if typ != "user":
         return
     result = row.get("toolUseResult")
     if isinstance(result, dict):
         task = result.get("backgroundTaskId") or (result.get("agentId") if result.get("isAsync") is True else None)
         if isinstance(task, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task):
+            key = hashlib.sha256(task.encode()).hexdigest()
+            finished = clock.get("finished", {}).get(key)
+            if finished is not None:
+                if result.get("backgroundTaskId"):
+                    clock["shellEndedAt"] = max(clock.get("shellEndedAt", 0), finished)
+                return
             if len(pending) + len(queued) < 128:
                 # 仅保留任务摘要和 shell 启动时间, 异步子 Agent 不作为 shell 证据
-                pending[hashlib.sha256(task.encode()).hexdigest()] = at if result.get("backgroundTaskId") else 0
+                pending[key] = at if result.get("backgroundTaskId") else 0
             else:
                 clock["certain"] = False
             clock["closedAt"] = None
@@ -1116,14 +1153,11 @@ def advance_claude_clock(row, at, clock, pending, queued):
     if notification:
         texts = [content] if isinstance(content, str) else [b.get("text") for b in blocks if isinstance(b, dict)]
         for text in texts:
-            if isinstance(text, str) and text.startswith("<task-notification>"):
-                for notice in text[:16384].split("<task-notification>")[1:]:
-                    task = claude_task_notice("<task-notification>" + notice)
-                    if pending.pop(task, None):
-                        clock["shellEndedAt"] = at
-                    queued.discard(task)
+            finish_claude_tasks(text, at, clock, pending, queued)
     elif (row.get("promptSource") == "system" or kind not in (None, "human") or row.get("turnOrigin") not in (None, "human")
           or not (isinstance(content, str) and content or any(isinstance(b, dict) and b.get("type") in ("text", "image", "document") for b in blocks))):
+        return
+    if late:
         return
     # 主回复和后台任务均已结束后, 下一条输入才开启新的计时
     if clock["closedAt"] is not None:
@@ -1160,7 +1194,7 @@ def claude_run_metadata(path, session, fence, memo, collector, now, remaining):
             lines, offset = clock_lines(stream, start, stat.st_size)
             pending, queued = dict(clock["pending"]), set(clock["queued"])
             for line in lines:
-                if not any(tag in line for tag in (b'"user"', b'"turn_duration"', b'"queue-operation"', b'"model"', b'"stop_reason"')):
+                if not any(tag in line for tag in (b'"user"', b'"turn_duration"', b'"queue-operation"', b'"queued_command"', b'"model"', b'"stop_reason"')):
                     continue
                 try:
                     row = json.loads(line)
@@ -1174,9 +1208,9 @@ def claude_run_metadata(path, session, fence, memo, collector, now, remaining):
                 if isinstance(model, str) and model and not model.startswith("<"):
                     clock["model"] = collector.text(model, 100)
                 at = claude_timestamp(row.get("timestamp"), collector, now)
-                if not at or at < clock["last"]:
+                if not at:
                     continue
-                clock["last"] = at
+                clock["last"] = max(clock["last"], at)
                 if at <= fence:
                     clock["certain"] = True
                 else:

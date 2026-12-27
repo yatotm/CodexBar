@@ -1,5 +1,6 @@
 import base64
 import datetime as dt
+import hashlib
 import importlib.util
 import io
 import json
@@ -1295,6 +1296,96 @@ class GeminiAndHubTests(unittest.TestCase):
             probe_mod.advance_claude_clock(dict(failure, pendingBackgroundAgentCount=agents), 150, clock, pending, queued)
             probe_mod.advance_claude_clock({"type": "user", "message": {"content": "next"}}, 160, clock, pending, queued)
             self.assertEqual(clock["start"], 100 if pending or queued or agents else 160)
+
+    def test_claude_fast_shell_finishes_before_its_start_is_recorded(self):
+        now = int(time.time())
+        session = "quick-shell"
+        folder = self.claude / "sessions"
+        folder.mkdir()
+        (folder / f"{os.getpid()}.json").write_text(json.dumps(dict(
+            pid=os.getpid(), sessionId=session, status="idle", startedAt=now-3600, statusUpdatedAt=now)))
+        path = self.claude / "projects/work" / (session + ".jsonl")
+        path.parent.mkdir()
+        memo = {}
+        task = "private-shell"
+        receipt = f"<task-notification><task-id>{task}</task-id><status>completed</status></task-notification>"
+
+        def emit(kind, offset, **fields):
+            with path.open("a") as out:
+                out.write(json.dumps(dict(type=kind, timestamp=now+offset, sessionId=session, **fields))+"\n")
+
+        def read(cache, offset=2):
+            return probe_mod.read_claude_live_tasks(self.claude, collector, now+offset, cache)
+
+        emit("user", -10, message={"content": "private prompt"})
+        emit("queue-operation", 0.660, operation="enqueue", content=receipt)
+        read(memo)
+        emit("user", 0.679, toolUseResult={"backgroundTaskId": task})
+        for state in (memo, {}):
+            self.assertEqual(read(state)[0]["state"], "completed")
+        emit("queue-operation", 0.775, operation="remove", content=receipt)
+        emit("attachment", 0.660, attachment={"type": "queued_command", "origin": {"kind": "task-notification"},
+                                              "prompt": receipt})
+        emit("system", 1, subtype="turn_duration")
+        for state in (memo, {}):
+            self.assertEqual(read(state, 610), [])
+            evidence = next(iter(state.values()))["transcript"]
+            self.assertFalse(evidence["pending"])
+            self.assertFalse(evidence["queued"])
+            self.assertEqual(evidence["closedAt"], now+1)
+            self.assertNotIn("private", json.dumps(state))
+
+    def test_claude_queued_receipts_only_close_the_matched_task_and_preserve_turn_clock(self):
+        now = int(time.time())
+        path = self.claude / "events.jsonl"
+        memo = {}
+
+        def emit(kind, offset, **fields):
+            with path.open("a") as out:
+                out.write(json.dumps(dict(type=kind, timestamp=now+offset, **fields))+"\n")
+
+        def read(fence=0):
+            return probe_mod.claude_run_metadata(path, "session", fence, memo, collector, now+120, [2*1024*1024])
+
+        def end(task, status="completed"):
+            return f"<task-notification><task-id>{task}</task-id><status>{status}</status></task-notification>"
+
+        emit("user", 1, message={"content": "private"})
+        emit("user", 2, toolUseResult={"backgroundTaskId": "first"})
+        emit("user", 3, toolUseResult={"backgroundTaskId": "second"})
+        emit("queue-operation", 5, operation="enqueue", content=end("first"))
+        emit("queue-operation", 6, operation="remove", content=end("first"))
+        emit("attachment", 7, attachment={"type": "queued_command", "origin": {"kind": "human"}, "prompt": end("second")})
+        emit("user", 8, origin={"kind": "human"}, message={"content": end("second")})
+        emit("queue-operation", 9, operation="remove", content=end("second", "running"))
+        clock = read()
+        self.assertEqual(len(clock["pending"]), 1)
+        self.assertFalse(clock["queued"])
+        emit("attachment", 4, attachment={"type": "queued_command", "origin": {"kind": "task-notification"},
+                                        "prompt": end("second", "failed")})
+        clock = read()
+        self.assertFalse(clock["pending"])
+        self.assertEqual(clock["last"], now+9)
+        self.assertEqual(clock["shellEndedAt"], now+5)
+        emit("system", 10, subtype="turn_duration")
+        emit("user", 15, message={"content": "next"})
+        self.assertEqual(read()["start"], now+15)
+        emit("user", 16, toolUseResult={"backgroundTaskId": "first"})
+        self.assertEqual(len(read(now+10)["pending"]), 1)
+
+    def test_claude_late_notice_does_not_reopen_turn_or_keep_unbounded_history(self):
+        clock = {"last": 40, "start": 10, "closedAt": 40}
+        pending = {hashlib.sha256(b"shell").hexdigest(): 12}
+        queued = set()
+        for task in ["shell"] + [f"test-{i}" for i in range(150)]:
+            notice = f"<task-notification><task-id>{task}</task-id><status>stopped</status></task-notification>"
+            event = {"type": "user", "turnOrigin": "task_notification", "message": {"content": notice}}
+            probe_mod.advance_claude_clock(event, 30, clock, pending, queued)
+        self.assertFalse(pending)
+        self.assertEqual(clock["shellEndedAt"], 30)
+        self.assertEqual((clock["start"], clock["closedAt"]), (10, 40))
+        self.assertLessEqual(len(clock["finished"]), 128)
+        self.assertNotIn("test-", json.dumps(clock))
 
     def test_idle_claude_worker_waits_for_all_current_shell_receipts(self):
         now = int(time.time())
