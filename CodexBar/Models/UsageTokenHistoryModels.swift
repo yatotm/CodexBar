@@ -74,6 +74,7 @@ nonisolated struct UsageLogEstimate {
     let incomplete: Bool
     let unknownModels: [String]
     let unknownSpeedCount: Int
+    let unpricedReviews: Int
     let apiDollars: ClosedRange<Double>?
     let days: [Int: UsageCreditPart]
     let conflictingDays: Set<Int>

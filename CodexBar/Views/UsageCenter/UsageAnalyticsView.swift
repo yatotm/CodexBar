@@ -190,6 +190,11 @@ struct UsageAnalyticsView: View {
             if let count = part.tokens {
                 tokenRow(count).help("已记录的 Token 总量")
             }
+            if let count = period.deviceEstimate?.unpricedReviews, count > 0 {
+                Text("设备日志中有 \(count) 条自动审查记录, 未单独计价")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if !names.isEmpty {
                 UsageDisclosure(title: "按模型查看用量 (\(names.count))") {
                     VStack(alignment: .leading, spacing: 8) {

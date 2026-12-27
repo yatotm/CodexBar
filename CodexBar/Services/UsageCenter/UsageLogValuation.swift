@@ -64,7 +64,7 @@ nonisolated enum UsageLogValuation {
             replacesOfficial: needsFallback || missing, valuedThrough: Date(timeIntervalSince1970: cutoff), usedPercent: used,
             tokens: rows.reduce(.zero) { $0 + $1.tokens }, dollars: dollars, credits: credits, projected: projected,
             models: rows, sources: available.map(\.name), incomplete: incomplete,
-            unknownModels: aggregate.unknown, unknownSpeedCount: aggregate.unknownSpeedCount,
+            unknownModels: aggregate.unknown, unknownSpeedCount: aggregate.unknownSpeedCount, unpricedReviews: aggregate.unpricedReviews,
             apiDollars: apiDollars, days: aggregate.dailyCredits, conflictingDays: conflicts.union(aggregate.unpricedDays)
         )
     }
@@ -73,6 +73,7 @@ nonisolated enum UsageLogValuation {
         let rows: [UsageLogModelEstimate]
         let unknown: [String]
         let unknownSpeedCount: Int
+        let unpricedReviews: Int
         let dailyCredits: [Int: UsageCreditPart]
         let unpricedDays: Set<Int>
     }
@@ -83,13 +84,19 @@ nonisolated enum UsageLogValuation {
         var models: [String: UsageLogModelEstimate] = [:]
         var unknown = Set<String>()
         var unknownSpeedCount = 0
+        var unpricedReviews = 0
         var dailyCredits: [Int: UsageCreditPart] = [:]
         var unpricedDays = Set<Int>()
         for record in records {
             let day = Int(record.at / 86400)
             guard let rate = prices.rate(for: record.model) else {
                 unknown.insert(record.model)
-                unpricedDays.insert(day)
+                // 自动审查无独立报价, 保留记录但不阻断同日其他请求的订阅估值
+                if record.model == "codex-auto-review" {
+                    unpricedReviews += 1
+                } else {
+                    unpricedDays.insert(day)
+                }
                 continue
             }
             let factors: ClosedRange<Double>
@@ -147,7 +154,10 @@ nonisolated enum UsageLogValuation {
             models[key] = row
         }
         let rows = models.values.sorted { $0.dollars.upperBound > $1.dollars.upperBound }
-        return ModelTotals(rows: rows, unknown: unknown.sorted(), unknownSpeedCount: unknownSpeedCount, dailyCredits: dailyCredits, unpricedDays: unpricedDays)
+        return ModelTotals(
+            rows: rows, unknown: unknown.sorted(), unknownSpeedCount: unknownSpeedCount, unpricedReviews: unpricedReviews,
+            dailyCredits: dailyCredits, unpricedDays: unpricedDays
+        )
     }
 
     private static func sum(_ lhs: ClosedRange<Double>, _ rhs: ClosedRange<Double>) -> ClosedRange<Double> {

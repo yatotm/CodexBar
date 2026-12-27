@@ -113,4 +113,54 @@ import Testing
             await #expect(throws: UsageCenterError.self) { try await ActivityStreamClient.run(source: source, backend: .sharedCodex) { _ in } }
         }
     }
+
+    @Test func autoReviewKeepsPricedRequestsAndOfficialReconciliation() throws {
+        let start = try #require(ISO8601DateFormatter().date(from: "2026-12-26T00:00:00Z")).timeIntervalSince1970
+        let now = start + 90000
+        let amount = AnalyticsTokens(input: 1000000, cached: 1000000, output: 100000)
+        let window = UsageObservedWindow(
+            resetsAt: start + 604800, firstAt: start, firstUsed: 0, lastAt: start + 80000,
+            lastUsed: 41, maxUsed: 41, decreased: false,
+            observations: [.init(at: start, used: 0), .init(at: start + 80000, used: 41)]
+        )
+        func row(_ id: String, model: String = "gpt-6.3-astra", speed: String = "standard") -> UsageTokenRecord {
+            .init(id: UsageAnalyticsIdentity.hash("request", id), at: start + 30, model: model, speed: speed, tokens: amount)
+        }
+        let prices = try #require(Bundle(for: AppUpdater.self).url(forResource: "UsagePrices", withExtension: "json"))
+        let book = try JSONDecoder().decode(UsagePriceBook.self, from: Data(contentsOf: prices))
+        func value(_ rows: [UsageTokenRecord], report: AnalyticsDay? = nil) -> UsageAnalyticsPeriod {
+            let snapshot = UsageAnalyticsSnapshot(
+                schema: 1, accountKey: account, emailKey: "", fetchedAt: Date(timeIntervalSince1970: now),
+                queryStart: "2026-12-26", queryEnd: "2026-12-27", days: report.map { [$0] } ?? [], windows: [window],
+                importedHistory: true, readCreditReports: true
+            )
+            let source = UsageTokenSource(name: "Windows", evidence: .init(
+                schema: 1, ready: true, complete: true, generatedAt: now, scannedAt: now, accountKey: account,
+                truncated: false, unattributedCount: 0, records: rows
+            ))
+            return UsageAnalyticsValuation.periods(
+                snapshot: snapshot, prices: book, now: snapshot.fetchedAt, tokenSources: [source], expectedTokenSources: 1
+            )[0]
+        }
+        let reviews = (0 ..< 55).map { row("r-\($0)", model: "codex-auto-review") }
+        let priced = [row("standard"), row("fast", speed: "fast")]
+        let mixed = priced + reviews + [reviews[0]]
+        let partial = AnalyticsDay(
+            date: "2026-12-26", tokens: amount, models: [.init(model: "gpt-6.3-astra", speed: "standard", weight: 1)], reportedCredits: 310
+        )
+        let result = value(mixed, report: partial)
+        #expect(result.deviceEstimate?.unpricedReviews == 55)
+        #expect(result.creditEstimate?.hasDevice == true)
+        #expect(result.creditEstimate?.recorded.credits == 930 ... 930)
+        #expect(result.creditEstimate?.projected == value(priced, report: partial).creditEstimate?.projected)
+        #expect(value(mixed).creditEstimate?.recorded.credits == 930 ... 930)
+        #expect(value(reviews).creditEstimate == nil)
+        #expect(value(mixed + [row("unknown", model: "future-model")]).creditEstimate == nil)
+        #expect(value(mixed + [row("fast", speed: "standard")]).creditEstimate == nil)
+        let complete = AnalyticsDay(date: partial.date, tokens: amount + amount, models: partial.models, reportedCredits: 950)
+        let settled = value(mixed, report: complete)
+        #expect(settled.creditEstimate?.hasOfficial == true)
+        #expect(settled.creditEstimate?.hasDevice == false)
+        #expect(settled.creditEstimate?.recorded.credits == 950 ... 950)
+    }
 }
